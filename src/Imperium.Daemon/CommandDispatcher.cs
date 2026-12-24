@@ -47,6 +47,17 @@ internal sealed class CommandDispatcher
         // (OverlayEngine thread); the agent channel cannot express them.
         try { _overlay.SetConfirmCallbacks(OnPhysicalApprove, OnPhysicalReject); }
         catch { }
+        // Island gestures are physical-hook only too: Ctrl+click toggles the
+        // log panel; Stop/Resume buttons act directly (Resume never travels
+        // the agent channel — RiskClassifier Blocks agent resume).
+        try
+        {
+            _overlay.SetIslandCallbacks(
+                onToggle: () => _overlay.ToggleIslandExpanded(),
+                onStop: PhysicalIslandStop,
+                onResume: PhysicalIslandResume);
+        }
+        catch { }
     }
 
     /// <summary>Store snapshot for Loop.Tests (physical paths are simulated
@@ -79,6 +90,21 @@ internal sealed class CommandDispatcher
             telem.Summary = TelemetryPolicy.SafeSummary(req, cmd);
             var finished = Finish(resp, sw, wakeOverlay);
             TelemetryLog.Append(telem);
+            // Dynamic Island: every finished action lands in the bounded ring
+            // (≤50) with its gate verdict + duration. The description is the
+            // content-free human form (never typed text / intents). Idle
+            // release: the acting token is dropped here, so no action state
+            // is retained between commands.
+            try
+            {
+                _overlay.RecordAction(
+                    IslandText.Describe(req),
+                    ParseLevel(telem.Gate),
+                    resp.Ok,
+                    resp.Code,
+                    telem.TotalMs ?? finished.ElapsedMs);
+            }
+            catch { }
             return finished;
         }
 
@@ -285,6 +311,15 @@ internal sealed class CommandDispatcher
         if (cmd is "status" or "health" or "ping")
         {
             var (cx, cy) = InputEngine.GetCursorPos();
+            long workingSet = 0;
+            string? memWarning = null;
+            try
+            {
+                using var proc = Process.GetCurrentProcess();
+                workingSet = proc.WorkingSet64;
+                memWarning = DaemonMemoryBudget.Warning(workingSet);
+            }
+            catch { }
             return Done(new ImperiumResponse
             {
                 Ok = true,
@@ -297,7 +332,14 @@ internal sealed class CommandDispatcher
                     ["pid"] = Environment.ProcessId,
                     ["cursor_x"] = cx,
                     ["cursor_y"] = cy,
-                    ["virtual_screen"] = FastCapture.GetVirtualScreenBounds()
+                    ["virtual_screen"] = FastCapture.GetVirtualScreenBounds(),
+                    // Hard budget: daemon+island working set ≤100 MB.
+                    ["working_set_bytes"] = workingSet,
+                    ["working_set_mb"] = Math.Round(DaemonMemoryBudget.ToMb(workingSet), 1),
+                    ["memory_limit_mb"] = DaemonMemoryBudget.LimitMb,
+                    ["memory_over_limit"] = DaemonMemoryBudget.OverLimit(workingSet),
+                    ["memory_warning"] = memWarning,
+                    ["island_log_entries"] = _overlay.LogSnapshot().Count
                 }
             }, wakeOverlay: false);
         }
@@ -1106,8 +1148,41 @@ internal sealed class CommandDispatcher
     {
         "block" => RiskLevel.Block,
         "confirm" => RiskLevel.Confirm,
+        "busy" => RiskLevel.Confirm,
         _ => RiskLevel.Safe
     };
+
+    // Physical island Stop: same effect as the tray Stop (kill-switch, drop
+    // any pending panel). The hook fires this only for a verified physical
+    // click on the expanded panel's Stop button.
+    private void PhysicalIslandStop()
+    {
+        try
+        {
+            if (_pending.CancelActive(DateTimeOffset.UtcNow, "stopped_by_island"))
+                _overlay.HideConfirmation();
+        }
+        catch { }
+        _overlay.RequestStopFromIsland("Stopped from island panel");
+        try { _onEvent?.Invoke("stopped"); } catch { }
+    }
+
+    // Physical island Resume: the ONLY resume path besides the tray menu.
+    // PolicyGuard.Resume() directly — never an agent request (Blocked).
+    private void PhysicalIslandResume()
+    {
+        _overlay.RequestResumeFromIsland();
+        try { _onEvent?.Invoke("resumed"); } catch { }
+    }
+
+    /// <summary>Idle release (100 MB budget): drops UIA caches and the
+    /// retained capture frame so the daemon holds no large buffers between
+    /// commands. Called by the dispatcher after each Done (see Finish).</summary>
+    private void ReleaseIdleCaches()
+    {
+        try { _uia.ClearAll(); } catch { }
+        try { _capture.ReleaseRetainedFrame(); } catch { }
+    }
 
     // Captures named per-step risk levels for a (possibly nested) batch at
     // pending-creation time. Nested batch steps flatten to the sub-batch's
@@ -1843,6 +1918,11 @@ internal sealed class CommandDispatcher
         resp.State = _policy.State;
         if (wakeOverlay && resp.Ok && _overlay != null && resp.ElapsedMs > 0)
             _overlay.SetStatus(_policy.State.ToUpperInvariant(), _policy.StatusMessage, resp.ElapsedMs);
+        // Idle release: once the command settles, no acting state, UIA cache,
+        // or retained frame is held (100 MB working-set budget). The island
+        // ring (≤50 small entries) and the crystal-clear status are all that
+        // remains between commands.
+        ReleaseIdleCaches();
         return resp;
     }
 

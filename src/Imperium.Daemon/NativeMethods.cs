@@ -55,6 +55,10 @@ internal static class NativeMethods
     public const uint MOD_NOREPEAT = 0x4000;
     public const int VK_ESCAPE = 0x1B;
     public const int VK_F12 = 0x7B;
+    // Ctrl+click island detection (live, via GetAsyncKeyState).
+    public const int VK_CONTROL = 0x11;
+    public const int VK_LCONTROL = 0xA2;
+    public const int VK_RCONTROL = 0xA3;
 
     // Confirmation approve hook: WH_MOUSE_LL only. Injected events (agent
     // SendInput mouse) carry LLMHF_INJECTED and must never approve.

@@ -3,7 +3,10 @@
     <OutputType>WinExe</OutputType>
     <TargetFramework>net10.0-windows</TargetFramework>
     <UseWindowsForms>true</UseWindowsForms>
-    <UseWPF>true</UseWPF>
+    <!-- No WPF / Electron / browser engine (spec): the island is WinForms+GDI.
+         WPF was unused here except for UIA types, which come via the
+         WindowsBase/UIAutomation references below without loading the whole
+         WPF presentation layer into the daemon working set. -->
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
@@ -16,5 +19,9 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\Imperium.Core\Imperium.Core.csproj" />
+    <!-- UIA client types without UseWPF (see note above): framework
+         references pull only the UIA assemblies from the WindowsDesktop
+         targeting pack, not the WPF presentation layer. -->
+    <FrameworkReference Include="Microsoft.WindowsDesktop.App" />
   </ItemGroup>
 </Project>

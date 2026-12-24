@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using Imperium.Core;
@@ -22,6 +23,9 @@ internal static class Program
             return 0;
         }
 
+        if (args[0] == "autostart")
+            return AutostartCli.Run(args);
+
         var req = ParseCliArgs(args);
         if (req == null) return 2;
 
@@ -29,6 +33,20 @@ internal static class Program
         bool autoStart = req.Command is not ("shutdown" or "stop");
         var resp = await client.SendAsync(req, autoStart: autoStart).ConfigureAwait(false);
         Console.WriteLine(JsonSerializer.Serialize(resp, ImperiumDefaults.JsonOptions));
+        // `imperium status` also reports the daemon working set against the
+        // hard 100 MB budget (daemon+island, idle and executing).
+        if (req.Command is "status" or "health" or "ping" && resp.Data != null)
+        {
+            if (resp.Data.TryGetValue("working_set_mb", out var mb) && mb != null)
+            {
+                Console.WriteLine(DaemonMemoryBudget.Describe(
+                    resp.Data.TryGetValue("working_set_bytes", out var wb) && wb is long lwb
+                        ? lwb
+                        : (long)(Convert.ToDouble(mb, System.Globalization.CultureInfo.InvariantCulture) * 1048576)));
+                if (resp.Data.TryGetValue("memory_warning", out var warn) && warn is string ws)
+                    Console.WriteLine(ws);
+            }
+        }
         return resp.Ok ? 0 : 1;
     }
 
@@ -153,7 +171,8 @@ Imperium v1.0.0 — Universal Real-Time Desktop Engine (Rp 0/min Local-First)
 
 Usage:
   imperium --mcp                       Start stdio MCP server (Antigravity, Claude Code, Codex, Cursor, etc.)
-  imperium status                      Show daemon state, cursor, and screen bounds
+  imperium status                      Daemon state + working set MB (hard limit 100 MB, warns when over)
+  imperium autostart on|off|status     Start daemon at logon via HKCU Run (no admin, default off)
   imperium apps                        List visible desktop windows
   imperium launch --app notepad.exe    Launch app and return hwnd
   imperium snapshot --app Notepad [--som] [--image --out snap.jpg]

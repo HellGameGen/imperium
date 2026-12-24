@@ -566,6 +566,21 @@ internal sealed unsafe class FastCapture : IDisposable
     private static ImageCodecInfo? GetJpegCodec() =>
         ImageCodecInfo.GetImageEncoders().FirstOrDefault(c => c.FormatID == ImageFormat.Jpeg.Guid);
 
+    /// <summary>Drops the retained last-frame pixels (idle release for the
+    /// 100 MB budget). The DIB surface stays for the next capture; the next
+    /// diff simply reports Changed (geometry-mismatch path).</summary>
+    public void ReleaseRetainedFrame()
+    {
+        lock (_lock)
+        {
+            _lastFrame = Array.Empty<byte>();
+            _lastW = 0;
+            _lastH = 0;
+            _lastOriginX = 0;
+            _lastOriginY = 0;
+        }
+    }
+
     public void Dispose()
     {
         lock (_lock)

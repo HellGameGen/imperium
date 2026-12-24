@@ -15,6 +15,7 @@
     <Compile Include="..\..\src\Imperium.Core\DaemonRequestGuard.cs" Link="Core\DaemonRequestGuard.cs" />
     <Compile Include="..\..\src\Imperium.Core\PendingConfirmation.cs" Link="Core\PendingConfirmation.cs" />
     <Compile Include="..\..\src\Imperium.Core\Telemetry.cs" Link="Core\Telemetry.cs" />
+    <Compile Include="..\..\src\Imperium.Core\Island.cs" Link="Core\Island.cs" />
     <Compile Include="..\..\src\Imperium.Core\SessionFileAcl.cs" Link="Core\SessionFileAcl.cs" />
   </ItemGroup>
 </Project>

@@ -25,6 +25,8 @@
     <Compile Include="..\..\src\Imperium.Daemon\FastCapture.cs" Link="Daemon\FastCapture.cs" />
     <Compile Include="..\..\src\Imperium.Daemon\FastIntentRunner.cs" Link="Daemon\FastIntentRunner.cs" />
     <Compile Include="..\..\src\Imperium.Daemon\InputEngine.cs" Link="Daemon\InputEngine.cs" />
+    <Compile Include="..\..\src\Imperium.Daemon\IslandForm.cs" Link="Daemon\IslandForm.cs" />
+    <Compile Include="..\..\src\Imperium.Daemon\ConfirmForm.cs" Link="Daemon\ConfirmForm.cs" />
     <Compile Include="..\..\src\Imperium.Daemon\LocalOcr.cs" Link="Daemon\LocalOcr.cs" />
     <Compile Include="..\..\src\Imperium.Daemon\LocalVoice.cs" Link="Daemon\LocalVoice.cs" />
     <Compile Include="..\..\src\Imperium.Daemon\NativeMethods.cs" Link="Daemon\NativeMethods.cs" />

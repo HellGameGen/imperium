@@ -43,6 +43,7 @@ internal static class Program
             RunConfirmationPendingTests();
             RunExternalReviewTests();
             RunPureMatchingTests();
+            RunIslandTests();
         }
         finally
         {
@@ -903,6 +904,91 @@ internal static class Program
             $"wait={parsed?.WaitTargetMs} expectName={parsed?.Expect?.Name} gone={parsed?.Expect?.Gone} timeout={parsed?.Expect?.TimeoutMs}");
     }
 
+    // Dynamic Island: hook-level gestures (pure HandleEvent logic with
+    // synthetic coords, same pattern as the F6 checks above), the overlay
+    // ring/state surface, and idle-cache release. The real WH_MOUSE_LL +
+    // layered windows need an interactive desktop (this suite's home).
+    private static void RunIslandTests()
+    {
+        _policy.Resume();
+
+        // --- Hook: Ctrl+click toggles the island (injected never does) ---
+        {
+            var hook = new ConfirmHook();
+            var pill = new RectInfo { X = 860, Y = 10, Width = 200, Height = 36 };
+            var areas = new IslandHitAreas(pill, null, null, null, StopEnabled: false, ResumeEnabled: false);
+            int toggles = 0;
+            hook.Install(() => (null, null), (_, _) => { }, (_, _) => { },
+                islandAreas: () => areas,
+                onIslandToggle: () => toggles++,
+                onIslandStop: () => { }, onIslandResume: () => { });
+            bool downSw = hook.HandleEvent(NativeMethods.WM_LBUTTONDOWN, 900, 20, injected: false, ctrlDown: true);
+            bool upSw = hook.HandleEvent(NativeMethods.WM_LBUTTONUP, 900, 20, injected: false, ctrlDown: false);
+            Check(downSw && upSw && toggles == 1,
+                "island: physical Ctrl+click down+up inside pill swallowed, toggle fires once",
+                $"down={downSw} up={upSw} toggles={toggles}");
+            bool injDown = hook.HandleEvent(NativeMethods.WM_LBUTTONDOWN, 900, 20, injected: true, ctrlDown: true);
+            bool injUp = hook.HandleEvent(NativeMethods.WM_LBUTTONUP, 900, 20, injected: true, ctrlDown: true);
+            Check(!injDown && !injUp && toggles == 1,
+                "island: injected Ctrl+click never toggles (agent cannot expand)",
+                $"injDown={injDown} injUp={injUp} toggles={toggles}");
+            bool plainDown = hook.HandleEvent(NativeMethods.WM_LBUTTONDOWN, 900, 20, injected: false, ctrlDown: false);
+            Check(!plainDown && toggles == 1,
+                "island: plain click inside pill passes through (WS_EX_TRANSPARENT)",
+                $"plainDown={plainDown} toggles={toggles}");
+            hook.Uninstall();
+        }
+
+        // --- Hook: Stop/Resume from the expanded panel only ---
+        {
+            var hook = new ConfirmHook();
+            var pill = new RectInfo { X = 860, Y = 10, Width = 420, Height = 284 };
+            var stopRect = new RectInfo { X = 900, Y = 250, Width = 132, Height = 34 };
+            var resumeRect = new RectInfo { X = 1042, Y = 250, Width = 132, Height = 34 };
+            int stops = 0, resumes = 0;
+            hook.Install(() => (null, null), (_, _) => { }, (_, _) => { },
+                islandAreas: () => new IslandHitAreas(pill, pill, stopRect, resumeRect,
+                    StopEnabled: stops == 0, ResumeEnabled: stops > 0),
+                onIslandToggle: () => { },
+                onIslandStop: () => stops++,
+                onIslandResume: () => resumes++);
+            bool sd = hook.HandleEvent(NativeMethods.WM_LBUTTONDOWN, 950, 260, injected: false);
+            bool su = hook.HandleEvent(NativeMethods.WM_LBUTTONUP, 950, 260, injected: false);
+            bool rd = hook.HandleEvent(NativeMethods.WM_LBUTTONDOWN, 1100, 260, injected: false);
+            bool ru = hook.HandleEvent(NativeMethods.WM_LBUTTONUP, 1100, 260, injected: false);
+            Check(sd && su && rd && ru && stops == 1 && resumes == 1,
+                "island: Stop then Resume physical clicks fire exactly once each",
+                $"stops={stops} resumes={resumes}");
+            bool inj = hook.HandleEvent(NativeMethods.WM_LBUTTONDOWN, 950, 260, injected: true);
+            Check(!inj && stops == 1,
+                "island: injected click on Stop never fires",
+                $"inj={inj} stops={stops}");
+            hook.Uninstall();
+            _policy.Resume();
+        }
+
+        // --- Overlay surface: confirmation panel + detached from island ---
+        {
+            // F11 regression shape on the new surface: hide must not hide the
+            // (separate) confirmation panel. Dispatcher-level check is in
+            // RunExternalReviewTests; here the switch itself is exercised.
+            var pending = Send(new ImperiumRequest
+            {
+                Command = "click", Hwnd = _window.Hwnd, Name = "DeleteBtn", Role = "Button", Semantic = true
+            });
+            bool shown = _overlayForTestHide != null && _overlayForTestHide.HasConfirmation;
+            var hideResp = _overlayForTestHide == null ? null : Send(new ImperiumRequest { Command = "overlay", Mode = "hide" });
+            bool stillShown = _overlayForTestHide != null && _overlayForTestHide.HasConfirmation;
+            Check(shown && stillShown,
+                "island: overlay hide never hides the separate confirmation panel",
+                $"shown={shown} hideCode={hideResp?.Code} stillShown={stillShown}");
+            if (!string.IsNullOrWhiteSpace(pending.PendingId))
+                _dispatcher.PendingStore.TryReject(pending.PendingId, DateTimeOffset.UtcNow, "test_cleanup");
+            _overlayForTestHide?.HideConfirmation();
+            _policy.Resume();
+        }
+    }
+
     private static ImperiumResponse Send(ImperiumRequest req)
     {
         try
@@ -931,9 +1017,10 @@ internal static class Program
         }
     }
 
-    // OverlayEngine normally spins up a fullscreen topmost overlay window and
-    // message loop. Tests only need its no-op state setters, so create an
-    // uninitialized instance and initialise just the fields those setters touch.
+    // OverlayEngine normally spins up the island windows and message loop.
+    // Tests only need its state setters (confirm panel flags, island log),
+    // so create an uninitialized instance and initialise just the fields
+    // those setters touch.
     private static OverlayEngine CreateFakeOverlay(PolicyGuard policy)
     {
         var overlay = (OverlayEngine)RuntimeHelpers.GetUninitializedObject(typeof(OverlayEngine));
@@ -943,19 +1030,10 @@ internal static class Program
                 .GetField(fieldName, BindingFlags.NonPublic | BindingFlags.Instance)!
                 .SetValue(overlay, value);
         }
-        object NewListOfNested(string nestedTypeName)
-        {
-            var nested = typeof(OverlayEngine).GetNestedType(nestedTypeName, BindingFlags.NonPublic)!;
-            return Activator.CreateInstance(typeof(List<>).MakeGenericType(nested))!;
-        }
         SetField("_stateLock", new object());
         SetField("_policy", policy);
-        SetField("_trail", NewListOfNested("TrailPoint"));
-        SetField("_ripples", NewListOfNested("Ripple"));
-        SetField("_annotations", NewListOfNested("ActiveAnnotation"));
-        SetField("_somNodes", new List<UiNode>());
-        SetField("_caption", string.Empty);
-        SetField("_stateLabel", string.Empty);
+        SetField("_island", new IslandDisplayState());
+        SetField("_log", new IslandRingBuffer());
         SetField("_trayTooltip", string.Empty);
         return overlay;
     }

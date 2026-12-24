@@ -13,5 +13,6 @@
     <Compile Remove="ImperiumClient.cs" />
     <Compile Remove="SessionStore.cs" />
     <Compile Remove="SessionFileAcl.cs" />
+    <Compile Remove="AutostartRegistration.cs" />
   </ItemGroup>
 </Project>

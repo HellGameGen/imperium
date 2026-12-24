@@ -812,6 +812,168 @@ internal static class Program
                 FocusedIsPassword = false, FocusedIsInput = true, FocusedName = "SearchBox" },
             "loop F5: untargeted type into focused 'SearchBox' still safe");
 
+        // === Dynamic Island (pure logic, Linux-runnable) ===
+        {
+            // Human descriptions: never leak typed text / intents aloud.
+            Check(IslandText.Describe(new ImperiumRequest { Command = "click", ResolvedName = "OK" }) == "Clicking OK",
+                "island: describing a resolved click names the element", "");
+            Check(IslandText.Describe(new ImperiumRequest { Command = "click", Name = "Save", Role = "Button" }) == "Clicking Save",
+                "island: describing a named click", "");
+            Check(IslandText.Describe(new ImperiumRequest { Command = "click", X = 10, Y = 20 }) == "Clicking at (10, 20)",
+                "island: coordinate click described by position", "");
+            Check(IslandText.Describe(new ImperiumRequest { Command = "type", Text = new string('x', 27) }) == "Typing 27 chars",
+                "island: typing described by char count only", "");
+            Check(!IslandText.Describe(new ImperiumRequest { Command = "type", Text = "hunter2-secret" }).Contains("hunter2"),
+                "island: typed text never appears in the description", "");
+            Check(IslandText.Describe(new ImperiumRequest { Command = "paste", Text = "clip-secret" }) == "Pasting 11 chars"
+                  && !IslandText.Describe(new ImperiumRequest { Command = "paste", Text = "clip-secret" }).Contains("clip"),
+                "island: paste described by char count only", "");
+            Check(IslandText.Describe(new ImperiumRequest { Command = "launch", App = "notepad.exe" }) == "Launching notepad.exe",
+                "island: launch names the plain process token", "");
+            Check(IslandText.Describe(new ImperiumRequest { Command = "launch", App = "My Secret Doc - Chrome" }) == "Launching an app",
+                "island: window-title-like app string dropped", "");
+            Check(IslandText.Describe(new ImperiumRequest { Command = "key", Keys = "ctrl+s" }) == "Pressing Ctrl+S",
+                "island: chord first only", "");
+            Check(IslandText.Describe(new ImperiumRequest { Command = "key", Keys = "w:400,alt+f4:100" }) == "Pressing W",
+                "island: timed burst describes first chord only", "");
+            Check(IslandText.Describe(new ImperiumRequest { Command = "do", Text = "hapus folder rahasia123" }) == "Running an intent"
+                  && !IslandText.Describe(new ImperiumRequest { Command = "do", Text = "hapus folder rahasia123" }).Contains("rahasia123"),
+                "island: free-text intent never echoed", "");
+            Check(IslandText.Describe(new ImperiumRequest { Command = "drag", X = 1, Y = 1, ToX = 9, ToY = 9 }) == "Dragging",
+                "island: drag described", "");
+            Check(IslandText.Describe(new ImperiumRequest { Command = "batch", Steps = new() { new() { Command = "apps" }, new() { Command = "focus" } } }) == "Running batch (2 steps)",
+                "island: batch described with step count", "");
+            Check(IslandText.Describe(new ImperiumRequest { Command = "set_value", Text = "hi" }) == "Setting text (2 chars)",
+                "island: set_value by char count", "");
+        }
+
+        {
+            // Ring buffer: hard cap 50, newest-first, latest wins, no growth.
+            var ring = new IslandRingBuffer();
+            Check(ring.Count == 0 && ring.Latest() == null && ring.SnapshotNewestFirst().Count == 0,
+                "island ring: starts empty", "");
+            var t0r = new DateTimeOffset(2024, 1, 1, 0, 0, 0, TimeSpan.Zero);
+            for (int i = 0; i < 120; i++)
+                ring.Add(new IslandLogEntry(t0r.AddSeconds(i), $"action {i}", RiskLevel.Safe, Ok: true, Code: null, DurationMs: i));
+            var snap = ring.SnapshotNewestFirst();
+            Check(ring.Count == IslandRingBuffer.Capacity && IslandRingBuffer.Capacity == 50,
+                "island ring: capped at 50 after 120 adds", $"count={ring.Count}");
+            Check(snap.Count == 50 && snap[0].Description == "action 119" && snap[^1].Description == "action 70",
+                "island ring: newest-first, oldest retained is action 70", $"first={snap[0].Description} last={snap[^1].Description}");
+            Check(ring.Latest()?.Description == "action 119", "island ring: latest is the last add", "");
+        }
+
+        {
+            // Display state machine: idle -> acting (live ms) -> done flash -> idle.
+            var st = new IslandDisplayState();
+            Check(st.Mode == IslandMode.Idle && st.PillText(1000) == "Imperium" && st.DotVerdict == null,
+                "island state: idle pill is dot + Imperium", st.PillText(1000));
+            st.Begin("Clicking OK", RiskLevel.Safe, nowMs: 1000);
+            Check(st.Mode == IslandMode.Acting && st.DotVerdict == RiskLevel.Safe
+                  && st.PillText(1042) == "Clicking OK · 42 ms",
+                "island state: acting shows description + live ms", st.PillText(1042));
+            st.Finish(ok: true, code: null, durationMs: 87.6, nowMs: 1100);
+            Check(st.Mode == IslandMode.Done && st.PillText(1200) == "Clicking OK · 88 ms",
+                "island state: done flash shows final ms", st.PillText(1200));
+            Check(!st.Tick(2599) && st.Mode == IslandMode.Done, "island state: flash holds before expiry", "");
+            Check(st.Tick(2600) && st.Mode == IslandMode.Idle && st.PillText(2600) == "Imperium",
+                "island state: flash expires at DoneUntilMs back to idle", "");
+            st.Flash("Launching notepad.exe", RiskLevel.Confirm, ok: false, code: "confirmation_required", durationMs: 0, nowMs: 3000);
+            Check(st.Mode == IslandMode.Done && st.DotVerdict == RiskLevel.Confirm
+                  && st.PillText(3100) == "Launching notepad.exe · 0 ms",
+                "island state: confirm flash shows amber dot", st.PillText(3100));
+            st.SetStopped(true);
+            Check(st.DotVerdict == RiskLevel.Block && st.PillText(3200) == "Stopped",
+                "island state: stopped overrides dot (red) and text", st.PillText(3200));
+        }
+
+        {
+            // Geometry: pill clamps, top-center, expanded min width, buttons.
+            Check(IslandGeometry.ClampPillWidth(10) == IslandGeometry.MinPillWidth
+                  && IslandGeometry.ClampPillWidth(9999) == IslandGeometry.MaxPillWidth,
+                "island geometry: pill width clamped", "");
+            Check(IslandGeometry.TopCenterX(0, 1920, 200) == 860 && IslandGeometry.TopCenterX(1920, 2560, 200) == 3100,
+                "island geometry: top-center on each screen", "");
+            Check(IslandGeometry.ExpandedWidth(104, 1920) == 420
+                  && IslandGeometry.ExpandedWidth(500, 1920) == 500
+                  && IslandGeometry.ExpandedWidth(500, 400) == 376,
+                "island geometry: expanded width = max(420, pill) clamped to screen", "");
+            Check(IslandGeometry.Lerp(100, 300, 0) == 100 && IslandGeometry.Lerp(100, 300, 0.5) == 200
+                  && IslandGeometry.Lerp(100, 300, 1) == 300 && IslandGeometry.Lerp(100, 300, 2) == 300,
+                "island geometry: morph lerp clamps", "");
+            var panel = new RectInfo { X = 860, Y = 10, Width = 420, Height = 284 };
+            var (stopBtn, resumeBtn) = IslandGeometry.PanelButtons(panel);
+            Check(stopBtn.X == 860 + 420 - 12 - 132 - 10 - 132 && stopBtn.Y == 10 + 284 - 12 - 34,
+                "island geometry: Stop sits left of Resume, bottom-right", $"stopX={stopBtn.X}");
+            Check(resumeBtn.X == 860 + 420 - 12 - 132 && resumeBtn.X > stopBtn.X,
+                "island geometry: Resume rightmost", $"resumeX={resumeBtn.X}");
+        }
+
+        {
+            // Hit decider: Ctrl toggles (physical only), Stop/Resume fire,
+            // plain pill clicks pass through, injected never fires.
+            var pill = new RectInfo { X = 860, Y = 10, Width = 200, Height = 36 };
+            var areas = new IslandHitAreas(pill, null, null, null, StopEnabled: false, ResumeEnabled: false);
+            var d1 = IslandHit.Decide(isDown: true, isUp: false, isMove: false, isCancel: false,
+                x: 900, y: 20, injected: false, ctrlDown: true, areas, IslandGesture.None);
+            Check(d1.Swallow && d1.Fire == IslandGesture.None && d1.DownZone == IslandGesture.Toggle,
+                "island hit: Ctrl+down on pill arms toggle + swallows", "");
+            var d2 = IslandHit.Decide(isDown: false, isUp: true, isMove: false, isCancel: false,
+                x: 900, y: 20, injected: false, ctrlDown: false, areas, d1.DownZone);
+            Check(d2.Swallow && d2.Fire == IslandGesture.Toggle,
+                "island hit: release inside fires toggle even if Ctrl released first", "");
+            var d3 = IslandHit.Decide(isDown: true, isUp: false, isMove: false, isCancel: false,
+                x: 900, y: 20, injected: false, ctrlDown: false, areas, IslandGesture.None);
+            Check(!d3.Swallow && d3.DownZone == IslandGesture.None,
+                "island hit: plain click on pill passes through (click-through)", "");
+            var d4 = IslandHit.Decide(isDown: true, isUp: false, isMove: false, isCancel: false,
+                x: 900, y: 20, injected: true, ctrlDown: true, areas, IslandGesture.None);
+            Check(!d4.Swallow && d4.Fire == IslandGesture.None && d4.DownZone == IslandGesture.None,
+                "island hit: injected Ctrl+click never toggles (agent cannot)", "");
+            var d5 = IslandHit.Decide(isDown: true, isUp: false, isMove: false, isCancel: false,
+                x: 500, y: 20, injected: false, ctrlDown: true, areas, IslandGesture.None);
+            Check(!d5.Swallow, "island hit: Ctrl+click outside the island passes through", "");
+
+            var panelAreas = new IslandHitAreas(pill, pill,
+                new RectInfo { X = 900, Y = 250, Width = 132, Height = 34 },
+                new RectInfo { X = 1042, Y = 250, Width = 132, Height = 34 },
+                StopEnabled: true, ResumeEnabled: false);
+            var s1 = IslandHit.Decide(isDown: true, isUp: false, isMove: false, isCancel: false,
+                x: 950, y: 260, injected: false, ctrlDown: false, panelAreas, IslandGesture.None);
+            var s2 = IslandHit.Decide(isDown: false, isUp: true, isMove: false, isCancel: false,
+                x: 950, y: 260, injected: false, ctrlDown: false, panelAreas, s1.DownZone);
+            Check(s1.Swallow && s2.Fire == IslandGesture.Stop,
+                "island hit: physical Stop click fires Stop", "");
+            var s3 = IslandHit.Decide(isDown: true, isUp: false, isMove: false, isCancel: false,
+                x: 1100, y: 260, injected: false, ctrlDown: false, panelAreas, IslandGesture.None);
+            Check(!s3.Swallow && s3.DownZone == IslandGesture.None,
+                "island hit: Resume (disabled while running) does not arm", "");
+            var s4 = IslandHit.Decide(isDown: false, isUp: true, isMove: false, isCancel: false,
+                x: 100, y: 100, injected: false, ctrlDown: false, panelAreas, IslandGesture.Stop);
+            Check(s4.Fire == IslandGesture.None,
+                "island hit: release outside the button cancels Stop", "");
+        }
+
+        {
+            // RAM budget + autostart pure decisions.
+            Check(DaemonMemoryBudget.LimitMb == 100
+                  && !DaemonMemoryBudget.OverLimit(50L * 1024 * 1024)
+                  && !DaemonMemoryBudget.OverLimit(DaemonMemoryBudget.LimitBytes)
+                  && DaemonMemoryBudget.OverLimit(DaemonMemoryBudget.LimitBytes + 1),
+                "ram: 100 MB budget, at-limit ok, over-limit flagged", "");
+            Check(DaemonMemoryBudget.Warning(50L * 1024 * 1024) == null
+                  && (DaemonMemoryBudget.Warning(150L * 1024 * 1024) ?? "").Contains("100 MB"),
+                "ram: warning only when over budget", "");
+            Check(AutostartPolicy.BuildValueData(@"C:\Imperium\Imperium.Daemon.exe") == "\"C:\\Imperium\\Imperium.Daemon.exe\"",
+                "autostart: value data is the quoted exe path", AutostartPolicy.BuildValueData(@"C:\Imperium\Imperium.Daemon.exe"));
+            Check(AutostartPolicy.BuildValueData("") == "" && !AutostartPolicy.IsEnabled(null)
+                  && !AutostartPolicy.IsEnabled("") && AutostartPolicy.IsEnabled("\"C:\\x.exe\""),
+                "autostart: empty/off by default, present value = on", "");
+            Check(AutostartPolicy.ValueName == "ImperiumDaemon"
+                  && AutostartPolicy.RunKeyPath.Contains("CurrentVersion\\Run"),
+                "autostart: HKCU Run value name/key", AutostartPolicy.RunKeyPath);
+        }
+
         Console.WriteLine($"TESTS: {_passed} passed, {_failed} failed");
         return _failed == 0 ? 0 : 1;
     }

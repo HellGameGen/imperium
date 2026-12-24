@@ -493,6 +493,17 @@ internal sealed class UiaEngine
 
     public void Invalidate(long hwndLong) => _caches.TryRemove(hwndLong, out _);
 
+    /// <summary>Drops every retained window/token cache (idle release for the
+    /// 100 MB budget: the daemon holds no UIA cache while idle and resolves
+    /// fresh on the next command). In-flight snapshots are unaffected — they
+    /// re-add their cache when they finish.</summary>
+    public void ClearAll()
+    {
+        _caches.Clear();
+        _tokenCaches.Clear();
+        while (_tokenOrder.TryDequeue(out _)) { }
+    }
+
     // Role (ControlType programmatic name minus the "ControlType." prefix)
     // read live: callers pass the focused element, which has no active cache
     // request, so el.Cached would be empty.
