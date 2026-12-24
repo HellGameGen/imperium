@@ -97,7 +97,13 @@ internal sealed class DbusConnection : IDisposable
             var header = ReadMessage(deadline);
             if (header == null)
                 throw new TimeoutException($"Timed out waiting for D-Bus reply to {iface}.{member} (serial {serial}).");
-            if (header.ReplySerial != serial) continue; // signal or unrelated reply: skip
+            if (header.ReplySerial != serial)
+            {
+                // Signal/unrelated: body must still be consumed or the
+                // stream desyncs (found live: NameAcquired after Hello).
+                if (header.BodyLength > 0) _ = ReadExactBytes(header.BodyLength, deadline);
+                continue;
+            }
             if (header.Type == DbusMessageType.Error)
             {
                 var errBody = ReadExactBytes(header.BodyLength, deadline);
@@ -175,12 +181,12 @@ internal sealed class DbusConnection : IDisposable
         msg.Add((byte)type);
         msg.Add(0); // flags
         msg.Add(1); // protocol version
-        // Fixed header offsets (spec §4.1): 4..7 header_length, 8..11
-        // body_length, 12..15 serial. (Writing body/serial first shifts
-        // every field by 4 — the daemon then reads a garbage length.)
-        msg.AddRange(BitConverter.GetBytes(headerLength));            // 4..7
-        msg.AddRange(BitConverter.GetBytes((uint)body.Length));      // 8..11
-        msg.AddRange(BitConverter.GetBytes(serial));                 // 12..15
+        // Fixed header offsets (D-Bus spec): 4..7 body_length, 8..11
+        // serial, 12..15 header-fields array length. Verified live
+        // against dbus-daemon 2026-12-24; the rotated order times out.
+        msg.AddRange(BitConverter.GetBytes((uint)body.Length));      // 4..7
+        msg.AddRange(BitConverter.GetBytes(serial));                 // 8..11
+        msg.AddRange(BitConverter.GetBytes(headerLength));            // 12..15
         msg.AddRange(h.ToArray());
         // Body starts on an 8-byte boundary from message start.
         int pad = (8 - (msg.Count % 8)) % 8;
@@ -208,9 +214,9 @@ internal sealed class DbusConnection : IDisposable
         if (data[3] != 1)
             throw new InvalidOperationException($"Unsupported D-Bus protocol version {data[3]}.");
         var type = (DbusMessageType)data[1];
-        uint bodyLen = BinaryPrimitives.ReadUInt32LittleEndian(data[8..12]);
-        uint serial = BinaryPrimitives.ReadUInt32LittleEndian(data[12..16]);
-        uint headerLen = BinaryPrimitives.ReadUInt32LittleEndian(data[4..8]);
+        uint bodyLen = BinaryPrimitives.ReadUInt32LittleEndian(data[4..8]);
+        uint serial = BinaryPrimitives.ReadUInt32LittleEndian(data[8..12]);
+        uint headerLen = BinaryPrimitives.ReadUInt32LittleEndian(data[12..16]);
         // header_length counts ONLY the fields array (no trailing padding).
         if (data.Length < 16 + (int)headerLen)
             throw new InvalidOperationException("D-Bus header fields array truncated.");
@@ -270,11 +276,11 @@ internal sealed class DbusConnection : IDisposable
         Span<byte> fixedHeader = stackalloc byte[16];
         if (!TryReadExact(fixedHeader, deadline)) return null;
         // Fixed header layout (D-Bus spec §4.1): byte 0 endian, 1 type,
-        // 2 flags, 3 version, 4..7 header_length u32, 8..11 body_length u32,
-        // 12..15 serial u32.
+        // 2 flags, 3 version, 4..7 body_length u32, 8..11 serial u32,
+        // 12..15 header-fields array length u32.
         var type = (DbusMessageType)fixedHeader[1];
-        uint headerLen = BinaryPrimitives.ReadUInt32LittleEndian(fixedHeader[4..8]);
-        uint bodyLen = BinaryPrimitives.ReadUInt32LittleEndian(fixedHeader[8..12]);
+        uint bodyLen = BinaryPrimitives.ReadUInt32LittleEndian(fixedHeader[4..8]);
+        uint headerLen = BinaryPrimitives.ReadUInt32LittleEndian(fixedHeader[12..16]);
         if (fixedHeader[3] != 1)
             throw new InvalidOperationException($"Unsupported D-Bus protocol version {fixedHeader[3]}.");
 
@@ -375,8 +381,16 @@ internal sealed class DbusConnection : IDisposable
         // approach: read /proc/self/loginuid when available, else fall back.
         try
         {
-            var text = File.ReadAllText("/proc/self/loginuid").Trim();
-            if (long.TryParse(text, out var uid) && uid >= 0) return uid.ToString();
+            // /proc/self/status Uid line: real, effective, saved, fs.
+            // loginuid is 4294967295 (unset) in containers, which the bus
+            // rejects; the effective uid is what EXTERNAL auth checks.
+            foreach (var line in File.ReadLines("/proc/self/status"))
+            {
+                if (!line.StartsWith("Uid:", StringComparison.Ordinal)) continue;
+                var parts = line[4..].Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+                if (parts.Length >= 2 && long.TryParse(parts[1], out var uid) && uid >= 0)
+                    return uid.ToString();
+            }
         }
         catch { }
         return "0";
@@ -521,10 +535,13 @@ internal sealed class DbusConnection : IDisposable
         public static DbusValue FromSignature(string sig) => new() { Signature = "g", Value = sig };
         public static DbusValue FromRaw(string sig, byte[] raw) => new() { Signature = sig, Raw = raw };
 
-        public string? AsString() => Value as string;
-        public uint AsUInt32() => Value is uint u ? u : 0;
-        public int AsInt32() => Value is int i ? i : 0;
-        public IReadOnlyList<DbusValue>? AsArray() => Value as IReadOnlyList<DbusValue>;
+        // Variant values nest one DbusValue inside Value; unwrap so
+        // Properties.Get results (signature "v") read like direct values.
+        private DbusValue Unwrapped => Signature == "v" && Value is DbusValue inner ? inner : this;
+        public string? AsString() => Unwrapped.Value as string;
+        public uint AsUInt32() => Unwrapped.Value is uint u ? u : 0;
+        public int AsInt32() => Unwrapped.Value is int i ? i : 0;
+        public IReadOnlyList<DbusValue>? AsArray() => Unwrapped.Value as IReadOnlyList<DbusValue>;
         // Structs are represented as nested DbusValue lists under Signature "(...)".
         public IReadOnlyList<DbusValue>? AsStruct() => Value as IReadOnlyList<DbusValue>;
     }

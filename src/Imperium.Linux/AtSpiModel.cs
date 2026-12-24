@@ -13,19 +13,19 @@ internal sealed class AtSpiElementData
     public required string BusName { get; init; }
     public required string ObjectPath { get; init; }
     public string Name { get; init; } = string.Empty;
-    /// <summary>AT-SPI role name as returned by GetRoleName (e.g. "push button", "password text").</summary>
+    /// <summary>AT-SPI role name as returned by the Accessible.GetRoleName method (out s), e.g. "push button", "password text".</summary>
     public string RoleName { get; init; } = string.Empty;
-    /// <summary>AT-SPI role enum as returned by GetRole.</summary>
+    /// <summary>AT-SPI role enum as returned by the Accessible.GetRole method (out u).</summary>
     public uint Role { get; init; }
-    /// <summary>AT-SPI state names decoded from the Accessible.State property (au enum set) via AtSpiStateNames, e.g. "sensitive", "showing".</summary>
+    /// <summary>AT-SPI state names decoded from the Accessible.GetState method (au enum set) via AtSpiStateNames, e.g. "sensitive", "showing".</summary>
     public IReadOnlyList<string> States { get; init; } = Array.Empty<string>();
     /// <summary>Component.GetExtents (coord type 0 = screen) when available.</summary>
     public RectInfo? Bounds { get; init; }
     /// <summary>Action interface: action names, e.g. ["click", "press", "release"].</summary>
     public IReadOnlyList<string> ActionNames { get; init; } = Array.Empty<string>();
-    /// <summary>True when the element exposes the Action interface (Accessible.Interfaces property).</summary>
+    /// <summary>True when the element exposes the Action interface (Accessible.GetInterfaces method).</summary>
     public bool HasActionInterface { get; init; }
-    /// <summary>True when the element exposes the EditableText interface (Accessible.Interfaces property).</summary>
+    /// <summary>True when the element exposes the EditableText interface (Accessible.GetInterfaces method).</summary>
     public bool HasEditableTextInterface { get; init; }
     public int Depth { get; init; }
 }

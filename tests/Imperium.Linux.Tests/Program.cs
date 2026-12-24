@@ -231,7 +231,7 @@ internal static class Program
             {
                 new DbusConnection.HeaderField { Code = 1, Value = DbusConnection.DbusValue.FromObjectPath("/org/a11y/atspi/registry") },
                 new DbusConnection.HeaderField { Code = 2, Value = DbusConnection.DbusValue.FromString("org.a11y.atspi.Registry") },
-                new DbusConnection.HeaderField { Code = 3, Value = DbusConnection.DbusValue.FromString("GetApplications") },
+                new DbusConnection.HeaderField { Code = 3, Value = DbusConnection.DbusValue.FromString("GetChildren") },
                 new DbusConnection.HeaderField { Code = 6, Value = DbusConnection.DbusValue.FromString("org.a11y.atspi.Registry") },
                 new DbusConnection.HeaderField { Code = 8, Value = DbusConnection.DbusValue.FromSignature("s") },
             },
@@ -249,14 +249,24 @@ internal static class Program
 
         // ---------- Finding 8: AT-SPI spec surface ----------
         // (Static source check is not needed; the mapping below proves the
-        // property-based reads feed the same facts the mapper consumes.)
+        // method-based reads feed the same facts the mapper consumes.)
+        // Live at-spi2-core 2.52 (gdbus introspect, gedit GTK): Registry has
+        // only RegisterEvent/DeregisterEvent/GetRegisteredEvents; the desktop
+        // root is the constant /org/a11y/atspi/accessible/root on
+        // org.a11y.atspi.Registry, and applications are its GetChildren.
+        Check(AtSpiClient.DesktopRootObjectPath == "/org/a11y/atspi/accessible/root",
+            "atspi: desktop root is the constant /org/a11y/atspi/accessible/root (no Registry.GetRoot)",
+            AtSpiClient.DesktopRootObjectPath);
+        Check(AtSpiClient.DesktopRootBusName == "org.a11y.atspi.Registry",
+            "atspi: desktop root bus is org.a11y.atspi.Registry (Accessible.GetChildren there = applications)",
+            AtSpiClient.DesktopRootBusName);
         Check(AtSpiStateNames.NameOf(23) == "sensitive", "atspi: STATE enum 23 -> sensitive", AtSpiStateNames.NameOf(23));
         Check(AtSpiStateNames.NameOf(24) == "showing", "atspi: STATE enum 24 -> showing", AtSpiStateNames.NameOf(24));
         Check(AtSpiStateNames.NameOf(11) == "focusable", "atspi: STATE enum 11 -> focusable", AtSpiStateNames.NameOf(11));
         Check(AtSpiStateNames.NameOf(6) == "defunct", "atspi: STATE enum 6 -> defunct", AtSpiStateNames.NameOf(6));
         Check(AtSpiStateNames.NameOf(9999) == string.Empty, "atspi: unknown STATE enum -> empty (never matches)", AtSpiStateNames.NameOf(9999));
-        // A fake element built from property facts (State au decoded to names)
-        // must map identically to the old GetStateSet fake.
+        // A fake element built from method facts (GetState au decoded to
+        // names) must map identically to the old GetStateSet fake.
         var propStates = new[] { 23u, 24u, 11u }.Select(AtSpiStateNames.NameOf).ToArray();
         var propEl = new AtSpiElementData
         {
@@ -266,7 +276,7 @@ internal static class Program
         };
         var propNode = AtSpiMapper.Map(propEl);
         Check(propNode != null && propNode.Enabled && propNode.Focusable && !propNode.Offscreen,
-            "atspi: property State (au) -> names -> enabled/focusable/on-screen node",
+            "atspi: GetState (au) -> names -> enabled/focusable/on-screen node",
             propNode == null ? "(null)" : $"en={propNode.Enabled} foc={propNode.Focusable} off={propNode.Offscreen}");
 
         // ---------- Finding 11: Linux id-only target never matches ----------
@@ -346,9 +356,9 @@ internal static class Program
         body.AddRange(hb); body.Add(0); // 10 bytes
         var msg = new List<byte>();
         msg.Add((byte)'l'); msg.Add(2); msg.Add(0); msg.Add(1);
-        msg.AddRange(System.BitConverter.GetBytes(headerLen));   // bytes 4..7
-        msg.AddRange(System.BitConverter.GetBytes((uint)body.Count)); // bytes 8..11
-        msg.AddRange(System.BitConverter.GetBytes(5u));          // bytes 12..15 serial
+        msg.AddRange(System.BitConverter.GetBytes((uint)body.Count)); // bytes 4..7 body_length
+        msg.AddRange(System.BitConverter.GetBytes(5u));          // bytes 8..11 serial
+        msg.AddRange(System.BitConverter.GetBytes(headerLen));   // bytes 12..15 fields array length
         msg.AddRange(arr);
         while (msg.Count % 8 != 0) msg.Add(0); // padding (not in header_length)
         msg.AddRange(body);
