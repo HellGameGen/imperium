@@ -114,6 +114,147 @@ internal sealed class DbusConnection : IDisposable
         }
     }
 
+    // ---- Pure wire codec (unit-tested with hand-built byte fixtures) ----
+    // Extracted from the socket path so header encode/decode can be verified
+    // on any machine with example bytes taken from the D-Bus spec. The
+    // socket reader below feeds these same helpers.
+
+    /// <summary>One parsed header field: code + decoded variant value.</summary>
+    internal sealed class HeaderField
+    {
+        public required byte Code { get; init; }
+        public required DbusValue Value { get; init; }
+    }
+
+    internal sealed class ParsedMessageHeader
+    {
+        public required DbusMessageType Type { get; init; }
+        public required uint Serial { get; init; }
+        public required uint BodyLength { get; init; }
+        /// <summary>Byte length of the header-fields array (excludes the
+        /// padding that aligns the body start to 8). Per D-Bus spec the
+        /// header_length field counts ONLY the array, never the padding.</summary>
+        public required uint HeaderLength { get; init; }
+        public required IReadOnlyList<HeaderField> Fields { get; init; }
+        public string? ErrorName { get; init; }
+        public string? Signature { get; init; }
+        public required uint ReplySerial { get; init; }
+        public string? Destination { get; init; }
+    }
+
+    /// <summary>
+    /// Encodes a complete D-Bus message: fixed 16-byte header
+    /// ('l', type, flags, version=1, body_length u32, serial u32,
+    /// header_length u32), the fields array as STRUCT(BYTE code,
+    /// VARIANT value), padding to an 8-byte boundary measured from the
+    /// message start, then the body bytes verbatim.
+    /// </summary>
+    internal static byte[] EncodeMessage(
+        DbusMessageType type,
+        uint serial,
+        IReadOnlyList<HeaderField> fields,
+        byte[] body)
+    {
+        var h = new BodyWriter();
+        foreach (var f in fields)
+        {
+            h.Align(8);
+            h.WriteByte(f.Code);
+            h.WriteSignature(f.Value.Signature);
+            h.WriteValue(f.Value);
+        }
+        // The header-fields array ends at the next 8-byte boundary from the
+        // message start: 16 (fixed) + array. header_length EXCLUDES the
+        // padding after the array (spec: "the length of the header fields
+        // array, not including padding"). The array itself is aligned as a
+        // whole, so pad h to (8 - (16 % 8)) == 0 offset first, then the
+        // array length in the fixed header is h.Length BEFORE final pad.
+        uint headerLength = (uint)h.Length;
+        var msg = new List<byte>(16 + h.Length + body.Length + 16);
+        msg.Add((byte)'l');
+        msg.Add((byte)type);
+        msg.Add(0); // flags
+        msg.Add(1); // protocol version
+        // Fixed header offsets (spec §4.1): 4..7 header_length, 8..11
+        // body_length, 12..15 serial. (Writing body/serial first shifts
+        // every field by 4 — the daemon then reads a garbage length.)
+        msg.AddRange(BitConverter.GetBytes(headerLength));            // 4..7
+        msg.AddRange(BitConverter.GetBytes((uint)body.Length));      // 8..11
+        msg.AddRange(BitConverter.GetBytes(serial));                 // 12..15
+        msg.AddRange(h.ToArray());
+        // Body starts on an 8-byte boundary from message start.
+        int pad = (8 - (msg.Count % 8)) % 8;
+        for (int i = 0; i < pad; i++) msg.Add(0);
+        msg.AddRange(body);
+        return msg.ToArray();
+    }
+
+    /// <summary>
+    /// Decodes ONE complete message from <paramref name="data"/> (which may
+    /// hold more bytes than one message; returns bytes consumed). Offsets
+    /// are measured from the message start per spec: fixed header is
+    /// 16 bytes (bytes 0..3, body_length at 8, serial at 12 — byte 4..7 is
+    /// header_length as u32 LE), the fields array follows at offset 16,
+    /// the body starts at align8(16 + header_length).
+    /// Field codes (D-Bus spec §5.1): 1 PATH, 2 INTERFACE, 3 MEMBER,
+    /// 4 ERROR_NAME, 5 REPLY_SERIAL, 6 DESTINATION, 7 SENDER, 8 SIGNATURE.
+    /// </summary>
+    internal static (ParsedMessageHeader Header, int Consumed) DecodeMessage(ReadOnlySpan<byte> data)
+    {
+        if (data.Length < 16)
+            throw new InvalidOperationException("D-Bus message shorter than the 16-byte fixed header.");
+        if (data[0] != (byte)'l' && data[0] != (byte)'L')
+            throw new InvalidOperationException($"Unsupported D-Bus byte order byte 0x{data[0]:X2}.");
+        if (data[3] != 1)
+            throw new InvalidOperationException($"Unsupported D-Bus protocol version {data[3]}.");
+        var type = (DbusMessageType)data[1];
+        uint bodyLen = BinaryPrimitives.ReadUInt32LittleEndian(data[8..12]);
+        uint serial = BinaryPrimitives.ReadUInt32LittleEndian(data[12..16]);
+        uint headerLen = BinaryPrimitives.ReadUInt32LittleEndian(data[4..8]);
+        // header_length counts ONLY the fields array (no trailing padding).
+        if (data.Length < 16 + (int)headerLen)
+            throw new InvalidOperationException("D-Bus header fields array truncated.");
+        var bytes = data.ToArray();
+        var reader = new BodyReader(bytes, 16);
+        var fields = new List<HeaderField>();
+        int fieldsEnd = 16 + (int)headerLen;
+        string? errorName = null, signature = null, destination = null;
+        uint replySerial = 0;
+        while (reader.Position < fieldsEnd)
+        {
+            reader.Align(8);
+            if (reader.Position >= fieldsEnd) break;
+            byte code = reader.ReadByte();
+            if (code == 0) break; // END_REQUIRED_FIELDS / padding byte
+            string variantSig = reader.ReadSignature();
+            var val = reader.ReadValue(variantSig.Length > 0 ? variantSig : "s");
+            fields.Add(new HeaderField { Code = code, Value = val });
+            switch (code)
+            {
+                case 4: errorName = val.AsString(); break;      // ERROR_NAME
+                case 5: replySerial = val.AsUInt32(); break;    // REPLY_SERIAL
+                case 6: destination = val.AsString(); break;    // DESTINATION
+                case 8: signature = val.AsString(); break;      // SIGNATURE
+            }
+        }
+        int bodyStart = (16 + (int)headerLen + 7) & ~7;
+        int consumed = bodyStart + (int)bodyLen;
+        if (data.Length < consumed)
+            throw new InvalidOperationException("D-Bus message body truncated.");
+        return (new ParsedMessageHeader
+        {
+            Type = type,
+            Serial = serial,
+            BodyLength = bodyLen,
+            HeaderLength = headerLen,
+            Fields = fields,
+            ErrorName = errorName,
+            Signature = signature,
+            ReplySerial = replySerial,
+            Destination = destination
+        }, consumed);
+    }
+
     private sealed class MessageHeader
     {
         public required DbusMessageType Type;
@@ -128,61 +269,44 @@ internal sealed class DbusConnection : IDisposable
     {
         Span<byte> fixedHeader = stackalloc byte[16];
         if (!TryReadExact(fixedHeader, deadline)) return null;
-        uint bodyLen = BinaryPrimitives.ReadUInt32LittleEndian(fixedHeader[8..12]);
-        uint serial = BinaryPrimitives.ReadUInt32LittleEndian(fixedHeader[12..16]);
-        // byte 1 = type, byte 2 = flags, byte 3 = protocol version
+        // Fixed header layout (D-Bus spec §4.1): byte 0 endian, 1 type,
+        // 2 flags, 3 version, 4..7 header_length u32, 8..11 body_length u32,
+        // 12..15 serial u32.
         var type = (DbusMessageType)fixedHeader[1];
+        uint headerLen = BinaryPrimitives.ReadUInt32LittleEndian(fixedHeader[4..8]);
+        uint bodyLen = BinaryPrimitives.ReadUInt32LittleEndian(fixedHeader[8..12]);
         if (fixedHeader[3] != 1)
             throw new InvalidOperationException($"Unsupported D-Bus protocol version {fixedHeader[3]}.");
 
-        // Header fields: array of STRUCT(BYTE code, VARIANT value). Each
-        // field aligns to 8; code 0 ends the array. Variant = signature 'g'
-        // followed by the value in that contained type.
-        var fields = new List<(byte Code, DbusValue Value)>();
-        int headerLenBytes = (int)BinaryPrimitives.ReadUInt32LittleEndian(fixedHeader[4..8]);
-        byte[] headerBytes = ReadExactBytes(headerLenBytes, deadline);
+        // Header fields array: STRUCT(BYTE code, VARIANT value)*. Codes per
+        // spec §5.1: 1 PATH, 2 INTERFACE, 3 MEMBER, 4 ERROR_NAME,
+        // 5 REPLY_SERIAL, 6 DESTINATION, 7 SENDER, 8 SIGNATURE.
+        // header_length counts ONLY the array (padding excluded).
+        byte[] headerBytes = ReadExactBytes((int)headerLen, deadline);
         var reader = new BodyReader(headerBytes, 0);
-        while (reader.Remaining > 0)
-        {
-            reader.Align(8);
-            if (reader.Remaining == 0) break;
-            byte code = reader.ReadByte();
-            if (code == 0) break; // END_REQUIRED_FIELDS
-            string variantSig = reader.ReadSignature();
-            var val = reader.ReadValue(variantSig.Length > 0 ? variantSig : "s");
-            fields.Add((code, val));
-        }
-        // Body starts on an 8-byte boundary measured from message start:
-        // 16 (fixed) + headerLenBytes, padded up — already consumed above
-        // only the header array; pad the body start the same way.
-        int pad = (8 - ((16 + headerLenBytes) % 8)) % 8;
-        if (pad > 0) _ = ReadExactBytes(pad, deadline);
-
         string? errorName = null, signature = null;
         uint replySerial = 0;
-        foreach (var (code, val) in fields)
+        int fieldsEnd = headerBytes.Length;
+        while (reader.Position < fieldsEnd)
         {
+            reader.Align(8);
+            if (reader.Position >= fieldsEnd) break;
+            byte code = reader.ReadByte();
+            if (code == 0) break; // END_REQUIRED_FIELDS / padding byte
+            string variantSig = reader.ReadSignature();
+            var val = reader.ReadValue(variantSig.Length > 0 ? variantSig : "s");
             switch (code)
             {
-                case 1: // PATH
-                    break;
-                case 2: // MEMBER
-                    break;
-                case 3: // ERROR_NAME
-                    errorName = val.AsString();
-                    break;
-                case 4: // REPLY_SERIAL
-                    replySerial = val.AsUInt32();
-                    break;
-                case 5: // DESTINATION
-                    break;
-                case 6: // SENDER
-                    break;
-                case 7: // SIGNATURE
-                    signature = val.AsString();
-                    break;
+                case 4: errorName = val.AsString(); break;      // ERROR_NAME
+                case 5: replySerial = val.AsUInt32(); break;    // REPLY_SERIAL
+                case 8: signature = val.AsString(); break;      // SIGNATURE
             }
         }
+        // Body starts on an 8-byte boundary measured from message start:
+        // 16 (fixed) + headerLen, padded up. The padding is NOT part of
+        // header_length and must be consumed separately.
+        int pad = (8 - ((16 + (int)headerLen) % 8)) % 8;
+        if (pad > 0) _ = ReadExactBytes(pad, deadline);
 
         return new MessageHeader
         {
@@ -240,7 +364,7 @@ internal sealed class DbusConnection : IDisposable
         string reply = ReadLine();
         if (!reply.StartsWith("OK", StringComparison.Ordinal))
             throw new InvalidOperationException($"D-Bus authentication refused: {reply.Trim()}");
-        _stream.Write(Encoding.ASCII.GetBytes("BEGIN\r\n"), 0, 6);
+        _stream.Write(Encoding.ASCII.GetBytes("BEGIN\r\n"), 0, 7);
         // Small drain: BEGIN has no reply; the next bytes are message stream.
     }
 
@@ -295,37 +419,22 @@ internal sealed class DbusConnection : IDisposable
             foreach (var a in args) body.WriteValue(a);
         byte[] bodyBytes = body.ToArray();
 
-        // Header fields array: STRUCT(BYTE code, VARIANT value)*
-        // codes: 1 PATH, 2 INTERFACE, 3 MEMBER, 4 DESTINATION, 7 SIGNATURE.
-        var h = new BodyWriter();
-        void AddField(byte code, string variantSignature, Action<BodyWriter> writeValue)
+        // Header field codes (D-Bus spec §5.1): 1 PATH, 2 INTERFACE,
+        // 3 MEMBER, 4 ERROR_NAME, 5 REPLY_SERIAL, 6 DESTINATION,
+        // 7 SENDER, 8 SIGNATURE. The old code sent DESTINATION=4 and
+        // SIGNATURE=7 (both wrong: 4 is ERROR_NAME, 7 is SENDER) — every
+        // real daemon would reject or misroute those messages.
+        var fields = new List<HeaderField>
         {
-            h.Align(8);
-            h.WriteByte(code);
-            h.WriteSignature(variantSignature);
-            writeValue(h);
-        }
-
-        AddField(1, "o", w => w.WriteObjectPath(objectPath));       // PATH
-        AddField(2, "s", w => w.WriteString(iface));                 // INTERFACE
-        AddField(3, "s", w => w.WriteString(member));                // MEMBER
-        AddField(4, "s", w => w.WriteString(destination));           // DESTINATION
+            new() { Code = 1, Value = DbusValue.FromObjectPath(objectPath) }, // PATH
+            new() { Code = 2, Value = DbusValue.FromString(iface) },          // INTERFACE
+            new() { Code = 3, Value = DbusValue.FromString(member) },         // MEMBER
+            new() { Code = 6, Value = DbusValue.FromString(destination) },    // DESTINATION
+        };
         string sig = signature ?? string.Empty;
         if (sig.Length > 0)
-            AddField(7, "g", w => w.WriteSignature(sig));            // SIGNATURE
-        h.Align(8);
-
-        var msg = new List<byte>();
-        msg.Add((byte)'l');            // little-endian
-        msg.Add((byte)DbusMessageType.MethodCall);
-        msg.Add(0);                     // flags
-        msg.Add(1);                     // protocol version
-        msg.AddRange(BitConverter.GetBytes((uint)bodyBytes.Length));
-        msg.AddRange(BitConverter.GetBytes(serial));
-        msg.AddRange(BitConverter.GetBytes((uint)h.Length));
-        msg.AddRange(h.ToArray());
-        msg.AddRange(bodyBytes);
-        return msg.ToArray();
+            fields.Add(new HeaderField { Code = 8, Value = DbusValue.FromSignature(sig) }); // SIGNATURE
+        return EncodeMessage(DbusMessageType.MethodCall, serial, fields, bodyBytes);
     }
 
     private static IReadOnlyList<DbusValue> ParseBody(byte[] body, string signature)
@@ -388,7 +497,7 @@ internal sealed class DbusConnection : IDisposable
         }
     }
 
-    private enum DbusMessageType : byte
+    internal enum DbusMessageType : byte
     {
         Invalid = 0,
         MethodCall = 1,
@@ -437,6 +546,8 @@ internal sealed class DbusConnection : IDisposable
         private int _pos;
         public BodyReader(byte[] data, int start) { _data = data; _pos = start; }
         public int Remaining => _data.Length - _pos;
+        /// <summary>Current read offset (absolute from buffer start).</summary>
+        public int Position => _pos;
 
         public void Align(int alignment)
         {

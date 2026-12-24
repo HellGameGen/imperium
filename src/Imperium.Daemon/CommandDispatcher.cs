@@ -108,14 +108,16 @@ internal sealed class CommandDispatcher
         // policy/shutdown paths below and 'do' (always Confirm past an
         // empty-text check; FastIntentRunner is only reached from
         // ExecuteCore, which is only reached past this gate; batch steps
-        // are classified recursively by RiskClassifier). Click/type targets
-        // are resolved from UIA first (EnrichResolvedTargets) so an
-        // unresolvable by-id click or a password field fails closed.
-        // No field of the request can approve a Confirm verdict: Confirm
-        // actions are stored as pendings and executed only after a physical
-        // WH_MOUSE_LL approve (daemon-side; see OnPhysicalApprove). While a
-        // pending is active every other agent action is frozen except stop
-        // and the pending_status query (PendingGateDecision).
+        // are classified recursively by RiskClassifier AND re-gated per
+        // step at execution time below — an initial-only classification
+        // cannot see focus/target changes between steps).
+        // Click/type targets are resolved from UIA first
+        // (EnrichResolvedTargets) so an unresolvable by-id click or a
+        // password field fails closed. No field of the request can approve
+        // a Confirm verdict: Confirm actions are stored as pendings and
+        // executed only after a physical WH_MOUSE_LL approve (daemon-side).
+        // While a pending is active every other agent action is frozen
+        // except stop and the pending_status query.
         var resolveStartMs = MsSince(sw);
         EnrichResolvedTargets(req, inheritedHwnd: null, inheritedFrameToken: null);
         telem.ResolveMs = RoundMs(MsSince(sw) - resolveStartMs);
@@ -130,6 +132,8 @@ internal sealed class CommandDispatcher
         }
 
         // Freeze gate (pure store decision; stop passes inside the store).
+        // The approved-pending re-entry is exempt via the marker branch
+        // above; EvaluateGate itself only ever sees agent requests here.
         var gate = _pending.EvaluateGate(cmd, verdict.Level, now);
         if (gate == PendingGateDecision.RejectBusy)
         {
@@ -183,17 +187,25 @@ internal sealed class CommandDispatcher
             // Store the request verbatim as a pending; never execute here.
             // The daemon executes it once after physical approval only.
             var (targetHwnd, fingerprint) = CaptureTargetIdentity(req);
+            // Capture per-step baseline risk NOW (finding 5/9): at approved
+            // execution the batch gate allows steps at exactly these levels
+            // and halts only steps whose live risk ESCALATED beyond them.
+            req.InternalBatchBaseline = CaptureBatchBaselines(req);
             if (_pending.TryCreate(req, verdict.Summary, verdict.Reason, verdict.Level,
                     targetHwnd, fingerprint, now, out var created, out var blocking))
             {
+                if (created != null && req.InternalBatchBaseline != null)
+                    created.BatchStepBaselines = req.InternalBatchBaseline.ToArray();
                 ShowPendingOverlay(created!);
                 return Done(new ImperiumResponse
                 {
                     Ok = false,
                     Code = "confirmation_required",
                     Error = $"Confirmation required: {verdict.Summary}. {verdict.Reason} " +
-                            "Aksi disimpan sebagai pending dan menunggu Approve fisik user (klik mouse di overlay); " +
-                            "query status dengan pending_id. Aksi belum dijalankan.",
+                            "Aksi disimpan sebagai pending dan TIDAK dijalankan; menunggu Approve fisik user " +
+                            "(klik mouse di overlay — klik overlay tidak tembus ke aplikasi di bawahnya). " +
+                            $"Detail aksi: {RiskClassifier.BuildConfirmDetail(req, verdict.Summary)}. " +
+                            "Query status dengan pending_id; approve hanya dari klik fisik di overlay.",
                     Message = verdict.Summary,
                     PendingId = created!.Id,
                     PendingStatus = created.StatusName,
@@ -204,6 +216,7 @@ internal sealed class CommandDispatcher
                         ["risk_level"] = "confirm",
                         ["risk_reason"] = verdict.Reason,
                         ["action_summary"] = verdict.Summary,
+                        ["action_detail"] = RiskClassifier.BuildConfirmDetail(req, verdict.Summary),
                         ["requires"] = "physical_confirmation",
                         ["pending_id"] = created.Id,
                         ["pending_status"] = created.StatusName,
@@ -331,11 +344,14 @@ internal sealed class CommandDispatcher
 
         // Freeze gate (second line for batch steps, which reach ExecuteCore
         // directly and bypass DispatchAsync's gate). The daemon's own approved
-        // pending execution is exempt (it carries the internal marker).
-        if (_pending.Active(DateTimeOffset.UtcNow) != null
-            && !PendingConfirmationStore.IsStopCommand(cmd)
-            && !PendingConfirmationStore.IsPendingStatusCommand(cmd)
-            && req.PendingExecutionMarker != "imperium-daemon-approved")
+        // pending execution is exempt (it carries the internal marker) — the
+        // record is in Executing right now and must never freeze itself
+        // (finding 9). Per-step re-gating at execution time happens in the
+        // batch case; this gate only stops non-marker steps while a pending
+        // is active.
+        if (_pending.EvaluateGateForApprovedExecution(cmd, RiskLevel.Safe,
+                req.PendingExecutionMarker == "imperium-daemon-approved", DateTimeOffset.UtcNow)
+            == PendingGateDecision.RejectFrozen)
             return Error("pending_active", "Frozen: konfirmasi pending harus diselesaikan user dulu.");
 
         switch (cmd)
@@ -527,7 +543,10 @@ internal sealed class CommandDispatcher
             case "right_click":
             {
                 var win = req.Hwnd.HasValue || !string.IsNullOrEmpty(req.App) ? ResolveWindow(req.Hwnd, req.App) : null;
-                var check = _policy.CheckApp(win?.Process ?? "desktop", isTextOrKeyInput: false);
+                // Policy is judged on the REAL target process (window /
+                // element / point), never a "desktop" placeholder: omitting
+                // hwnd/app must not dodge BlockedApps (finding 10).
+                var check = _policy.CheckApp(TargetProcessName(req, win), isTextOrKeyInput: false);
                 if (!check.Allowed) return Error("policy_blocked", check.Reason!);
 
                 // For expect polling on coordinate clicks, fall back to the
@@ -604,7 +623,7 @@ internal sealed class CommandDispatcher
             case "move":
             {
                 if (!req.X.HasValue || !req.Y.HasValue) return Error("missing_coords", "Specify x and y.");
-                var check = _policy.CheckApp("desktop", isTextOrKeyInput: false);
+                var check = _policy.CheckApp(TargetProcessName(req, null), isTextOrKeyInput: false);
                 if (!check.Allowed) return Error("policy_blocked", check.Reason!);
                 _overlay.MoveGhostCursor(req.X.Value, req.Y.Value, ripple: false);
                 InputEngine.Move(req.X.Value, req.Y.Value, animate: req.Animate ?? false);
@@ -613,7 +632,7 @@ internal sealed class CommandDispatcher
 
             case "drag":
             {
-                var check = _policy.CheckApp("desktop", isTextOrKeyInput: false);
+                var check = _policy.CheckApp(TargetProcessName(req, null), isTextOrKeyInput: false);
                 if (!check.Allowed) return Error("policy_blocked", check.Reason!);
                 var pts = new List<(int X, int Y)>();
                 if (req.Points != null && req.Points.Count >= 2)
@@ -646,7 +665,7 @@ internal sealed class CommandDispatcher
 
             case "scroll":
             {
-                var check = _policy.CheckApp("desktop", isTextOrKeyInput: false);
+                var check = _policy.CheckApp(TargetProcessName(req, null), isTextOrKeyInput: false);
                 if (!check.Allowed) return Error("policy_blocked", check.Reason!);
                 var (cx, cy) = InputEngine.GetCursorPos();
                 int tx = req.X ?? cx;
@@ -659,7 +678,7 @@ internal sealed class CommandDispatcher
             case "key" or "keys" or "hotkey":
             {
                 var win = req.Hwnd.HasValue || !string.IsNullOrEmpty(req.App) ? ResolveWindow(req.Hwnd, req.App) : null;
-                var check = _policy.CheckApp(win?.Process ?? "desktop", isTextOrKeyInput: true);
+                var check = _policy.CheckApp(TargetProcessName(req, win), isTextOrKeyInput: true);
                 if (!check.Allowed) return Error("policy_blocked", check.Reason!);
                 if (string.IsNullOrWhiteSpace(req.Keys)) return Error("missing_keys", "Specify 'keys'.");
                 var expectWindow = win ?? ResolveWindow(req.Hwnd, req.App);
@@ -683,7 +702,7 @@ internal sealed class CommandDispatcher
             case "type":
             {
                 var win = req.Hwnd.HasValue || !string.IsNullOrEmpty(req.App) ? ResolveWindow(req.Hwnd, req.App) : null;
-                var check = _policy.CheckApp(win?.Process ?? "desktop", isTextOrKeyInput: true);
+                var check = _policy.CheckApp(TargetProcessName(req, win), isTextOrKeyInput: true);
                 if (!check.Allowed) return Error("policy_blocked", check.Reason!);
                 if (req.Text == null) return Error("missing_text", "Specify 'text'.");
                 var expectWindow = win ?? ResolveWindow(req.Hwnd, req.App);
@@ -724,7 +743,9 @@ internal sealed class CommandDispatcher
                     }
                     ct.ThrowIfCancellationRequested();
                     _overlay.SetStatus("ACTING", $"Typing ({req.Text.Length} chars)");
-                    InputEngine.TypeUnicode(req.Text);
+                    // Kill-switch token: a stop mid-typing halts between
+                    // chunks instead of finishing the burst (finding 11).
+                    InputEngine.TypeUnicode(req.Text, ct);
                     if (win != null) _uia.Invalidate(win.Hwnd);
                     if (req.SettleMs is > 0) Thread.Sleep(Math.Min(req.SettleMs.Value, 3000));
                     _overlay.SetStatus("READY", $"Typed {req.Text.Length} chars");
@@ -736,7 +757,7 @@ internal sealed class CommandDispatcher
             case "paste":
             {
                 var win = req.Hwnd.HasValue || !string.IsNullOrEmpty(req.App) ? ResolveWindow(req.Hwnd, req.App) : null;
-                var check = _policy.CheckApp(win?.Process ?? "desktop", isTextOrKeyInput: true);
+                var check = _policy.CheckApp(TargetProcessName(req, win), isTextOrKeyInput: true);
                 if (!check.Allowed) return Error("policy_blocked", check.Reason!);
                 if (req.Text == null) return Error("missing_text", "Specify 'text'.");
                 var expectWindow = win ?? ResolveWindow(req.Hwnd, req.App);
@@ -747,7 +768,7 @@ internal sealed class CommandDispatcher
                 {
                     ct.ThrowIfCancellationRequested();
                     if (win != null) WindowManager.FocusWindow(win.Hwnd);
-                    bool usedClipboard = InputEngine.PasteClipboard(req.Text, req.SettleMs ?? 140);
+                    bool usedClipboard = InputEngine.PasteClipboard(req.Text, req.SettleMs ?? 140, ct);
                     if (win != null) _uia.Invalidate(win.Hwnd);
                     _overlay.SetStatus("READY", $"Pasted {req.Text.Length} chars");
                     return ApplyExpect(req, expectWindow, ct, PostActionResponse(win, req, usedClipboard ? $"Pasted {req.Text.Length} chars." : $"Clipboard busy; typed {req.Text.Length} chars via Unicode."));
@@ -792,7 +813,7 @@ internal sealed class CommandDispatcher
                         WindowManager.FocusWindow(win.Hwnd);
                         InputEngine.Click(entry.Node.Bounds.CenterX, entry.Node.Bounds.CenterY);
                         InputEngine.SendKeysChord("ctrl+a");
-                        InputEngine.TypeUnicode(req.Text);
+                        InputEngine.TypeUnicode(req.Text, ct);
                         ok = true;
                     }
                     _overlay.MoveGhostCursor(entry.Node.Bounds.CenterX, entry.Node.Bounds.CenterY, ripple: true, rippleColor: "#34D399");
@@ -917,8 +938,9 @@ internal sealed class CommandDispatcher
                 var ct = _policy.BeginAction($"Batch ({req.Steps.Count} steps)");
                 try
                 {
-                    foreach (var step in req.Steps)
+                    for (int stepIndex = 0; stepIndex < req.Steps.Count; stepIndex++)
                     {
+                        var step = req.Steps[stepIndex];
                         if (_policy.IsStopped || ct.IsCancellationRequested)
                         {
                             results.Add(Error("stopped", "Stopped by kill-switch."));
@@ -927,6 +949,53 @@ internal sealed class CommandDispatcher
                         step.Hwnd ??= req.Hwnd;
                         step.App ??= req.App;
                         step.FrameToken ??= req.FrameToken;
+                        // Propagate the creation-time baseline for THIS step
+                        // index so nested batches compare against approval.
+                        if (req.InternalBatchBaseline != null && stepIndex < req.InternalBatchBaseline.Count
+                            && step.InternalBatchBaseline == null)
+                        {
+                            // Nested sub-batch: flatten to a single baseline
+                            // entry list is the parent's; the sub-batch's own
+                            // steps capture their baselines when it runs via
+                            // its own GateStepAtExecution recursion. Here we
+                            // only ensure the sub-step index maps correctly.
+                            step.InternalBatchBaseline = req.InternalBatchBaseline;
+                        }
+
+                        // Per-step execution-time gate (finding 5): re-resolve
+                        // the step's LIVE targets/focus and re-classify the
+                        // step itself right before it runs. A step that was
+                        // Safe at batch-start time can become dangerous
+                        // after earlier steps move focus (click Password
+                        // field -> untargeted type must Confirm, and since
+                        // this batch already runs approved-by-Safe, a newly
+                        // Confirm/Block step HALTS the batch fail-closed
+                        // instead of executing). A stale id from an earlier
+                        // frame fails resolution here and halts the same way.
+                        var stepVerdict = GateStepAtExecution(step, stepIndex);
+                        if (stepVerdict != null)
+                        {
+                            results.Add(new ImperiumResponse
+                            {
+                                Ok = false,
+                                Code = stepVerdict.Level == RiskLevel.Block ? "blocked" : "confirmation_required",
+                                Error = $"Batch halted at step {stepIndex + 1}/{req.Steps.Count}: {stepVerdict.Summary} — {stepVerdict.Reason} " +
+                                        "Step tidak dijalankan (fail-closed: perubahan fokus/target antar step terdeteksi). " +
+                                        "Jalankan step ini sebagai request terpisah agar bisa dikonfirmasi user.",
+                                Message = stepVerdict.Summary,
+                                Data = new Dictionary<string, object?>
+                                {
+                                    ["risk_level"] = stepVerdict.Level.ToString().ToLowerInvariant(),
+                                    ["risk_reason"] = stepVerdict.Reason,
+                                    ["action_summary"] = stepVerdict.Summary,
+                                    ["action_detail"] = RiskClassifier.BuildConfirmDetail(step, stepVerdict.Summary),
+                                    ["batch_step"] = stepIndex + 1,
+                                    ["halted"] = true
+                                }
+                            });
+                            break;
+                        }
+
                         var stepSw = Stopwatch.StartNew();
                         var res = ExecuteCore(step, (step.Command ?? "").Trim().ToLowerInvariant());
                         stepSw.Stop();
@@ -968,13 +1037,177 @@ internal sealed class CommandDispatcher
         }
     }
 
+    // Execution-time per-step gate for batch steps (finding 5): re-resolve
+    // the step's live target/focus facts and re-classify the step right
+    // before it runs. Returns a non-Safe verdict when the step must NOT
+    // run (the batch halts fail-closed); null when the step may run.
+    //
+    // Approved batches: the user approved the batch AS CLASSIFIED at
+    // creation. The InternalBatchBaseline captured then is injected onto
+    // the stored clone, so a step runs at exactly its approved level and
+    // halts only when its LIVE level escalated beyond baseline (focus
+    // moved onto a password field by an earlier step, stale id, ...).
+    // Without baselines (a plain Safe batch never stored as pending) any
+    // Confirm/Block halts — the fail-closed default.
+    private RiskVerdict? GateStepAtExecution(ImperiumRequest step, int stepIndex)
+    {
+        EnrichResolvedTargets(step, step.Hwnd, step.FrameToken);
+        var verdict = RiskClassifier.Classify(step);
+        var baseline = step.InternalBatchBaseline;
+        if (baseline != null && stepIndex >= 0 && stepIndex < baseline.Count)
+        {
+            var approvedLevel = ParseLevel(baseline[stepIndex]);
+            if (verdict.Level <= approvedLevel) return null;
+            return verdict;
+        }
+        return verdict.Level == RiskLevel.Safe ? null : verdict;
+    }
+
+    private static RiskLevel ParseLevel(string? name) => (name ?? string.Empty).Trim().ToLowerInvariant() switch
+    {
+        "block" => RiskLevel.Block,
+        "confirm" => RiskLevel.Confirm,
+        _ => RiskLevel.Safe
+    };
+
+    // Captures named per-step risk levels for a (possibly nested) batch at
+    // pending-creation time. Nested batch steps flatten to the sub-batch's
+    // own worst level (their steps re-gate when the sub-batch executes).
+    private static List<string> CaptureBatchBaselines(ImperiumRequest req)
+    {
+        var levels = new List<string>();
+        if (req.Steps == null) return levels;
+        foreach (var step in req.Steps)
+            levels.Add(RiskClassifier.Classify(step).Level.ToString().ToLowerInvariant());
+        return levels;
+    }
+
+    // Fills Focused* from the currently focused element (untargeted
+    // type/paste land there). Best-effort: unknown focus leaves facts null.
+    private static void FillFocusedFacts(ImperiumRequest req)
+    {
+        try
+        {
+            var focused = UiaEngine.FocusedElement();
+            if (focused != null)
+            {
+                req.FocusedIsPassword = UiaEngine.ReadIsPassword(focused);
+                req.FocusedIsInput = IsInputRole(UiaEngine.RoleOf(focused));
+            }
+        }
+        catch
+        {
+            // Unknown focus stays unknown.
+        }
+    }
+
+    // The REAL process a request will act on (finding 10): an explicit
+    // hwnd/app window wins; otherwise the window owning the target element
+    // by id/name (ExecuteCore resolves the same way); otherwise the
+    // foreground/focused window's process; coordinate clicks/moves judge
+    // the foreground window at the point. Returns null (fail-closed in
+    // PolicyGuard.CheckApp) when no process can be determined — an agent
+    // omitting hwnd/app must never dodge BlockedApps/ClickOnlyApps.
+    private string? TargetProcessName(ImperiumRequest req, WindowInfo? win)
+    {
+        if (win != null && !string.IsNullOrWhiteSpace(win.Process)) return win.Process;
+        try
+        {
+            if (req.Hwnd.HasValue && req.Hwnd.Value != 0)
+            {
+                var p = ProcessOfHwnd(req.Hwnd.Value);
+                if (!string.IsNullOrWhiteSpace(p)) return p;
+            }
+            if (!string.IsNullOrWhiteSpace(req.App))
+            {
+                var byApp = ResolveWindow(null, req.App);
+                if (byApp != null && !string.IsNullOrWhiteSpace(byApp.Process)) return byApp.Process;
+            }
+            if (req.Id.HasValue || TargetedByNameRoleAutomationId(req))
+            {
+                var fh = req.Hwnd ?? NativeMethods.GetForegroundWindow().ToInt64();
+                if (fh != 0)
+                {
+                    var entry = _uia.Resolve(fh, req.Id, req.Name, req.Role, req.AutomationId, req.FrameToken);
+                    if (entry != null)
+                    {
+                        var p = ProcessOfElement(entry.Element) ?? ProcessOfHwnd(fh);
+                        if (!string.IsNullOrWhiteSpace(p)) return p;
+                    }
+                }
+            }
+            if (req.X.HasValue && req.Y.HasValue)
+            {
+                var p = ProcessOfPoint(req.X.Value, req.Y.Value);
+                if (!string.IsNullOrWhiteSpace(p)) return p;
+            }
+            var fp = FocusedProcessName();
+            if (!string.IsNullOrWhiteSpace(fp)) return fp;
+            var fg = ResolveWindow(null, null);
+            if (fg != null && !string.IsNullOrWhiteSpace(fg.Process)) return fg.Process;
+        }
+        catch { }
+        return null;
+    }
+
+    private static string? ProcessOfHwnd(long hwnd)
+    {
+        try
+        {
+            return WindowManager.GetWindowInfo(hwnd)?.Process;
+        }
+        catch { return null; }
+    }
+
+    private static string? ProcessOfElement(System.Windows.Automation.AutomationElement el)
+    {
+        try
+        {
+            var pidObj = el.GetCurrentPropertyValue(System.Windows.Automation.AutomationElement.ProcessIdProperty);
+            if (pidObj is not int pid || pid <= 0) return null;
+            using var proc = System.Diagnostics.Process.GetProcessById(pid);
+            return proc.ProcessName;
+        }
+        catch { return null; }
+    }
+
+    private static string? FocusedProcessName()
+    {
+        try
+        {
+            var focused = UiaEngine.FocusedElement();
+            if (focused != null)
+            {
+                var p = ProcessOfElement(focused);
+                if (!string.IsNullOrWhiteSpace(p)) return p;
+            }
+        }
+        catch { }
+        return null;
+    }
+
+    private static string? ProcessOfPoint(int x, int y)
+    {
+        try
+        {
+            var pt = new NativeMethods.POINT { X = x, Y = y };
+            var h = NativeMethods.WindowFromPoint(pt);
+            if (h == nint.Zero) return null;
+            return ProcessOfHwnd(h.ToInt64());
+        }
+        catch { return null; }
+    }
+
     // Resolve the target element BEFORE risk classification (fail-closed):
     // for click/type/paste/set_value fill Resolved* — label, role and UIA
     // IsPassword — from the UIA cache. A click by id that cannot be resolved
     // (no hwnd/app/foreground window, id not in cache, resolve throws) keeps
     // Resolved* blank, and RiskClassifier Confirms it instead of guessing
     // Safe from an absent label. For untargeted type/paste (text goes to
-    // whatever has focus) fill Focused* from the focused element.
+    // whatever has focus) fill Focused* from the focused element — paste
+    // with an explicit target ALSO fills Focused* because ExecuteCore's
+    // paste always writes to the focused element, so the focused element
+    // is what must be judged (finding 11).
     // Best-effort: any failure leaves facts null (unknown). Recurses into
     // batch steps, propagating hwnd/frame_token like ExecuteCore does.
     private void EnrichResolvedTargets(ImperiumRequest req, long? inheritedHwnd, string? inheritedFrameToken)
@@ -1019,6 +1252,15 @@ internal sealed class CommandDispatcher
             else if (cmd is "type" or "paste" && !targeted)
             {
                 // Untargeted text input lands in the focused element.
+                FillFocusedFacts(req);
+            }
+            else if (cmd == "paste" && targeted)
+            {
+                // Paste ignores its declared target and always writes to
+                // the focused element (ExecuteCore): judge the ACTUAL
+                // focused element too, so a targeted paste into a focused
+                // password field Confirms even when the declared target
+                // resolved to a harmless label.
                 try
                 {
                     var focused = UiaEngine.FocusedElement();
@@ -1030,8 +1272,8 @@ internal sealed class CommandDispatcher
                 }
                 catch
                 {
-                    // Unknown focus stays unknown; classifier fails closed
-                    // only when focus is an unverified input field.
+                    // Unknown focus stays unknown; targeted-paste resolve
+                    // failure already fails closed in the classifier.
                 }
             }
         }
@@ -1287,9 +1529,14 @@ internal sealed class CommandDispatcher
         try
         {
             var nowMs = Environment.TickCount64;
+            // Panel detail is built ONLY from classifier/daemon facts
+            // (BuildConfirmDetail): launch args, every risky batch step,
+            // out_path writes. The agent-supplied Reason is deliberately
+            // NOT shown as panel text — an agent could write "aman, sudah
+            // disetujui user" there to mislead the approver (finding 7).
             _overlay.ShowConfirmation(
                 "Konfirmasi diperlukan",
-                "Klik Approve hanya bila Anda mengenali aksi ini.",
+                RiskClassifier.BuildConfirmDetail(rec.Request, rec.Summary),
                 rec.Summary, rec.Reason,
                 nowMs,
                 (long)PendingConfirmationStore.ApproveDelay.TotalMilliseconds,
@@ -1391,6 +1638,12 @@ internal sealed class CommandDispatcher
             else
             {
                 stored.PendingExecutionMarker = "imperium-daemon-approved";
+                // Re-inject the creation-time per-step baselines so the
+                // batch executor knows exactly which risk levels the user
+                // approved (finding 5/9): steps at baseline run, escalated
+                // steps halt fail-closed.
+                if (rec.BatchStepBaselines != null)
+                    stored.InternalBatchBaseline = new List<string>(rec.BatchStepBaselines);
                 result = await DispatchAsync(stored, acquireLock: true).ConfigureAwait(false);
                 _overlay.SetStatus("READY", $"Pending executed: {rec.Summary}");
             }

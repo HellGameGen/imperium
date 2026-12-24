@@ -306,8 +306,7 @@ internal static class McpServer
             timeout_ms = Int("Listen timeout in ms")
         }),
         Tool("imperium_pending_status", "Query a stored Confirm action by pending_id (status lookup only; cannot approve). Omit pending_id for the currently active pending.", new { pending_id = Str("Pending ID returned by a confirmation_required response") }),
-        Tool("imperium_stop", "Emergency kill-switch: immediately cancel active actions and release held inputs.", new { reason = Str("Optional reason") }),
-        Tool("imperium_resume", "Resume Imperium after kill-switch stop.", new { })
+        Tool("imperium_stop", "Emergency kill-switch: immediately cancel active actions and release held inputs. NOTE: there is deliberately NO imperium_resume tool — resume is a physical user action via the tray menu only; agent resume requests are Blocked.", new { reason = Str("Optional reason") })
     ];
 
     private static object Tool(string name, string description, object properties, string[]? required = null) => new

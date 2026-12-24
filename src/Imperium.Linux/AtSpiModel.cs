@@ -17,15 +17,15 @@ internal sealed class AtSpiElementData
     public string RoleName { get; init; } = string.Empty;
     /// <summary>AT-SPI role enum as returned by GetRole.</summary>
     public uint Role { get; init; }
-    /// <summary>AT-SPI state names as returned by GetStateSet (e.g. "sensitive", "showing").</summary>
+    /// <summary>AT-SPI state names decoded from the Accessible.State property (au enum set) via AtSpiStateNames, e.g. "sensitive", "showing".</summary>
     public IReadOnlyList<string> States { get; init; } = Array.Empty<string>();
     /// <summary>Component.GetExtents (coord type 0 = screen) when available.</summary>
     public RectInfo? Bounds { get; init; }
     /// <summary>Action interface: action names, e.g. ["click", "press", "release"].</summary>
     public IReadOnlyList<string> ActionNames { get; init; } = Array.Empty<string>();
-    /// <summary>True when the element exposes the Action interface (GetInterfaces).</summary>
+    /// <summary>True when the element exposes the Action interface (Accessible.Interfaces property).</summary>
     public bool HasActionInterface { get; init; }
-    /// <summary>True when the element exposes the EditableText interface (GetInterfaces).</summary>
+    /// <summary>True when the element exposes the EditableText interface (Accessible.Interfaces property).</summary>
     public bool HasEditableTextInterface { get; init; }
     public int Depth { get; init; }
 }
@@ -36,6 +36,57 @@ internal sealed class AtSpiElementData
 /// <see cref="ResolvedIsInput"/>) the risk gate consumes. No D-Bus, no IO:
 /// everything here runs on fake data in tests.
 /// </summary>
+internal static class AtSpiStateNames
+{
+    /// <summary>
+    /// AT-SPI2 StateType enum (AtspiStateType) -> state name as used by
+    /// <see cref="AtSpiElementData.States"/>. Values from the official
+    /// atspi-state-types.h table (ATSPI_STATE_*: INVALID=0, ACTIVE=1,
+    /// ARMED=2, BUSY=3, CHECKED=4, COLLAPSED=5, DEFUNCT=6, EDITABLE=7,
+    /// ENABLED=8, EXPANDABLE=9, EXPANDED=10, FOCUSABLE=11, FOCUSED=12,
+    /// HORIZONTAL=13, ICONIFIED=14, MODAL=15, MULTI_LINE=16, MULTISELECTABLE=17,
+    /// OPAQUE=18, PRESSED=19, RESIZABLE=20, SELECTABLE=21, SELECTED=22,
+    /// SENSITIVE=23, SHOWING=24, SINGLE_LINE=25, STALE=26, TRANSIENT=27,
+    /// VERTICAL=28, VISIBLE=29, MANAGES_DESCENDANTS=30, INDETERMINATE=31,
+    /// TRUNCATED=32, REQUIRED=33, ACTIVE_DESCENDANT=34, ...). Unknown values
+    /// map to an empty name and are skipped by the mapper's state checks
+    /// (they never match "sensitive"/"showing"/"focusable"/"defunct").
+    /// </summary>
+    public static string NameOf(uint state) => state switch
+    {
+        0 => "invalid",
+        1 => "active",
+        2 => "armed",
+        3 => "busy",
+        4 => "checked",
+        5 => "collapsed",
+        6 => "defunct",
+        7 => "editable",
+        8 => "enabled",
+        9 => "expandable",
+        10 => "expanded",
+        11 => "focusable",
+        12 => "focused",
+        13 => "horizontal",
+        14 => "iconified",
+        15 => "modal",
+        16 => "multi_line",
+        17 => "multiselectable",
+        19 => "pressed",
+        20 => "resizable",
+        21 => "selectable",
+        22 => "selected",
+        23 => "sensitive",
+        24 => "showing",
+        25 => "single_line",
+        26 => "stale",
+        27 => "transient",
+        28 => "vertical",
+        29 => "visible",
+        _ => string.Empty
+    };
+}
+
 internal static class AtSpiMapper
 {
     /// <summary>

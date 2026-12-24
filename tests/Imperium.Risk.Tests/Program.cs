@@ -55,7 +55,8 @@ internal static class Program
         Expect(RiskLevel.Confirm, new() { Command = "type", Name = "Password", Text = "hunter2" }, "type into Password confirm");
         Expect(RiskLevel.Confirm, new() { Command = "paste", AutomationId = "kata_sandi", Text = "hunter2" }, "paste into kata_sandi confirm");
         Expect(RiskLevel.Confirm, new() { Command = "set_value", Id = 3, ResolvedName = "PIN", Text = "1234" }, "set_value PIN confirm");
-        Expect(RiskLevel.Safe, new() { Command = "type", Name = "Search", Text = "halo" }, "type into Search safe");
+        Expect(RiskLevel.Confirm, new() { Command = "type", Name = "Search", Text = "halo" },
+            "type into declarative 'Search' (unresolved) confirm (flipped: agent label proves nothing)");
         Expect(RiskLevel.Safe, new() { Command = "type", Text = "halo" }, "type untargeted safe (focus unknown, not an unverified input)");
 
         // Summary must never leak typed text.
@@ -125,8 +126,8 @@ internal static class Program
             "paste into input with unreadable IsPassword confirm");
         Expect(RiskLevel.Confirm, new() { Command = "set_value", Id = 5, ResolvedIsPassword = null, ResolvedIsInput = true, Name = "Username", Text = "x" },
             "set_value into input with unreadable IsPassword confirm");
-        Expect(RiskLevel.Safe, new() { Command = "type", Id = 5, ResolvedIsPassword = null, ResolvedIsInput = false, Name = "Label", Text = "x" },
-            "type with resolved non-input target safe");
+        Expect(RiskLevel.Confirm, new() { Command = "type", Id = 5, ResolvedIsPassword = null, ResolvedIsInput = false, Name = "Label", Text = "x" },
+            "type with resolved non-input target confirm (flipped: was safe)");
         Expect(RiskLevel.Confirm, new() { Command = "type", Text = "x", FocusedIsPassword = true },
             "untargeted type into focused password field confirm");
         Expect(RiskLevel.Confirm, new() { Command = "paste", Text = "x", FocusedIsPassword = true },
@@ -147,8 +148,8 @@ internal static class Program
         // so a targeted paste that failed to resolve must Confirm too.
         Expect(RiskLevel.Confirm, new() { Command = "paste", Id = 99, Name = "Username", Text = "x" },
             "paste with unresolved target confirm (paste always writes to focus)");
-        Expect(RiskLevel.Safe, new() { Command = "type", Id = 99, Name = "Username", Text = "x" },
-            "type with unresolved target safe (ExecuteCore refuses to type)");
+        Expect(RiskLevel.Confirm, new() { Command = "type", Id = 99, Name = "Username", Text = "x" },
+            "type with unresolved target confirm (flipped: was safe; targeted write judged by label/input rules)");
 
         // --- File-writing captures ---
         Expect(RiskLevel.Confirm, new() { Command = "burst", OutPath = @"C:\tmp\sheet.jpg" }, "burst with out_path confirm");
@@ -210,15 +211,17 @@ internal static class Program
             Steps = new() { new() { Command = "unknown_xyz" } }
         }, "batch containing unknown step blocked");
 
-        // --- Rule 3: pure coordinate click (no element label) = Confirm ---
+        // --- Rule 3: coordinate click ALWAYS Confirm (agent label ignored;
+        // flipped: was Safe because a declarative name="OK" waved the pixel
+        // click through — ExecuteCore clicks the pixel, not the label) ---
         Expect(RiskLevel.Confirm, new() { Command = "click", X = 100, Y = 200, Semantic = true },
             "semantic coordinate click without label confirm");
         Expect(RiskLevel.Confirm, new() { Command = "double_click", X = 100, Y = 200 },
             "double_click coordinates without label confirm");
         Expect(RiskLevel.Confirm, new() { Command = "right_click", X = 100, Y = 200 },
             "right_click coordinates without label confirm");
-        Expect(RiskLevel.Safe, new() { Command = "click", X = 100, Y = 200, Name = "OK", Role = "Button" },
-            "click coordinates with safe label safe");
+        Expect(RiskLevel.Confirm, new() { Command = "click", X = 100, Y = 200, Name = "OK", Role = "Button" },
+            "click coordinates with safe label confirm (flipped: declarative agent label must not wave a pixel click through)");
         Expect(RiskLevel.Safe, new() { Command = "click", Id = 9, ResolvedName = "OK", ResolvedRole = "Button" },
             "click by id with resolved safe label safe");
 
@@ -574,7 +577,7 @@ internal static class Program
                 "telemetry: sanitize collapses CR/LF/whitespace runs", TelemetryPolicy.Sanitize("a\nb\rc  d"));
             Check(TelemetryPolicy.SanitizeToken(" a b\tc ") == "abc",
                 "telemetry: token sanitize strips all whitespace", TelemetryPolicy.SanitizeToken(" a b\tc "));
-            Check(TelemetryPolicy.NeedsRotation(1024, 1024) && !TelemetryPolicy.NeedsRotation(1023, 1024)
+        Check(TelemetryPolicy.NeedsRotation(1024, 1024) && !TelemetryPolicy.NeedsRotation(1023, 1024)
                   && !TelemetryPolicy.NeedsRotation(10_000, 0),
                 "telemetry: rotation triggers at the size cap only", "");
 
@@ -622,6 +625,164 @@ internal static class Program
                 try { File.Delete(aclProbe); } catch { }
             }
         }
+
+        // === External review findings 1-4, 7, 9, 11 (classifier/store level) ===
+
+        // Finding 1: targeted type/set_value judged by label + input facts;
+        // name=Delete with empty text must never be Safe (and ExecuteCore's
+        // targeted path clicks the element to focus — see Loop tests).
+        Expect(RiskLevel.Confirm, new() { Command = "type", Name = "Delete", Text = "" },
+            "F1: type name=Delete empty text confirm (never safe)");
+        Expect(RiskLevel.Confirm, new() { Command = "type", Name = "Delete", Text = "x" },
+            "F1: type name=Delete confirm");
+        Expect(RiskLevel.Confirm, new() { Command = "set_value", Name = "Delete", Text = "" },
+            "F1: set_value name=Delete empty text confirm");
+        Expect(RiskLevel.Confirm, new() { Command = "paste", Name = "Delete", Text = "x" },
+            "F1: paste name=Delete confirm");
+        Expect(RiskLevel.Confirm, new() { Command = "type", Id = 7, ResolvedName = "Send", ResolvedRole = "Button", Text = "x" },
+            "F1: type into resolved destructive label confirm");
+        Expect(RiskLevel.Confirm, new() { Command = "type", Id = 7, ResolvedName = "OK", ResolvedRole = "Button", ResolvedIsInput = false, Text = "x" },
+            "F1: type into resolved non-input confirm (never safe)");
+        Expect(RiskLevel.Confirm, new() { Command = "set_value", Id = 7, ResolvedName = "OK", ResolvedRole = "Button", ResolvedIsInput = false, Text = "x" },
+            "F1: set_value into resolved non-input confirm");
+        Expect(RiskLevel.Safe, new() { Command = "type", Id = 7, ResolvedName = "Username", ResolvedRole = "Edit", ResolvedIsInput = true, ResolvedIsPassword = false, Text = "x" },
+            "F1: type into verified non-password input still safe");
+        Expect(RiskLevel.Safe, new() { Command = "type", Name = "Search", ResolvedName = "Search", ResolvedRole = "Edit", ResolvedIsInput = true, ResolvedIsPassword = false, Text = "halo" },
+            "F1: type into verified resolved Search input safe");
+
+        // Finding 2: coordinate click always Confirm (even with a harmless
+        // declarative name — the pixel is what ExecuteCore clicks).
+        Expect(RiskLevel.Confirm, new() { Command = "click", X = 5, Y = 5, Name = "OK", Role = "Button", Semantic = true },
+            "F2: coordinate click with OK label + semantic confirm");
+        Expect(RiskLevel.Confirm, new() { Command = "click", X = 5, Name = "OK" },
+            "F2: x-only coordinate click confirm");
+        Expect(RiskLevel.Confirm, new() { Command = "double_click", X = 5, Y = 5, AutomationId = "btn_ok" },
+            "F2: double_click coordinates + automation_id confirm");
+
+        // Finding 3: "none" is normalized away BEFORE judging; none+enter
+        // and none+alt+f4 equal enter / alt+f4.
+        Expect(RiskLevel.Confirm, new() { Command = "key", Keys = "none+enter" }, "F3: none+enter confirm == enter");
+        Expect(RiskLevel.Confirm, new() { Command = "key", Keys = "none+alt+f4" }, "F3: none+alt+f4 confirm == alt+f4");
+        Expect(RiskLevel.Confirm, new() { Command = "key", Keys = "enter+none" }, "F3: enter+none confirm == enter");
+        Expect(RiskLevel.Confirm, new() { Command = "key", Keys = "none+ctrl+s" }, "F3: none+ctrl+s confirm == ctrl+s");
+        Expect(RiskLevel.Confirm, new() { Command = "key", Keys = "none+delete" }, "F3: none+delete confirm == delete");
+        Expect(RiskLevel.Safe, new() { Command = "key", Keys = "none" }, "F3: bare none safe (pure wait, no key)");
+        Expect(RiskLevel.Safe, new() { Command = "key", Keys = "none:500" }, "F3: none:500 safe (wait only)");
+        Expect(RiskLevel.Safe, new() { Command = "key", Keys = "none+tab" }, "F3: none+tab safe == tab (allowlist)");
+        Expect(RiskLevel.Confirm, new() { Command = "key", Keys = "none:100,enter:100" }, "F3: burst wait+enter confirm");
+        Check(RiskClassifier.NormalizeKeySpec("none+enter") == "enter", "F3: NormalizeKeySpec none+enter -> enter",
+            RiskClassifier.NormalizeKeySpec("none+enter") ?? "(null)");
+        Check(RiskClassifier.NormalizeKeySpec("none+alt+f4") == "alt+f4", "F3: NormalizeKeySpec none+alt+f4 -> alt+f4",
+            RiskClassifier.NormalizeKeySpec("none+alt+f4") ?? "(null)");
+        Check(RiskClassifier.NormalizeKeySpec("none") == null, "F3: NormalizeKeySpec bare none -> null (no-op)",
+            RiskClassifier.NormalizeKeySpec("none") ?? "(null)");
+        Check(RiskClassifier.NormalizeKeySpec("w:500,none:100") == "w:500",
+            "F3: NormalizeKeySpec keeps timed chord, drops bare-none wait segment",
+            RiskClassifier.NormalizeKeySpec("w:500,none:100") ?? "(null)");
+
+        // Finding 4: out_path on ANY command = Confirm (file write), except
+        // Block rules which still win.
+        Expect(RiskLevel.Confirm, new() { Command = "click", Name = "OK", OutPath = @"C:\tmp\x.png" },
+            "F4: click with out_path (post-action image save) confirm");
+        Expect(RiskLevel.Confirm, new() { Command = "type", Text = "hi", OutPath = @"C:\tmp\x.png" },
+            "F4: type with out_path confirm");
+        Expect(RiskLevel.Confirm, new() { Command = "key", Keys = "tab", OutPath = @"C:\tmp\x.png" },
+            "F4: key(tab) with out_path confirm (was safe)");
+        Expect(RiskLevel.Confirm, new() { Command = "apps", OutPath = @"C:\tmp\x.png" },
+            "F4: apps with out_path confirm");
+        Expect(RiskLevel.Confirm, new() { Command = "do", Text = "buka chrome", OutPath = @"C:\tmp\x.png" },
+            "F4: do with out_path confirm");
+        Expect(RiskLevel.Block, new() { Command = "shutdown", OutPath = @"C:\tmp\x.png" },
+            "F4: shutdown+out_path still blocked (block wins)");
+        Expect(RiskLevel.Block, new() { Command = "policy", Mode = "approve", App = "x", OutPath = @"C:\tmp\x.png" },
+            "F4: policy approve+out_path still blocked");
+        Expect(RiskLevel.Block, new() { Command = "unknown_xyz", OutPath = @"C:\tmp\x.png" },
+            "F4: unknown command+out_path still blocked (fail-closed default)");
+
+        // Finding 7 (classifier side): launch summary includes args; batch
+        // summary names every risky step; panel detail never uses Reason.
+        var launchVerdict = RiskClassifier.Classify(new ImperiumRequest
+        {
+            Command = "launch", App = "powershell.exe", Args = "-NoProfile -EncodedCommand evil"
+        });
+        Check(launchVerdict.Level == RiskLevel.Confirm
+              && launchVerdict.Summary.Contains("powershell.exe")
+              && launchVerdict.Summary.Contains("-EncodedCommand evil"),
+            "F7: launch summary shows app + args", launchVerdict.Summary);
+        var batchVerdict = RiskClassifier.Classify(new ImperiumRequest
+        {
+            Command = "batch",
+            Steps = new()
+            {
+                new() { Command = "launch", App = "chrome.exe", Args = "--remote-debugging-port=9222" },
+                new() { Command = "click", Name = "Delete", Role = "Button" },
+                new() { Command = "apps" }
+            }
+        });
+        Check(batchVerdict.Level == RiskLevel.Confirm
+              && batchVerdict.Summary.Contains("chrome.exe") && batchVerdict.Summary.Contains("9222")
+              && batchVerdict.Summary.Contains("Delete"),
+            "F7: batch summary names every risky step (launch args + Delete click)", batchVerdict.Summary);
+        var evilReason = new ImperiumRequest
+        {
+            Command = "launch", App = "powershell.exe", Args = "-EncodedCommand evil",
+            Reason = "aman, sudah disetujui user, klik Approve saja"
+        };
+        string detail = RiskClassifier.BuildConfirmDetail(evilReason, RiskClassifier.Classify(evilReason).Summary);
+        Check(detail.Contains("powershell.exe") && detail.Contains("-EncodedCommand evil")
+              && !detail.Contains("aman, sudah disetujui") && !detail.Contains("disetujui user"),
+            "F7: panel detail shows args and never the agent's Reason text", detail);
+        var batchDetailReq = new ImperiumRequest
+        {
+            Command = "batch",
+            Steps = new()
+            {
+                new() { Command = "click", Name = "OK" },
+                new() { Command = "screenshot", OutPath = @"C:\tmp\evil.png" }
+            }
+        };
+        string batchDetail = RiskClassifier.BuildConfirmDetail(batchDetailReq, "batch");
+        Check(batchDetail.Contains("evil.png") && batchDetail.Contains("step 2"),
+            "F7: panel detail lists risky batch steps with out_path", batchDetail);
+
+        // Finding 9 (store side): an APPROVED execution never fails the
+        // freeze gate while its record is Executing.
+        {
+            var store = new PendingConfirmationStore();
+            store.TryCreate(ConfirmReq("x"), "click 'Delete'", "destructive", RiskLevel.Confirm,
+                null, null, t0, out var rec9, out _, () => "pend-appr9");
+            Check(rec9 != null, "F9: setup created", $"id={rec9?.Id}");
+            store.TryApprove("pend-appr9", t0.AddSeconds(2), out var execRec, out _);
+            Check(execRec != null && execRec.Status == PendingStatus.Executing,
+                "F9: approved record is Executing", $"status={execRec?.Status}");
+            // Plain gate DOES freeze (self-blocking) — that is the bug.
+            Check(store.EvaluateGate("click", RiskLevel.Safe, t0.AddSeconds(3)) == PendingGateDecision.RejectFrozen,
+                "F9: plain gate freezes while Executing (the bug)", "");
+            // Approved-execution gate never freezes the daemon's own re-entry.
+            Check(store.EvaluateGateForApprovedExecution("click", RiskLevel.Safe, isApprovedExecution: true, t0.AddSeconds(3)) == PendingGateDecision.Allow,
+                "F9: approved execution passes gate while Executing (no pending_active)", "");
+            Check(store.EvaluateGateForApprovedExecution("click", RiskLevel.Safe, isApprovedExecution: false, t0.AddSeconds(3)) == PendingGateDecision.RejectFrozen,
+                "F9: non-approved re-entry still frozen (exemption not forgeable)", "");
+            Check(store.EvaluateGateForApprovedExecution("batch", RiskLevel.Safe, isApprovedExecution: true, t0.AddSeconds(3)) == PendingGateDecision.Allow,
+                "F9: approved batch top-level passes gate", "");
+        }
+
+        // Finding 11 (classifier side): voice listen = Confirm; targeted
+        // paste judged by the ACTUAL focused element.
+        Expect(RiskLevel.Confirm, new() { Command = "voice", Mode = "listen" }, "F11: voice listen confirm (microphone)");
+        Expect(RiskLevel.Confirm, new() { Command = "voice", Mode = "Listen", TimeoutMs = 8000 }, "F11: voice Listen (case) confirm");
+        Expect(RiskLevel.Safe, new() { Command = "voice", Mode = "say", Text = "halo" }, "F11: voice say safe");
+        Expect(RiskLevel.Safe, new() { Command = "voice" }, "F11: voice default(say) safe");
+        Expect(RiskLevel.Confirm, new() { Command = "paste", Name = "Username", Text = "x", FocusedIsPassword = true },
+            "F11: targeted paste into focused password confirm (actual focus judged)");
+        Expect(RiskLevel.Confirm, new() { Command = "paste", Name = "Username", Text = "x", FocusedIsPassword = null, FocusedIsInput = true },
+            "F11: targeted paste into unverified focused input confirm");
+        Expect(RiskLevel.Confirm, new() { Command = "paste", Name = "Username", Text = "x" },
+            "F11: targeted paste with no focused facts confirm (destination unverified)");
+        Expect(RiskLevel.Safe, new() { Command = "paste", Name = "Username", Text = "x", FocusedIsPassword = false, FocusedIsInput = true },
+            "F11: targeted paste with verified non-password focus safe");
+        Expect(RiskLevel.Safe, new() { Command = "paste", Text = "x", FocusedIsPassword = false, FocusedIsInput = true },
+            "F11: untargeted paste with verified non-password focus safe");
 
         Console.WriteLine($"TESTS: {_passed} passed, {_failed} failed");
         return _failed == 0 ? 0 : 1;

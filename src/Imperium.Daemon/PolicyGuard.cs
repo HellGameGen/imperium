@@ -55,7 +55,7 @@ internal sealed class PolicyGuard
         }
     }
 
-    public (bool Allowed, string? Reason) CheckApp(string processName, bool isTextOrKeyInput)
+    public (bool Allowed, string? Reason) CheckApp(string? processName, bool isTextOrKeyInput)
     {
         PolicyConfig p;
         lock (_lock) p = _policy;
@@ -63,15 +63,46 @@ internal sealed class PolicyGuard
         if (_stopped)
             return (false, "Stopped by kill-switch (call resume to continue).");
 
-        if (p.BlockedApps.Any(b => processName.Contains(b, StringComparison.OrdinalIgnoreCase)))
+        // Fail closed on an unknown target process (finding 10): an agent
+        // must not dodge BlockedApps/ClickOnlyApps by omitting hwnd/app and
+        // letting the dispatcher fall back to a placeholder like "desktop".
+        // Callers pass the REAL process of the target window / focused
+        // element; null/empty here means "could not determine" -> refuse
+        // text/key input (and treat clicks the same) rather than guess.
+        if (string.IsNullOrWhiteSpace(processName))
+            return (false, "Target process could not be determined (no hwnd/app/focused element); refusing to act blind (fail-closed policy).");
+
+        if (p.BlockedApps.Any(b => !string.IsNullOrWhiteSpace(b) && processName.Contains(b.Trim(), StringComparison.OrdinalIgnoreCase)))
             return (false, $"App '{processName}' is blocked by Imperium policy.");
 
-        if (p.RequireApproval && !p.AllowedApps.Any(a => processName.Contains(a, StringComparison.OrdinalIgnoreCase)))
+        if (p.RequireApproval && !p.AllowedApps.Any(a => !string.IsNullOrWhiteSpace(a) && processName.Contains(a.Trim(), StringComparison.OrdinalIgnoreCase)))
             return (false, $"App '{processName}' is not approved yet. Call policy approve first.");
 
-        if (isTextOrKeyInput && p.ClickOnlyApps.Any(c => processName.Contains(c, StringComparison.OrdinalIgnoreCase)))
+        if (isTextOrKeyInput && p.ClickOnlyApps.Any(c => !string.IsNullOrWhiteSpace(c) && processName.Contains(c.Trim(), StringComparison.OrdinalIgnoreCase)))
             return (false, $"App '{processName}' is click-only under Imperium policy.");
 
+        return (true, null);
+    }
+
+    /// <summary>
+    /// Pure policy verdict for a target process name (testable on any OS —
+    /// the daemon tests exercise this directly). Unknown/empty process
+    /// fail-closes; BlockedApps always refuse; ClickOnlyApps refuse
+    /// text/key input only; RequireApproval refuses unlisted apps.
+    /// Matching is a case-insensitive substring, same as production.
+    /// </summary>
+    public static (bool Allowed, string? Reason) EvaluateAppPolicy(PolicyConfig p, string? processName, bool isTextOrKeyInput, bool stopped)
+    {
+        if (stopped)
+            return (false, "Stopped by kill-switch (call resume to continue).");
+        if (string.IsNullOrWhiteSpace(processName))
+            return (false, "Target process could not be determined (no hwnd/app/focused element); refusing to act blind (fail-closed policy).");
+        if (p.BlockedApps.Any(b => !string.IsNullOrWhiteSpace(b) && processName.Contains(b.Trim(), StringComparison.OrdinalIgnoreCase)))
+            return (false, $"App '{processName}' is blocked by Imperium policy.");
+        if (p.RequireApproval && !p.AllowedApps.Any(a => !string.IsNullOrWhiteSpace(a) && processName.Contains(a.Trim(), StringComparison.OrdinalIgnoreCase)))
+            return (false, $"App '{processName}' is not approved yet. Call policy approve first.");
+        if (isTextOrKeyInput && p.ClickOnlyApps.Any(c => !string.IsNullOrWhiteSpace(c) && processName.Contains(c.Trim(), StringComparison.OrdinalIgnoreCase)))
+            return (false, $"App '{processName}' is click-only under Imperium policy.");
         return (true, null);
     }
 

@@ -104,13 +104,19 @@ internal static class InputEngine
         }
     }
 
-    public static void TypeUnicode(string text)
+    public static void TypeUnicode(string text, CancellationToken ct = default)
     {
         if (string.IsNullOrEmpty(text)) return;
         // Chunk in batches of 128 chars to avoid SendInput buffer limits while remaining ultra-fast.
+        // The cancellation token is checked BETWEEN chunks: a kill-switch
+        // (Esc / stop / Ctrl+Alt+F12 -> PolicyGuard.TriggerStop cancels the
+        // action token) must halt a long-running typing burst instead of
+        // letting it run to completion. Already-sent chunks cannot be
+        // unsent; the throw stops further input.
         const int chunkSize = 128;
         for (int start = 0; start < text.Length; start += chunkSize)
         {
+            ct.ThrowIfCancellationRequested();
             int len = Math.Min(chunkSize, text.Length - start);
             var inputs = new List<NativeMethods.INPUT>(len * 2);
             for (int i = 0; i < len; i++)
@@ -189,7 +195,7 @@ internal static class InputEngine
         }
     }
 
-    public static bool PasteClipboard(string text, int settleAfterMs = 140)
+    public static bool PasteClipboard(string text, int settleAfterMs = 140, CancellationToken ct = default)
     {
         bool copied = false;
         for (int attempt = 0; attempt < 3 && !copied; attempt++)
@@ -211,7 +217,7 @@ internal static class InputEngine
         if (!copied)
         {
             // Safe fallback: direct Unicode typing if clipboard stays locked by another app
-            TypeUnicode(text);
+            TypeUnicode(text, ct);
             return false;
         }
         Thread.Sleep(25);

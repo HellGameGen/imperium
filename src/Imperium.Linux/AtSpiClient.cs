@@ -111,7 +111,10 @@ internal sealed class AtSpiClient : IDisposable
         };
     }
 
-    /// <summary>Application object references from the registry: (bus_name, object_path) pairs.</summary>
+    /// <summary>(bus_name, object_path) registry references, read per spec:
+    /// <c>GetApplications</c> returns <c>a(so)</c> on
+    /// <c>org.a11y.atspi.Registry</c>; each item is a struct (bus-name
+    /// string, object-path string).</summary>
     public IReadOnlyList<(string BusName, string ObjectPath)> GetApplications()
     {
         var result = _a11y.Call(
@@ -133,12 +136,40 @@ internal sealed class AtSpiClient : IDisposable
         return apps;
     }
 
+    /// <summary>Registry root reference per spec: <c>GetRoot</c> on
+    /// <c>org.a11y.atspi.Registry</c> returns <c>(so)</c> (bus name,
+    /// object path of the desktop root). Falls back to an empty-path
+    /// sentinel when the registry does not implement it.</summary>
+    public (string BusName, string ObjectPath)? GetRoot()
+    {
+        try
+        {
+            var result = _a11y.Call(
+                "org.a11y.atspi.Registry", "/org/a11y/atspi/registry",
+                "org.a11y.atspi.Registry", "GetRoot",
+                args: Array.Empty<DbusConnection.DbusValue>(), signature: string.Empty, timeout: _timeout);
+            if (result.Count >= 2)
+            {
+                string bus = result[0].AsString() ?? string.Empty;
+                string path = result[1].AsString() ?? string.Empty;
+                if (bus.Length > 0 && path.Length > 0) return (bus, path);
+            }
+        }
+        catch (DbusConnection.DbusErrorException) { /* registry without GetRoot */ }
+        return null;
+    }
+
     /// <summary>
     /// Snapshot of one application tree: breadth-first from the application
-    /// root, bounded by maxNodes/maxDepth. Each element is read with
-    /// Accessible.GetName/GetRole/GetRoleName/GetStateSet, GetInterfaces,
-    /// Component.GetExtents and (when present) Action.GetActionName — the
-    /// same facts <see cref="AtSpiMapper"/> consumes.
+    /// root, bounded by maxNodes/maxDepth. Per the AT-SPI2 spec (memory):
+    /// <c>org.a11y.atspi.Accessible</c> exposes PROPERTIES (read via
+    /// <c>org.freedesktop.DBus.Properties.Get</c>) — <c>Name</c> (s),
+    /// <c>Role</c> (u), <c>RoleName</c> (s), <c>State</c> (au u32 enum set),
+    /// <c>Children</c> (a(so)) — there are NO <c>GetName/GetRole/GetStateSet</c>
+    /// methods (those never existed on the wire; GetRoleName/GetInterfaces
+    /// are also properties, and the property is <c>Interfaces</c>).
+    /// <c>Component.GetExtents(i)</c>, <c>Action.GetNActions/GetActionName/DoAction</c>
+    /// and <c>EditableText.SetTextContents</c> ARE methods per spec.
     /// </summary>
     public List<AtSpiElementData> SnapshotTree(string busName, string objectPath, int maxNodes = 250, int maxDepth = 22)
     {
@@ -170,11 +201,14 @@ internal sealed class AtSpiClient : IDisposable
     {
         try
         {
-            string name = CallString(bus, path, "org.a11y.atspi.Accessible", "GetName") ?? string.Empty;
-            uint role = CallUInt32(bus, path, "org.a11y.atspi.Accessible", "GetRole");
-            string roleName = CallString(bus, path, "org.a11y.atspi.Accessible", "GetRoleName") ?? string.Empty;
-            var states = CallStringArray(bus, path, "org.a11y.atspi.Accessible", "GetStateSet");
-            var interfaces = CallStringArray(bus, path, "org.a11y.atspi.Accessible", "GetInterfaces");
+            // Spec: Accessible Name/Role/RoleName/State/Interfaces are
+            // PROPERTIES (org.freedesktop.DBus.Properties.Get), not methods.
+            string name = GetPropertyString(bus, path, "org.a11y.atspi.Accessible", "Name") ?? string.Empty;
+            uint role = GetPropertyUInt32(bus, path, "org.a11y.atspi.Accessible", "Role");
+            string roleName = GetPropertyString(bus, path, "org.a11y.atspi.Accessible", "RoleName") ?? string.Empty;
+            var stateEnums = GetPropertyUInt32Array(bus, path, "org.a11y.atspi.Accessible", "State");
+            var states = stateEnums.Select(AtSpiStateNames.NameOf).ToList();
+            var interfaces = GetPropertyStringArray(bus, path, "org.a11y.atspi.Accessible", "Interfaces");
             bool hasAction = interfaces.Contains("org.a11y.atspi.Action", StringComparer.OrdinalIgnoreCase);
             bool hasEditable = interfaces.Contains("org.a11y.atspi.EditableText", StringComparer.OrdinalIgnoreCase);
 
@@ -230,11 +264,10 @@ internal sealed class AtSpiClient : IDisposable
 
     private IReadOnlyList<(string BusName, string ObjectPath)> GetChildren(string bus, string path)
     {
-        var result = _a11y.Call(bus, path, "org.a11y.atspi.Accessible", "GetChildren",
-            args: Array.Empty<DbusConnection.DbusValue>(), signature: string.Empty, timeout: _timeout);
+        // Spec: Accessible.Children is a PROPERTY a(so) — read via
+        // Properties.Get, not a GetChildren method (none exists).
+        var arr = GetPropertyArray(bus, path, "org.a11y.atspi.Accessible", "Children");
         var list = new List<(string, string)>();
-        if (result.Count == 0) return list;
-        var arr = result[0].AsArray();
         if (arr == null) return list;
         foreach (var item in arr)
         {
@@ -275,13 +308,6 @@ internal sealed class AtSpiClient : IDisposable
         return result.Count == 0 ? null : result[0].AsString();
     }
 
-    private uint CallUInt32(string bus, string path, string iface, string member)
-    {
-        var result = _a11y.Call(bus, path, iface, member,
-            args: Array.Empty<DbusConnection.DbusValue>(), signature: string.Empty, timeout: _timeout);
-        return result.Count == 0 ? 0 : result[0].AsUInt32();
-    }
-
     private int CallInt32(string bus, string path, string iface, string member)
     {
         var result = _a11y.Call(bus, path, iface, member,
@@ -289,13 +315,31 @@ internal sealed class AtSpiClient : IDisposable
         return result.Count == 0 ? 0 : result[0].AsInt32();
     }
 
-    private IReadOnlyList<string> CallStringArray(string bus, string path, string iface, string member)
+    /// <summary>org.freedesktop.DBus.Properties.Get(interface, property) -> variant value.</summary>
+    private DbusConnection.DbusValue? GetProperty(string bus, string path, string iface, string property)
     {
-        var result = _a11y.Call(bus, path, iface, member,
-            args: Array.Empty<DbusConnection.DbusValue>(), signature: string.Empty, timeout: _timeout);
+        var result = _a11y.Call(bus, path, "org.freedesktop.DBus.Properties", "Get",
+            args: new[]
+            {
+                DbusConnection.DbusValue.FromString(iface),
+                DbusConnection.DbusValue.FromString(property)
+            }, signature: "ss", timeout: _timeout);
+        if (result.Count == 0) return null;
+        // Properties.Get returns a VARIANT: ReadValue("v") has already
+        // unwrapped one level (the contained value IS result[0]).
+        return result[0];
+    }
+
+    private string? GetPropertyString(string bus, string path, string iface, string property) =>
+        GetProperty(bus, path, iface, property)?.AsString();
+
+    private uint GetPropertyUInt32(string bus, string path, string iface, string property) =>
+        GetProperty(bus, path, iface, property)?.AsUInt32() ?? 0;
+
+    private IReadOnlyList<string> GetPropertyStringArray(string bus, string path, string iface, string property)
+    {
+        var arr = GetPropertyArray(bus, path, iface, property);
         var names = new List<string>();
-        if (result.Count == 0) return names;
-        var arr = result[0].AsArray();
         if (arr == null) return names;
         foreach (var v in arr)
         {
@@ -304,6 +348,18 @@ internal sealed class AtSpiClient : IDisposable
         }
         return names;
     }
+
+    private IReadOnlyList<uint> GetPropertyUInt32Array(string bus, string path, string iface, string property)
+    {
+        var arr = GetPropertyArray(bus, path, iface, property);
+        var values = new List<uint>();
+        if (arr == null) return values;
+        foreach (var v in arr) values.Add(v.AsUInt32());
+        return values;
+    }
+
+    private IReadOnlyList<DbusConnection.DbusValue>? GetPropertyArray(string bus, string path, string iface, string property) =>
+        GetProperty(bus, path, iface, property)?.AsArray();
 
     private static string SignatureOf(DbusConnection.DbusValue[] args) =>
         string.Concat(args.Select(a => a.Signature));

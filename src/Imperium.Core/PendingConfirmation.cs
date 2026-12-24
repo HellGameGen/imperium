@@ -83,6 +83,13 @@ public sealed class PendingConfirmation
     public string? ExecutionCode { get; internal set; }
     public string? ExecutionError { get; internal set; }
     public string? ExecutionMessage { get; internal set; }
+    /// <summary>Named per-step risk levels of a batch captured at creation
+    /// time (daemon-internal; never serialized to the agent). At approved
+    /// execution the per-step gate allows exactly these levels and halts
+    /// only steps whose live risk escalated beyond them (focus drift).
+    /// Settable only so the daemon (separate assembly) can stamp it at
+    /// creation; agents never see this type at all.</summary>
+    public IReadOnlyList<string>? BatchStepBaselines { get; set; }
 }
 
 /// <summary>
@@ -284,6 +291,12 @@ public sealed class PendingConfirmationStore
     /// active, only stop commands and the pending-status query pass; a new
     /// Confirm verdict is busy, a Block verdict stays blocked, everything else
     /// (including Safe) is frozen. Expires a due pending first.
+    ///
+    /// Approved-execution exemption (<see cref="EvaluateGateForApprovedExecution"/>):
+    /// the daemon's own re-entry of an approved pending carries the internal
+    /// marker and must NEVER fail pending_active/pending executing — by the
+    /// time it re-enters, the record is Executing and would freeze itself.
+    /// Call sites: DispatchAsync's marker branch + ExecuteCore batch steps.
     /// </summary>
     public PendingGateDecision EvaluateGate(string? command, RiskLevel verdict, DateTimeOffset now)
     {
@@ -301,6 +314,23 @@ public sealed class PendingConfirmationStore
                 _ => PendingGateDecision.RejectFrozen
             };
         }
+    }
+
+    /// <summary>
+    /// Gate for the daemon's own approved-pending re-entry. When
+    /// <paramref name="isApprovedExecution"/> is true (the stored request
+    /// carries the daemon-internal <c>[JsonIgnore]</c> marker set only by
+    /// <c>ApproveAndExecuteAsync</c>), the gate ALWAYS allows — including
+    /// while the record sits in Executing (the normal case) — so an approved
+    /// action can never fail with pending_active. Agent requests can never
+    /// carry the marker (it is never deserialized from the wire), so this
+    /// exemption is not forgeable. Without the marker this is exactly
+    /// <see cref="EvaluateGate"/>.
+    /// </summary>
+    public PendingGateDecision EvaluateGateForApprovedExecution(string? command, RiskLevel verdict, bool isApprovedExecution, DateTimeOffset now)
+    {
+        if (isApprovedExecution) return PendingGateDecision.Allow;
+        return EvaluateGate(command, verdict, now);
     }
 
     public static bool IsStopCommand(string? command)

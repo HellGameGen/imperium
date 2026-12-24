@@ -260,7 +260,14 @@ internal sealed class OverlayEngine : IDisposable
 
     public void SetOptions(bool? enabled = null, bool? ghost = null, bool? glow = null, bool? som = null, bool? hud = null, bool? excludeFromCapture = null)
     {
-        if (enabled.HasValue) _enabled = enabled.Value;
+        if (enabled.HasValue && !(enabled.Value == false && HasConfirmation))
+        {
+            // Overlay hide must never hide a pending confirmation panel
+            // (finding 11): while a confirmation is on screen the panel
+            // stays visible regardless of enabled/hud toggles — only
+            // HideConfirmation (approve/reject/expiry/stop) clears it.
+            _enabled = enabled.Value;
+        }
         if (ghost.HasValue) _showGhostCursor = ghost.Value;
         if (glow.HasValue) _showGlow = glow.Value;
         if (som.HasValue) _showSom = som.Value;
@@ -505,7 +512,11 @@ internal sealed class OverlayEngine : IDisposable
         using var g = Graphics.FromImage(bmp);
         g.Clear(Color.Transparent);
 
-        if (!_enabled) return bmp;
+        if (!_enabled && _confirmPanel == null) return bmp;
+        // A pending confirmation panel renders even when the overlay was
+        // toggled off (finding 11): `overlay hide` / policy while a
+        // confirmation is pending must not make the panel disappear —
+        // only HideConfirmation (approve/reject/expiry/stop) clears it.
 
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;

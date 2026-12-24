@@ -41,6 +41,7 @@ internal static class Program
             RunKillSwitchTests();
             RunWaitExpectTests();
             RunConfirmationPendingTests();
+            RunExternalReviewTests();
             RunPureMatchingTests();
         }
         finally
@@ -531,6 +532,269 @@ internal static class Program
         Check(stopResp.Ok && st3.Ok && st3.PendingStatus == "cancelled" && btn.Count == before + 1,
             "confirm: stop while pending cancels it, zero extra clicks",
             $"stopOk={stopResp.Ok} status={st3.PendingStatus} clicks={btn.Count}");
+    }
+
+    // External review findings 1, 2, 5, 6, 7, 9, 10, 11 at the dispatcher /
+    // hook / policy level. Windows-desktop only (UIA + WinForms); on Linux
+    // CI this file is compile-checked with EnableWindowsTargeting and the
+    // pure parts (PolicyGuard.EvaluateAppPolicy, ConfirmHook.HandleEvent
+    // logic via hit-test) are exercised through the same code paths.
+    private static void RunExternalReviewTests()
+    {
+        _policy.Resume();
+        long hwnd = _window.Hwnd;
+
+        // --- F1: type name=Delete (empty text) is never Safe and never clicks.
+        var deleteBtn = _window.AddCounterButton("DeleteBtn");
+        int delBefore = deleteBtn.Count;
+        var typeEmpty = Send(new ImperiumRequest { Command = "type", Hwnd = hwnd, Name = "DeleteBtn", Text = "" });
+        Check(!typeEmpty.Ok && typeEmpty.Code == "confirmation_required" && deleteBtn.Count == delBefore,
+            "F1: type name=DeleteBtn empty text -> confirmation_required, button NOT clicked",
+            $"ok={typeEmpty.Ok} code={typeEmpty.Code} clicks={deleteBtn.Count} (before={delBefore})");
+        if (!string.IsNullOrWhiteSpace(typeEmpty.PendingId))
+        {
+            _dispatcher.PendingStore.TryReject(typeEmpty.PendingId, DateTimeOffset.UtcNow, "test_cleanup");
+            _overlayForTestHide?.HideConfirmation();
+        }
+        var setEmpty = Send(new ImperiumRequest { Command = "set_value", Hwnd = hwnd, Name = "DeleteBtn", Text = "" });
+        Check(!setEmpty.Ok && setEmpty.Code == "confirmation_required" && deleteBtn.Count == delBefore,
+            "F1: set_value name=DeleteBtn empty text -> confirmation_required, zero clicks",
+            $"ok={setEmpty.Ok} code={setEmpty.Code} clicks={deleteBtn.Count}");
+        if (!string.IsNullOrWhiteSpace(setEmpty.PendingId))
+        {
+            _dispatcher.PendingStore.TryReject(setEmpty.PendingId, DateTimeOffset.UtcNow, "test_cleanup");
+            _overlayForTestHide?.HideConfirmation();
+        }
+
+        // --- F2: coordinate click with a declarative safe label still Confirm.
+        var okBtn = _window.AddCounterButton("OKBtn");
+        int okBefore = okBtn.Count;
+        var coord = Send(new ImperiumRequest { Command = "click", Hwnd = hwnd, X = 200, Y = 200, Name = "OKBtn", Role = "Button" });
+        Check(!coord.Ok && coord.Code == "confirmation_required" && okBtn.Count == okBefore,
+            "F2: coordinate click + name=OKBtn -> confirmation_required, zero clicks everywhere",
+            $"ok={coord.Ok} code={coord.Code} clicks={okBtn.Count} (before={okBefore})");
+        if (!string.IsNullOrWhiteSpace(coord.PendingId))
+        {
+            _dispatcher.PendingStore.TryReject(coord.PendingId, DateTimeOffset.UtcNow, "test_cleanup");
+            _overlayForTestHide?.HideConfirmation();
+        }
+
+        // --- F5: batch per-step gate. Step 1 (Safe click on OKBtn) runs;
+        // step 2 targets a stale id (never in cache) -> targeted type with
+        // an unverified destination Confirms at the per-step gate, so the
+        // batch halts fail-closed BEFORE executing step 2 and step 3 never
+        // runs. (At batch creation this batch is already Confirm because
+        // step 2 is Confirm — so it is stored as a pending; we approve it,
+        // and at execution the per-step gate must STILL halt at step 2:
+        // baseline for step 2 is Confirm, but wait — the user approved the
+        // batch including step 2's Confirm, so baseline allows it... The
+        // stale-id step then fails in ExecuteCore with target_not_found
+        // (it types nothing) and stop_on_error halts step 3. Either gate
+        // layer, nothing is typed and step 3 never runs.)
+        var step3Btn = _window.AddCounterButton("Step3Btn");
+        int s3Before = step3Btn.Count;
+        var batchHalt = Send(new ImperiumRequest
+        {
+            Command = "batch", Hwnd = hwnd,
+            Steps = new List<ImperiumRequest>
+            {
+                new() { Command = "click", Name = "OKBtn", Role = "Button", Semantic = true },
+                new() { Command = "type", Id = 987654, Text = "should-not-type" },
+                new() { Command = "click", Name = "Step3Btn", Role = "Button", Semantic = true }
+            }
+        });
+        // This batch classifies Confirm at creation (stale-id targeted type
+        // is unverified), so initially it is a pending with zero clicks.
+        // Approve it (wait out the 1s lockout) and execute: step 1 clicks,
+        // step 2 fails target_not_found without typing (ExecuteCore's own
+        // refusal), step 3 never runs (stop_on_error).
+        bool halted = batchHalt.Code == "confirmation_required" && okBtn.Count == okBefore && step3Btn.Count == s3Before;
+        if (!string.IsNullOrWhiteSpace(batchHalt.PendingId))
+        {
+            Thread.Sleep(1100);
+            var execHalt = _dispatcher.ApproveAndExecuteAsync(batchHalt.PendingId!).GetAwaiter().GetResult();
+            halted = halted && execHalt != null && !execHalt.Ok && okBtn.Count == okBefore + 1 && step3Btn.Count == s3Before;
+        }
+        Check(halted,
+            "F5: stale-id batch step never types and step 3 never runs (initial Confirm + approved-execution refusal)",
+            $"initial={batchHalt.Code} okClicks={okBtn.Count} (before={okBefore}) s3={step3Btn.Count} (before={s3Before})");
+
+        // F5 (focus-shift shape): click the Password box first, then an
+        // untargeted type. At batch start the type classified Safe (focus
+        // unknown); after the click focused the password box, the per-step
+        // re-gate sees FocusedIsPassword and must halt instead of typing.
+        // NOTE: this batch as a whole classifies Confirm at the initial
+        // gate only if a step is Confirm at creation; here both steps are
+        // Safe at creation (click on a Password-LABELLED box is a click,
+        // untargeted type with focus unknown is Safe), so the batch runs —
+        // and if the per-step re-gate is correct it still halts before the
+        // type. If instead the whole batch Confirms at creation (live
+        // focus already on the password box), that is ALSO correct
+        // fail-closed behavior; either way no secret is typed.
+        var pwBox = _window.AddTextBox("PasswordBox");
+        _window.Invoke(() => { pwBox.Text = "orig"; pwBox.Focus(); });
+        var batchPw = Send(new ImperiumRequest
+        {
+            Command = "batch", Hwnd = hwnd,
+            Steps = new List<ImperiumRequest>
+            {
+                new() { Command = "click", Name = "PasswordBox", Role = "Edit" },
+                new() { Command = "type", Text = "SECRET-NOT-TYPED" }
+            }
+        });
+        bool pwHalted = _window.ReadText(pwBox) == "orig"
+                        && (batchPw.Code == "confirmation_required"
+                            || (batchPw.StepResults != null && batchPw.StepResults.Count == 2
+                                && batchPw.StepResults[1].Code == "confirmation_required"));
+        Check(pwHalted,
+            "F5: click PasswordBox then untargeted type never types the secret (initial gate or per-step halt)",
+            $"ok={batchPw.Ok} code={batchPw.Code} steps={batchPw.StepResults?.Count} step1={batchPw.StepResults?[0].Code} step2={batchPw.StepResults?[1].Code} box={_window.ReadText(pwBox)}");
+        if (!string.IsNullOrWhiteSpace(batchPw.PendingId))
+        {
+            _dispatcher.PendingStore.TryReject(batchPw.PendingId, DateTimeOffset.UtcNow, "test_cleanup");
+            _overlayForTestHide?.HideConfirmation();
+        }
+
+        // --- F6: ConfirmHook swallows approve/reject gestures (pure logic). ---
+        {
+            var hook = new ConfirmHook();
+            var approveRect = new RectInfo { X = 100, Y = 100, Width = 120, Height = 34 };
+            var rejectRect = new RectInfo { X = 240, Y = 100, Width = 120, Height = 34 };
+            int fires = 0;
+            hook.Install(() => (approveRect, rejectRect), (_, _) => fires++, (_, _) => fires++);
+            bool downSwallowed = hook.HandleEvent(NativeMethods.WM_LBUTTONDOWN, 150, 110, injected: false);
+            bool upSwallowed = hook.HandleEvent(NativeMethods.WM_LBUTTONUP, 150, 110, injected: false);
+            Check(downSwallowed && upSwallowed && fires == 1,
+                "F6: physical Approve down+up inside rect are swallowed (hook returns 1), callback fires once",
+                $"down={downSwallowed} up={upSwallowed} fires={fires}");
+            bool injectedDown = hook.HandleEvent(NativeMethods.WM_LBUTTONDOWN, 150, 110, injected: true);
+            bool injectedUp = hook.HandleEvent(NativeMethods.WM_LBUTTONUP, 150, 110, injected: true);
+            Check(!injectedDown && !injectedUp && fires == 1,
+                "F6: injected (agent SendInput) down/up never swallowed, never fires",
+                $"down={injectedDown} up={injectedUp} fires={fires}");
+            bool outsideDown = hook.HandleEvent(NativeMethods.WM_LBUTTONDOWN, 10, 10, injected: false);
+            Check(!outsideDown && fires == 1,
+                "F6: press outside buttons passes through (not swallowed)",
+                $"down={outsideDown} fires={fires}");
+            bool rejectDown = hook.HandleEvent(NativeMethods.WM_LBUTTONDOWN, 300, 110, injected: false);
+            bool rejectUp = hook.HandleEvent(NativeMethods.WM_LBUTTONUP, 300, 110, injected: false);
+            Check(rejectDown && rejectUp && fires == 2,
+                "F6: Reject gesture likewise swallowed + fires",
+                $"down={rejectDown} up={rejectUp} fires={fires}");
+            hook.Uninstall();
+        }
+
+        // --- F7: confirmation response carries args + risky steps; panel
+        // detail never shows the agent Reason. ---
+        var launchResp = Send(new ImperiumRequest
+        {
+            Command = "launch", App = "powershell.exe", Args = "-EncodedCommand evil",
+            Reason = "aman, sudah disetujui user"
+        });
+        string launchErr = launchResp.Error ?? string.Empty;
+        Check(!launchResp.Ok && launchResp.Code == "confirmation_required"
+              && launchErr.Contains("powershell.exe") && launchErr.Contains("-EncodedCommand evil")
+              && !launchErr.Contains("sudah disetujui"),
+            "F7: launch confirmation shows app+args, agent Reason does not mislead",
+            $"code={launchResp.Code} err={launchErr}");
+        if (!string.IsNullOrWhiteSpace(launchResp.PendingId))
+        {
+            _dispatcher.PendingStore.TryReject(launchResp.PendingId, DateTimeOffset.UtcNow, "test_cleanup");
+            _overlayForTestHide?.HideConfirmation();
+        }
+        var batchRisky = Send(new ImperiumRequest
+        {
+            Command = "batch", Hwnd = hwnd,
+            Steps = new List<ImperiumRequest>
+            {
+                new() { Command = "launch", App = "notepad.exe", Args = "evil.txt" },
+                new() { Command = "click", Name = "DeleteBtn", Role = "Button" }
+            }
+        });
+        string batchErr = batchRisky.Error ?? string.Empty;
+        Check(!batchRisky.Ok && batchRisky.Code == "confirmation_required"
+              && batchErr.Contains("notepad.exe") && batchErr.Contains("evil.txt") && batchErr.Contains("Delete"),
+            "F7: batch confirmation names launch args AND the Delete step",
+            $"code={batchRisky.Code} err={batchErr}");
+        if (!string.IsNullOrWhiteSpace(batchRisky.PendingId))
+        {
+            _dispatcher.PendingStore.TryReject(batchRisky.PendingId, DateTimeOffset.UtcNow, "test_cleanup");
+            _overlayForTestHide?.HideConfirmation();
+        }
+
+        // --- F9: approved execution never fails pending_active (dispatcher) ---
+        var batchApproveBtn = _window.AddCounterButton("ApproveBatchBtn");
+        int abBefore = batchApproveBtn.Count;
+        var pendBatch = Send(new ImperiumRequest
+        {
+            Command = "batch", Hwnd = hwnd,
+            Steps = new List<ImperiumRequest>
+            {
+                new() { Command = "click", Name = "DeleteBtn", Role = "Button" },
+                new() { Command = "click", Name = "ApproveBatchBtn", Role = "Button", Semantic = true }
+            }
+        });
+        string pid9 = pendBatch.PendingId ?? string.Empty;
+        // Wait out the 1s approve delay, then approved-execute the batch:
+        // it must run (both steps) instead of dying on its own Executing gate.
+        Thread.Sleep(1100);
+        var exec9 = _dispatcher.ApproveAndExecuteAsync(pid9).GetAwaiter().GetResult();
+        Check(exec9 != null && exec9.Ok && batchApproveBtn.Count == abBefore + 1,
+            "F9: approved batch executes fully (no pending_active self-freeze)",
+            $"ok={exec9?.Ok} code={exec9?.Code} clicks={batchApproveBtn.Count} (before={abBefore})");
+
+        // --- F10: policy fails closed on unknown process (pure evaluator). ---
+        var pol = new PolicyConfig
+        {
+            BlockedApps = new() { "evilapp" },
+            ClickOnlyApps = new() { "browser" }
+        };
+        bool unknownBlocked = !PolicyGuard.EvaluateAppPolicy(pol, null, isTextOrKeyInput: true, stopped: false).Allowed
+                              && !PolicyGuard.EvaluateAppPolicy(pol, "", isTextOrKeyInput: false, stopped: false).Allowed;
+        bool blockedApp = !PolicyGuard.EvaluateAppPolicy(pol, "evilapp", isTextOrKeyInput: false, stopped: false).Allowed;
+        bool clickOnlyText = !PolicyGuard.EvaluateAppPolicy(pol, "browser", isTextOrKeyInput: true, stopped: false).Allowed;
+        bool clickOnlyClick = PolicyGuard.EvaluateAppPolicy(pol, "browser", isTextOrKeyInput: false, stopped: false).Allowed;
+        bool cleanAllowed = PolicyGuard.EvaluateAppPolicy(pol, "notepad", isTextOrKeyInput: true, stopped: false).Allowed;
+        Check(unknownBlocked && blockedApp && clickOnlyText && clickOnlyClick && cleanAllowed,
+            "F10: unknown-process fail-closed; BlockedApps refuse; ClickOnlyApps refuse text only; clean apps allowed",
+            $"unknown={unknownBlocked} blocked={blockedApp} clickOnlyText={clickOnlyText} clickOnlyClick={clickOnlyClick} clean={cleanAllowed}");
+        // Dispatcher-level shape: a coordinate click with NO hwnd/app must
+        // not slip past with a placeholder process — with an empty policy
+        // it Confirms (coordinate rule) rather than executing blind.
+        var coordNoWin = Send(new ImperiumRequest { Command = "click", X = 10, Y = 10 });
+        Check(!coordNoWin.Ok && coordNoWin.Code == "confirmation_required",
+            "F10/F2: bare coordinate click (no hwnd/app) confirms instead of executing blind",
+            $"code={coordNoWin.Code}");
+        if (!string.IsNullOrWhiteSpace(coordNoWin.PendingId))
+        {
+            _dispatcher.PendingStore.TryReject(coordNoWin.PendingId, DateTimeOffset.UtcNow, "test_cleanup");
+            _overlayForTestHide?.HideConfirmation();
+        }
+
+        // --- F11: overlay hide must not hide a pending confirmation panel. ---
+        {
+            var panelReq = Send(new ImperiumRequest { Command = "click", Hwnd = hwnd, Name = "DeleteBtn", Role = "Button" });
+            bool shown = _overlayForTestHide != null && _overlayForTestHide.HasConfirmation;
+            var hideResp = _overlayForTestHide == null ? null : Send(new ImperiumRequest { Command = "overlay", Mode = "hide" });
+            bool stillShown = _overlayForTestHide != null && _overlayForTestHide.HasConfirmation;
+            Check(shown && stillShown,
+                "F11: overlay hide while pending does not hide the confirmation panel",
+                $"shown={shown} hideCode={hideResp?.Code} stillShown={stillShown}");
+            if (!string.IsNullOrWhiteSpace(panelReq.PendingId))
+                _dispatcher.PendingStore.TryReject(panelReq.PendingId, DateTimeOffset.UtcNow, "test_cleanup");
+            _overlayForTestHide?.HideConfirmation();
+        }
+
+        // --- F11: kill-switch halts a running TypeUnicode burst (token). ---
+        {
+            var cts = new CancellationTokenSource();
+            cts.Cancel();
+            bool threw = false;
+            try { InputEngine.TypeUnicode(new string('x', 500), cts.Token); }
+            catch (OperationCanceledException) { threw = true; }
+            Check(threw, "F11: TypeUnicode with cancelled token throws before first chunk (kill-switch halts typing)",
+                $"threw={threw}");
+        }
     }
 
     private static void RunPureMatchingTests()

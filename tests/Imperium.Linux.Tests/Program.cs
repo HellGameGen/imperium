@@ -200,8 +200,159 @@ internal static class Program
             "dispatcher: snapshot without desktop refuses honestly (no hang)",
             $"code={snap.Code} err={snap.Error}");
 
+        // ---------- Finding 8: D-Bus header decode with example bytes ----------
+        var example = BuildExampleReply();
+        var (hdr, consumed) = DbusConnection.DecodeMessage(example);
+        Check(hdr.Type == DbusConnection.DbusMessageType.MethodReturn && hdr.Serial == 5,
+            "dbus: fixed header type/serial decoded from example bytes (serial at offset 12)",
+            $"type={hdr.Type} serial={hdr.Serial}");
+        Check(hdr.ReplySerial == 42u,
+            "dbus: REPLY_SERIAL field code 5 decoded", $"reply_serial={hdr.ReplySerial}");
+        Check(hdr.Destination == "org.a11y.atspi.Registry",
+            "dbus: DESTINATION field code 6 decoded", hdr.Destination ?? "(null)");
+        Check(hdr.Signature == "s",
+            "dbus: SIGNATURE field code 8 decoded", hdr.Signature ?? "(null)");
+        Check(hdr.ErrorName == null,
+            "dbus: ERROR_NAME (code 4) absent in a MethodReturn example", hdr.ErrorName ?? "(null)");
+        Check(consumed == example.Length,
+            "dbus: consumed == full message length (body offset = align8(16+header_length))",
+            $"consumed={consumed} len={example.Length} headerLen={hdr.HeaderLength}");
+        Check(hdr.BodyLength == 10u, "dbus: body_length decoded from offset 8", $"bodyLen={hdr.BodyLength}");
+        // header_length must EXCLUDE padding: total = 16 + headerLen + pad + 10.
+        int padBytes = (8 - ((16 + (int)hdr.HeaderLength) % 8)) % 8;
+        Check(example.Length == 16 + (int)hdr.HeaderLength + padBytes + (int)hdr.BodyLength,
+            "dbus: header_length excludes body-start padding",
+            $"len={example.Length} headerLen={hdr.HeaderLength} pad={padBytes} body={hdr.BodyLength}");
+        // Round-trip: encode a method call, decode it back, field codes must
+        // be spec codes (PATH=1, INTERFACE=2, MEMBER=3, DESTINATION=6, SIGNATURE=8).
+        var callBytes = DbusConnection.EncodeMessage(
+            DbusConnection.DbusMessageType.MethodCall, 7,
+            new[]
+            {
+                new DbusConnection.HeaderField { Code = 1, Value = DbusConnection.DbusValue.FromObjectPath("/org/a11y/atspi/registry") },
+                new DbusConnection.HeaderField { Code = 2, Value = DbusConnection.DbusValue.FromString("org.a11y.atspi.Registry") },
+                new DbusConnection.HeaderField { Code = 3, Value = DbusConnection.DbusValue.FromString("GetApplications") },
+                new DbusConnection.HeaderField { Code = 6, Value = DbusConnection.DbusValue.FromString("org.a11y.atspi.Registry") },
+                new DbusConnection.HeaderField { Code = 8, Value = DbusConnection.DbusValue.FromSignature("s") },
+            },
+            Array.Empty<byte>());
+        var (callHdr, callConsumed) = DbusConnection.DecodeMessage(callBytes);
+        Check(callHdr.Type == DbusConnection.DbusMessageType.MethodCall && callHdr.Serial == 7
+              && callConsumed == callBytes.Length,
+            "dbus: EncodeMessage round-trips header (type/serial/length)",
+            $"type={callHdr.Type} serial={callHdr.Serial} consumed={callConsumed}/{callBytes.Length}");
+        Check(callHdr.Fields.Select(f => f.Code).SequenceEqual(new byte[] { 1, 2, 3, 6, 8 }),
+            "dbus: encode uses spec field codes PATH=1 INTERFACE=2 MEMBER=3 DESTINATION=6 SIGNATURE=8",
+            string.Join(",", callHdr.Fields.Select(f => f.Code)));
+        Check(callHdr.Destination == "org.a11y.atspi.Registry" && callHdr.Signature == "s",
+            "dbus: encoded DESTINATION(6)/SIGNATURE(8) decode back", $"{callHdr.Destination}/{callHdr.Signature}");
+
+        // ---------- Finding 8: AT-SPI spec surface ----------
+        // (Static source check is not needed; the mapping below proves the
+        // property-based reads feed the same facts the mapper consumes.)
+        Check(AtSpiStateNames.NameOf(23) == "sensitive", "atspi: STATE enum 23 -> sensitive", AtSpiStateNames.NameOf(23));
+        Check(AtSpiStateNames.NameOf(24) == "showing", "atspi: STATE enum 24 -> showing", AtSpiStateNames.NameOf(24));
+        Check(AtSpiStateNames.NameOf(11) == "focusable", "atspi: STATE enum 11 -> focusable", AtSpiStateNames.NameOf(11));
+        Check(AtSpiStateNames.NameOf(6) == "defunct", "atspi: STATE enum 6 -> defunct", AtSpiStateNames.NameOf(6));
+        Check(AtSpiStateNames.NameOf(9999) == string.Empty, "atspi: unknown STATE enum -> empty (never matches)", AtSpiStateNames.NameOf(9999));
+        // A fake element built from property facts (State au decoded to names)
+        // must map identically to the old GetStateSet fake.
+        var propStates = new[] { 23u, 24u, 11u }.Select(AtSpiStateNames.NameOf).ToArray();
+        var propEl = new AtSpiElementData
+        {
+            BusName = ":1.1", ObjectPath = "/org/a11y/atspi/accessible/ok2",
+            Name = "OK", RoleName = "push button", Role = 43,
+            States = propStates, Depth = 2
+        };
+        var propNode = AtSpiMapper.Map(propEl);
+        Check(propNode != null && propNode.Enabled && propNode.Focusable && !propNode.Offscreen,
+            "atspi: property State (au) -> names -> enabled/focusable/on-screen node",
+            propNode == null ? "(null)" : $"en={propNode.Enabled} foc={propNode.Focusable} off={propNode.Offscreen}");
+
+        // ---------- Finding 11: Linux id-only target never matches ----------
+        var idOnly = dispatcher.Dispatch(new ImperiumRequest { Command = "click", Id = 1 });
+        Check(!idOnly.Ok && (idOnly.Code == "confirmation_required" || idOnly.Code == "target_not_found" || idOnly.Code == "pending_active"),
+            "F11 linux: id-only click never executes/matches arbitrary element (fail-closed)",
+            $"code={idOnly.Code} err={idOnly.Error}");
+        _ = dispatcher.Dispatch(new ImperiumRequest { Command = "stop" });
+
+        // ---------- Finding 7 (Linux): launch detail in Confirm response ----------
+        var launchConfirm = dispatcher.Dispatch(new ImperiumRequest
+        {
+            Command = "launch", App = "powershell.exe", Args = "-EncodedCommand evil"
+        });
+        Check(!launchConfirm.Ok && launchConfirm.Code == "confirmation_required"
+              && launchConfirm.Error != null && launchConfirm.Error.Contains("-EncodedCommand evil"),
+            "F7 linux: launch Confirm error shows app+args detail (agent Reason not trusted)",
+            launchConfirm.Error ?? "(null)");
+        _ = dispatcher.Dispatch(new ImperiumRequest { Command = "stop" });
+
         Console.WriteLine($"TESTS: {_passed} passed, {_failed} failed");
         return _failed == 0 ? 0 : 1;
+    }
+
+    // ---------- Finding 8: D-Bus wire codec (example bytes) ----------
+    // Hand-built fixtures from the D-Bus 1.0 spec (§4.1 fixed header,
+    // §5.1 field codes). A MethodReturn reply for serial 5 with
+    // REPLY_SERIAL=42 (code 5), DESTINATION="org.a11y.atspi.Registry"
+    // (code 6), SIGNATURE="s" (code 8), body = string "hello".
+    private static byte[] BuildExampleReply()
+    {
+        // Fixed header: 'l', type=2 (MethodReturn), flags=0, version=1,
+        // header_length u32, body_length u32, serial u32.
+        // Body: string "hello" = len(5) u32 + bytes + NUL = 10 bytes.
+        // Fields array: each field is align8'd STRUCT(code y, variant v).
+        var fields = new List<(byte Code, DbusConnection.DbusValue Val)>
+        {
+            (5, DbusConnection.DbusValue.FromUInt32(42)),                    // REPLY_SERIAL
+            (6, DbusConnection.DbusValue.FromString("org.a11y.atspi.Registry")), // DESTINATION
+            (8, DbusConnection.DbusValue.FromSignature("s")),                // SIGNATURE
+        };
+        // Encode fields manually here (independent of production encoder):
+        // field = code(1) + variant-signature 'g' + contained value,
+        // each field aligned to 8 from message start (offset 16).
+        var arr = new List<byte>();
+        void Align8() { while ((16 + arr.Count) % 8 != 0) arr.Add(0); }
+        void PutString(string s)
+        {
+            var b = System.Text.Encoding.UTF8.GetBytes(s);
+            arr.AddRange(System.BitConverter.GetBytes((uint)b.Length));
+            arr.AddRange(b); arr.Add(0);
+        }
+        foreach (var (code, val) in fields)
+        {
+            Align8();
+            arr.Add(code);
+            // variant signature: len byte + sig bytes + NUL
+            var sig = System.Text.Encoding.ASCII.GetBytes(val.Signature);
+            arr.Add((byte)sig.Length); arr.AddRange(sig); arr.Add(0);
+            if (val.Signature == "u")
+            {
+                while (arr.Count % 4 != 0) arr.Add(0);
+                arr.AddRange(System.BitConverter.GetBytes(val.AsUInt32()));
+            }
+            else if (val.Signature == "s") PutString(val.AsString() ?? "");
+            else if (val.Signature == "g")
+            {
+                var g = System.Text.Encoding.ASCII.GetBytes(val.AsString() ?? "");
+                arr.Add((byte)g.Length); arr.AddRange(g); arr.Add(0);
+            }
+        }
+        // header_length counts ONLY the array (no trailing padding).
+        uint headerLen = (uint)arr.Count;
+        var body = new List<byte>();
+        var hb = System.Text.Encoding.UTF8.GetBytes("hello");
+        body.AddRange(System.BitConverter.GetBytes((uint)hb.Length));
+        body.AddRange(hb); body.Add(0); // 10 bytes
+        var msg = new List<byte>();
+        msg.Add((byte)'l'); msg.Add(2); msg.Add(0); msg.Add(1);
+        msg.AddRange(System.BitConverter.GetBytes(headerLen));   // bytes 4..7
+        msg.AddRange(System.BitConverter.GetBytes((uint)body.Count)); // bytes 8..11
+        msg.AddRange(System.BitConverter.GetBytes(5u));          // bytes 12..15 serial
+        msg.AddRange(arr);
+        while (msg.Count % 8 != 0) msg.Add(0); // padding (not in header_length)
+        msg.AddRange(body);
+        return msg.ToArray();
     }
 
     private static void Check(bool ok, string name, string detail)

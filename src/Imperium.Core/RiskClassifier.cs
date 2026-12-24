@@ -26,14 +26,18 @@ public sealed record RiskVerdict(RiskLevel Level, string Reason, string Summary)
 /// Block   = an agent must never do this (policy self-approval, daemon
 ///           shutdown), confirmation or not.
 ///
-/// Fail-closed limits of classifying from the request alone: a click aimed
-/// by coordinates or by element id without a resolved name carries no target
-/// label to judge, so — unless the dispatcher resolved one — it is Confirm;
-/// 'do' intents are always Confirm (keyword regexes cannot prove an intent
-/// read-only); drags are always Confirm; type/paste/set_value are Confirm
-/// when the target (or, untargeted, the focused element) is a password field
-/// or cannot be proven not one while being an input field. The dispatcher
-/// fills Resolved*/Focused* from UIA before classification.
+/// Fail-closed limits of classifying from the request alone: a click by
+/// coordinates ALWAYS Confirms (a declarative name/role from the agent is
+/// not trusted for a coordinate click: ExecuteCore ignores the label and
+/// clicks the pixel); a click by element id without a resolved name
+/// Confirms; 'do' intents are always Confirm (keyword regexes cannot
+/// prove an intent read-only); drags are always Confirm; any request
+/// carrying out_path Confirms (it writes a file to an agent-chosen path);
+/// type/paste/set_value Confirm when the target label is destructive
+/// (same label rules as click) or when the resolved target is provably
+/// not an input field, and Confirm for password fields / unverified
+/// inputs. The dispatcher fills Resolved*/Focused* from UIA before
+/// classification and re-gates every batch step at execution time.
 /// </summary>
 public static class RiskClassifier
 {
@@ -85,6 +89,20 @@ public static class RiskClassifier
         var cmd = (req.Command ?? string.Empty).Trim().ToLowerInvariant();
         var target = TargetLabel(req);
 
+        // Any request that carries an agent-chosen out_path writes a file
+        // (screenshot save, overlay snapshot, burst sheet, PostAction image
+        // save...) on an agent-chosen path — Confirm whatever the command,
+        // before every other rule. Block rules still win (shutdown /
+        // policy-mutating / resume stay Block even with an out_path: agent
+        // never, confirmation or not), and an unknown command still falls
+        // through to the fail-closed Block default arm.
+        var preCmd0 = (req.Command ?? string.Empty).Trim().ToLowerInvariant();
+        if (!string.IsNullOrWhiteSpace(req.OutPath) && KnownCommands.Contains(preCmd0)
+            && preCmd0 is not ("shutdown" or "resume" or "reset")
+            && !(preCmd0 == "policy" && (req.Mode ?? "get").Trim().ToLowerInvariant() is "approve" or "revoke" or "set"))
+            return Confirm("Request menulis file ke path pilihan agent (out_path).",
+                $"{cmd} -> {Trim(req.OutPath)}");
+
         switch (cmd)
         {
             // --- Never for an agent, confirmation or not ---
@@ -112,7 +130,10 @@ public static class RiskClassifier
             case "launch":
                 return string.IsNullOrWhiteSpace(req.App)
                     ? Safe("Launch tanpa app ditolak validasi downstream.", "launch (no app)")
-                    : Confirm("Meluncurkan aplikasi/proses baru.", $"launch {Trim(req.App)}");
+                    // Args are part of what the user approves: a launch of
+                    // powershell.exe --evil must read as such on the panel,
+                    // never as a bare "launch powershell.exe".
+                    : Confirm("Meluncurkan aplikasi/proses baru.", BuildLaunchSummary(req));
 
             case "close" or "close_window":
                 return Confirm("Menutup jendela bisa membuang pekerjaan yang belum tersimpan.",
@@ -123,10 +144,18 @@ public static class RiskClassifier
                 if (DangerousLabel.IsMatch(target))
                     return Confirm($"Elemen '{Trim(target)}' bersifat destruktif/komit (hapus/kirim/bayar/tutup).",
                         $"{cmd} '{Trim(target)}'");
+                // A coordinate click ALWAYS Confirms, even when the agent
+                // also supplies a declarative name/role: ExecuteCore clicks
+                // the pixel and the label metadata is never consulted for
+                // the clicked element, so "name=OK + x,y on Delete" must
+                // not be waved through Safe from the spoofable label.
+                if (req.X.HasValue || req.Y.HasValue)
+                    return Confirm("Klik berbasis koordinat tidak bisa diverifikasi labelnya (label deklaratif agent tidak dipakai untuk piksel yang diklik).",
+                        $"{cmd} ({req.X?.ToString() ?? "?"},{req.Y?.ToString() ?? "?"})");
                 // Fail closed when nothing judged the target: a click by id
                 // whose resolve failed (dispatcher could not fill Resolved*),
-                // a bare click with no target at all, and a pure coordinate
-                // click carry no label to verify. Only an explicitly named
+                // a bare click with no target at all, and a role-only target
+                // carry no element label to verify. Only an explicitly named
                 // element, or an id/name whose resolved label the daemon
                 // filled in, may be Safe.
                 bool targeted = req.Id.HasValue
@@ -159,9 +188,45 @@ public static class RiskClassifier
                         $"{cmd} {chars} chars (contains newline)");
                 if (PasswordLabel.IsMatch(target))
                     return Confirm("Menulis ke field password/PIN.", $"{cmd} {chars} chars into '{Trim(target)}'");
+                // A targeted write into a destructively/commit-labelled
+                // element (type name=Delete into a Delete button, ...) is
+                // judged by the same label rules as click: typing into it
+                // lands text in / activates semantics of that element, so
+                // never wave it through Safe from an absent password fact.
+                if (DangerousLabel.IsMatch(target))
+                    return Confirm($"Menulis ke elemen '{Trim(target)}' yang bersifat destruktif/komit (hapus/kirim/bayar/tutup).",
+                        $"{cmd} {chars} chars into '{Trim(target)}'");
                 var passwordVerdict = ClassifyPasswordTarget(req, cmd, chars);
                 if (passwordVerdict != null)
                     return passwordVerdict;
+                // Targeted write with daemon-resolved facts proving the
+                // destination is NOT an input field must Confirm (the
+                // dispatcher may still click it to focus for 'type', and
+                // set_value falls back to click+Ctrl+A+type): only an
+                // input field may receive agent text as Safe.
+                bool targetedRequest = req.Id.HasValue
+                    || !string.IsNullOrWhiteSpace(req.Name) || !string.IsNullOrWhiteSpace(req.Role)
+                    || !string.IsNullOrWhiteSpace(req.AutomationId);
+                if (targetedRequest && req.ResolvedIsInput == false)
+                    return Confirm("Target ter-resolve bukan field input; menulis ke elemen non-input tidak aman.",
+                        $"{cmd} {chars} chars into non-input '{Trim(target)}'");
+                // Resolved role present but not an input role is the same
+                // proof, even when the IsInput flag itself was left null.
+                if (targetedRequest && req.ResolvedIsInput != true
+                    && !string.IsNullOrWhiteSpace(req.ResolvedRole) && !IsInputRole(req.ResolvedRole))
+                    return Confirm("Target ter-resolve bukan field input (role non-input); menulis ke elemen non-input tidak aman.",
+                        $"{cmd} {chars} chars into non-input '{Trim(target)}'");
+                // Targeted write whose target could NOT be resolved at all
+                // (no Resolved* facts): the destination is unverified, so
+                // fail closed — a speculative name must not wave the write
+                // through Safe (finding 1; ExecuteCore refuses typed text
+                // for unresolved targets, but the gate must not call it Safe).
+                // Paste is exempt here: it is judged by the ACTUAL focused
+                // element above (finding 11), not by its declared target.
+                if (cmd != "paste" && targetedRequest && req.ResolvedIsInput == null && req.ResolvedIsPassword == null
+                    && string.IsNullOrWhiteSpace(req.ResolvedRole))
+                    return Confirm("Target tulis tidak ter-resolve; destinasi tidak terverifikasi bukan input/password.",
+                        $"{cmd} {chars} chars into unverified target '{Trim(target)}'");
                 return Safe("Menulis teks biasa.", $"{cmd} {chars} chars{TargetSuffix(target)}");
             }
 
@@ -206,22 +271,45 @@ public static class RiskClassifier
                     return Confirm("Batch bersarang terlalu dalam untuk diverifikasi.", "batch (nested too deep)");
 
                 RiskVerdict worst = Safe("Semua step aman.", $"batch ({req.Steps.Count} steps)");
+                var confirmSteps = new List<string>();
+                var blockSteps = new List<string>();
                 for (int i = 0; i < req.Steps.Count; i++)
                 {
                     var step = Classify(req.Steps[i], depth + 1);
+                    if (step.Level == RiskLevel.Confirm) confirmSteps.Add($"#{i + 1} {step.Summary}");
+                    if (step.Level == RiskLevel.Block) blockSteps.Add($"#{i + 1} {step.Summary}");
                     if (step.Level > worst.Level)
                         worst = step with
                         {
                             Reason = $"Step {i + 1}/{req.Steps.Count}: {step.Reason}",
-                            Summary = $"batch step {i + 1}: {step.Summary}"
+                            Summary = $"batch step {i + 1}: {step.Summary} ({req.Steps.Count} steps)"
                         };
                     if (worst.Level == RiskLevel.Block) break;
                 }
+                // The confirmation summary must name EVERY risky step, not
+                // just the worst one (a launch's args and a later Delete
+                // click must both be visible before the user approves).
+                if (worst.Level == RiskLevel.Confirm && confirmSteps.Count > 0)
+                    worst = worst with { Summary = worst.Summary + " | risky steps: " + string.Join("; ", confirmSteps) };
+                if (worst.Level == RiskLevel.Block && blockSteps.Count > 0)
+                    worst = worst with { Summary = worst.Summary + " | blocked steps: " + string.Join("; ", blockSteps) };
                 return worst;
             }
 
             // --- Read-only / stopping / ordinary navigation ---
             // ("resume"/"reset" are Block above: user-only via the tray.)
+            // "voice listen" opens the microphone and returns a transcript
+            // to the agent: recording the user needs physical confirmation,
+            // so voice is handled before the Safe fallthrough below.
+            case "voice":
+            {
+                var vmode = (req.Mode ?? "say").Trim().ToLowerInvariant();
+                return vmode == "listen"
+                    ? Confirm("Voice listen merekam audio dan mengirim transkrip ke agent.",
+                        "voice listen (microphone)")
+                    : Safe("Voice say memutar audio lokal.", $"voice {vmode}");
+            }
+
             case "stop" or "kill" or "abort"
                 or "status" or "health" or "ping" or "pending_status"
                 or "apps" or "windows" or "list_windows"
@@ -229,7 +317,7 @@ public static class RiskClassifier
                 or "move" or "scroll"
                 or "diff"
                 or "wait_change" or "wait_stable" or "wait_pixel" or "wait_text"
-                or "ocr" or "voice":
+                or "ocr":
                 return Safe("Perintah baca-saja/navigasi biasa.", cmd);
 
             default:
@@ -261,14 +349,25 @@ public static class RiskClassifier
         if (string.IsNullOrWhiteSpace(keys))
             return Safe("Keys kosong ditolak validasi downstream.", "key (empty)");
 
+        // Normalize first: "none" is a wait/no-key marker in burst specs
+        // (InputEngine.SendKeysChord skips it). Strip it from every chord
+        // BEFORE judging, so "none+enter" == "enter" and "none+alt+f4" ==
+        // "alt+f4" — the old code skipped any segment merely CONTAINING
+        // "none", silently waving the real key through Safe.
+        // normalizeKeys returns the cleaned spec (empty = no-op spec).
+        var normalized = NormalizeKeySpec(keys);
+        if (normalized == null)
+            return Safe("Key navigasi/modifier aman.", $"key {Trim(keys)}");
+
         // Chord spec: "ctrl+a", timed bursts "w:500,alt+f4:100".
-        foreach (var segment in keys.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        foreach (var segment in normalized.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
         {
             var chord = segment.Split(':', 2)[0].Trim().ToLowerInvariant();
             var parts = chord.Split('+', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
                              .Select(NormalizeKey)
+                             .Where(p => p.Length > 0 && p != "none")
                              .ToHashSet();
-            if (parts.Count == 0 || parts.Contains("none")) continue;
+            if (parts.Count == 0) continue;
 
             string summary = $"key {chord}";
             // Explicit Confirm rules: focused-button activators, save, and
@@ -296,6 +395,8 @@ public static class RiskClassifier
             // but on a different surface than the caller may expect.
             if (parts.Contains("alt") && parts.Contains("tab"))
                 return Confirm("Alt+Tab mengganti jendela fokus.", summary);
+            // bare F4 alone is outside the Safe allowlist (generic rule below
+            // catches it too); explicit so "none+f4" reads as decided here.
 
             // Allowlist check: Safe iff every non-modifier key is an allowed
             // navigation key. Modifiers alone are Safe; chords mixing a
@@ -340,14 +441,30 @@ public static class RiskClassifier
             || !string.IsNullOrWhiteSpace(req.AutomationId);
         if (targeted)
         {
-            // type/set_value refuse to write when the target cannot be
-            // resolved, but paste ignores its target and always writes to
-            // the focused element — so a targeted paste whose resolve
-            // failed must fail closed here.
+            // Paste with a declared target: ExecuteCore's paste IGNORES the
+            // target and always writes to the focused element, so the
+            // focused element is what must be judged (finding 11) — a
+            // verified focused password field Confirms even when the
+            // declared target looks harmless.
             if (cmd == "paste")
-                return Confirm("Paste bertarget gagal di-resolve; paste tetap menulis ke elemen terfokus yang tidak terverifikasi.",
-                    $"{cmd} {chars} chars into unresolved target");
-            return null; // type/set_value: ExecuteCore refuses; label rules above already applied
+            {
+                if (req.FocusedIsPassword == true)
+                    return Confirm("Paste menulis ke field password yang sedang terfokus (paste mengabaikan target deklaratif; dinilai dari elemen terfokus sebenarnya).",
+                        $"{cmd} {chars} chars into focused password field");
+                bool pasteFocusedInput = req.FocusedIsInput ?? false;
+                if (pasteFocusedInput && req.FocusedIsPassword == null)
+                    return Confirm("Paste menulis ke elemen terfokus yang tidak bisa dipastikan bukan password (IsPassword tidak terbaca) pada field input.",
+                        $"{cmd} {chars} chars into unverified focused input");
+                // No focused facts at all (enrichment failed): the write
+                // destination is entirely unverified — fail closed.
+                if (req.FocusedIsPassword == null && req.FocusedIsInput == null)
+                    return Confirm("Paste bertarget tanpa fakta elemen terfokus; paste selalu menulis ke fokus yang tidak terverifikasi.",
+                        $"{cmd} {chars} chars into unverified focused element (targeted paste)");
+                return null; // focused element verified non-password
+            }
+            // type/set_value refuse to write when the target cannot be
+            // resolved, so an unverified targeted write never lands text.
+            return null; // label rules above already applied
         }
         if (req.FocusedIsPassword == true)
             return Confirm("Menulis ke field password yang sedang terfokus (UIA IsPassword).",
@@ -357,6 +474,40 @@ public static class RiskClassifier
             return Confirm("Tidak bisa dipastikan elemen terfokus bukan password (IsPassword tidak terbaca) pada field input.",
                 $"{cmd} {chars} chars into unverified focused input");
         return null;
+    }
+
+    // Strips the "none" no-op marker from every chord of a keys spec and
+    // returns the cleaned spec, or null when nothing actionable remains
+    // (bare "none", "none:500" wait, "none,none:100"). Timed suffixes
+    // (":ms") are preserved per segment; a bare "none" segment (pure wait)
+    // is dropped, a "none+key" segment becomes just "key".
+    public static string? NormalizeKeySpec(string? keys)
+    {
+        if (string.IsNullOrWhiteSpace(keys)) return null;
+        var kept = new List<string>();
+        foreach (var rawSegment in keys.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            // timed burst: split chord from ":ms" duration (digits only)
+            string chordPart = rawSegment;
+            string? suffix = null;
+            int colon = rawSegment.IndexOf(':');
+            if (colon >= 0)
+            {
+                var tail = rawSegment[(colon + 1)..].Trim();
+                if (tail.Length > 0 && tail.All(char.IsDigit))
+                {
+                    chordPart = rawSegment[..colon];
+                    suffix = ":" + tail;
+                }
+            }
+            var pieces = chordPart.Split('+', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                                  .Select(p => p.Trim().ToLowerInvariant())
+                                  .Where(p => p.Length > 0 && p != "none")
+                                  .ToList();
+            if (pieces.Count == 0) continue; // bare-none wait segment: no-op
+            kept.Add(string.Join("+", pieces) + (suffix ?? string.Empty));
+        }
+        return kept.Count == 0 ? null : string.Join(",", kept);
     }
 
     private static bool IsInputRole(string? role) =>
@@ -383,6 +534,49 @@ public static class RiskClassifier
 
     private static string AppSuffix(ImperiumRequest req) =>
         string.IsNullOrWhiteSpace(req.App) ? string.Empty : $" ({Trim(req.App)})";
+
+    /// <summary>Confirmation-panel summary for a launch: app + args, so the
+    /// user approves exactly what will run (args included). Pure function —
+    /// the panel shows this verbatim; the agent's own Reason text never
+    /// replaces it.</summary>
+    public static string BuildLaunchSummary(ImperiumRequest req)
+    {
+        var app = Trim(req.App);
+        var args = (req.Args ?? string.Empty).Trim();
+        return args.Length == 0 ? $"launch {app}" : $"launch {app} {Trim(args)}";
+    }
+
+    /// <summary>Human-readable detail lines for the confirmation panel.
+    /// Built only from daemon/classifier facts (never req.Reason): launch
+    /// app+args, every risky batch step, out_path writes. The agent's
+    ///_reason_ field is deliberately excluded so it cannot mislead.</summary>
+    public static string BuildConfirmDetail(ImperiumRequest req, string summary)
+    {
+        var cmd = (req.Command ?? string.Empty).Trim().ToLowerInvariant();
+        var parts = new List<string>();
+        if (!string.IsNullOrWhiteSpace(summary)) parts.Add(summary);
+        if (cmd == "launch" && !string.IsNullOrWhiteSpace(req.Args))
+            parts.Add($"args: {Trim(req.Args)}");
+        if (!string.IsNullOrWhiteSpace(req.OutPath))
+            parts.Add($"menulis file: {Trim(req.OutPath)}");
+        if (req.Steps != null)
+        {
+            for (int i = 0; i < req.Steps.Count; i++)
+            {
+                var step = req.Steps[i];
+                var verdict = Classify(step);
+                if (verdict.Level == RiskLevel.Safe) continue;
+                var scmd = (step.Command ?? string.Empty).Trim().ToLowerInvariant();
+                string line = $"step {i + 1}: {scmd} — {verdict.Summary}";
+                if (scmd == "launch" && !string.IsNullOrWhiteSpace(step.Args))
+                    line += $" | args: {Trim(step.Args)}";
+                if (!string.IsNullOrWhiteSpace(step.OutPath))
+                    line += $" | out_path: {Trim(step.OutPath)}";
+                parts.Add(line);
+            }
+        }
+        return string.Join(" | ", parts.Where(p => p.Length > 0));
+    }
 
     private static string Trim(string? s)
     {

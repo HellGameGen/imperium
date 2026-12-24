@@ -208,6 +208,12 @@ public sealed class ImperiumRequest
     // pending re-enters DispatchAsync for execution. Agents cannot set it
     // (JsonIgnore: never deserialized from the wire).
     [JsonIgnore] public string? PendingExecutionMarker { get; set; }
+    // Daemon-internal per-step baseline risk levels (named levels) captured
+    // when a batch pending was created, injected onto the stored clone at
+    // approved execution so the per-step gate only halts steps whose risk
+    // ESCALATED since approval (focus/target drift), never the steps the
+    // user already approved. JsonIgnore: never deserialized from the wire.
+    [JsonIgnore] public List<string>? InternalBatchBaseline { get; set; }
     // Filled by the daemon from its UIA cache before risk classification when
     // the agent targeted an element by id only. JsonIgnore: an agent must not
     // be able to spoof a harmless label for a dangerous element.

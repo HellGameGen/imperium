@@ -310,10 +310,20 @@ internal sealed class LinuxDispatcher
     /// Finds the AT-SPI element a request targets, from a fresh snapshot of
     /// all applications. Matching mirrors the CLI contract: exact name then
     /// substring (case-insensitive); role filters on the mapped UIA role.
-    /// Returns null when nothing actionable matches or the bus is absent.
+    /// An id-only request NEVER matches by position/name: AT-SPI has no
+    /// stable integer element ids (UiNode ids are snapshot-local), so an
+    /// id-only target fails closed (null) instead of clicking an arbitrary
+    /// first element (finding 11: "Linux target hanya id tidak boleh cocok
+    /// elemen sembarang").
     /// </summary>
     private AtSpiElementData? ResolveTarget(ImperiumRequest req)
     {
+        // Id-only targeting is unsupported on AT-SPI (no stable ids):
+        // refuse rather than guess. Callers get target_not_found, fail-safe.
+        bool idOnly = req.Id.HasValue
+            && string.IsNullOrWhiteSpace(req.Name) && string.IsNullOrWhiteSpace(req.Role)
+            && string.IsNullOrWhiteSpace(req.AutomationId);
+        if (idOnly) return null;
         try
         {
             var client = Client();
