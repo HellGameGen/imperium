@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <!-- Plain net10.0 (not -windows): RiskClassifier + Models are pure, so
+         these tests build and RUN on Linux/macOS as well as Windows. -->
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <AssemblyName>Imperium.Risk.Tests</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="..\..\src\Imperium.Core\Models.cs" Link="Core\Models.cs" />
+    <Compile Include="..\..\src\Imperium.Core\RiskClassifier.cs" Link="Core\RiskClassifier.cs" />
+    <Compile Include="..\..\src\Imperium.Core\DaemonRequestGuard.cs" Link="Core\DaemonRequestGuard.cs" />
+    <Compile Include="..\..\src\Imperium.Core\PendingConfirmation.cs" Link="Core\PendingConfirmation.cs" />
+    <Compile Include="..\..\src\Imperium.Core\Telemetry.cs" Link="Core\Telemetry.cs" />
+    <Compile Include="..\..\src\Imperium.Core\SessionFileAcl.cs" Link="Core\SessionFileAcl.cs" />
+  </ItemGroup>
+</Project>

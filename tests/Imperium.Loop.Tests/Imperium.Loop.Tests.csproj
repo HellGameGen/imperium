@@ -1,0 +1,38 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <UseWPF>true</UseWPF>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <LangVersion>latest</LangVersion>
+    <AssemblyName>Imperium.Loop.Tests</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <Using Include="System.IO" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Imperium.Core\Imperium.Core.csproj" />
+  </ItemGroup>
+  <!-- Daemon types are internal: compile the needed daemon sources into this
+       test assembly instead of referencing the daemon exe. Program.cs of the
+       daemon is deliberately excluded. -->
+  <ItemGroup>
+    <Compile Include="..\..\src\Imperium.Daemon\CommandDispatcher.cs" Link="Daemon\CommandDispatcher.cs" />
+    <Compile Include="..\..\src\Imperium.Daemon\ConfirmHook.cs" Link="Daemon\ConfirmHook.cs" />
+    <Compile Include="..\..\src\Imperium.Daemon\FastCapture.cs" Link="Daemon\FastCapture.cs" />
+    <Compile Include="..\..\src\Imperium.Daemon\FastIntentRunner.cs" Link="Daemon\FastIntentRunner.cs" />
+    <Compile Include="..\..\src\Imperium.Daemon\InputEngine.cs" Link="Daemon\InputEngine.cs" />
+    <Compile Include="..\..\src\Imperium.Daemon\LocalOcr.cs" Link="Daemon\LocalOcr.cs" />
+    <Compile Include="..\..\src\Imperium.Daemon\LocalVoice.cs" Link="Daemon\LocalVoice.cs" />
+    <Compile Include="..\..\src\Imperium.Daemon\NativeMethods.cs" Link="Daemon\NativeMethods.cs" />
+    <Compile Include="..\..\src\Imperium.Daemon\OverlayEngine.cs" Link="Daemon\OverlayEngine.cs" />
+    <Compile Include="..\..\src\Imperium.Daemon\PolicyGuard.cs" Link="Daemon\PolicyGuard.cs" />
+    <Compile Include="..\..\src\Imperium.Daemon\TargetWaiter.cs" Link="Daemon\TargetWaiter.cs" />
+    <Compile Include="..\..\src\Imperium.Daemon\UiaEngine.cs" Link="Daemon\UiaEngine.cs" />
+    <Compile Include="..\..\src\Imperium.Daemon\WatchEngine.cs" Link="Daemon\WatchEngine.cs" />
+    <Compile Include="..\..\src\Imperium.Daemon\WindowManager.cs" Link="Daemon\WindowManager.cs" />
+  </ItemGroup>
+</Project>

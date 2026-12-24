@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <!-- net10.0-windows: the Windows executor. Plain net10.0: the same pure
+         gate/models for the Linux executor (src/Imperium.Linux). Consumers
+         targeting net10.0-windows keep resolving the windows slice; the
+         Windows-only sources are excluded from the plain slice. -->
+    <TargetFrameworks>net10.0;net10.0-windows</TargetFrameworks>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(TargetFramework)' == 'net10.0'">
+    <Compile Remove="ImperiumClient.cs" />
+    <Compile Remove="SessionStore.cs" />
+    <Compile Remove="SessionFileAcl.cs" />
+  </ItemGroup>
+</Project>

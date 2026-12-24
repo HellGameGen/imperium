@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <!-- Plain net10.0: the AT-SPI mapping + gate tests run on any OS with fake
+         data (no desktop / AT-SPI bus needed). Production sources are compiled
+         directly (same pattern as Imperium.Risk.Tests compiling Core sources)
+         instead of referencing the Linux exe. -->
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <AssemblyName>Imperium.Linux.Tests</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="..\..\src\Imperium.Core\Models.cs" Link="Core\Models.cs" />
+    <Compile Include="..\..\src\Imperium.Core\RiskClassifier.cs" Link="Core\RiskClassifier.cs" />
+    <Compile Include="..\..\src\Imperium.Core\DaemonRequestGuard.cs" Link="Core\DaemonRequestGuard.cs" />
+    <Compile Include="..\..\src\Imperium.Core\PendingConfirmation.cs" Link="Core\PendingConfirmation.cs" />
+    <Compile Include="..\..\src\Imperium.Core\Telemetry.cs" Link="Core\Telemetry.cs" />
+    <Compile Include="..\..\src\Imperium.Linux\AtSpiModel.cs" Link="Linux\AtSpiModel.cs" />
+    <Compile Include="..\..\src\Imperium.Linux\LinuxDispatcher.cs" Link="Linux\LinuxDispatcher.cs" />
+    <Compile Include="..\..\src\Imperium.Linux\AtSpiClient.cs" Link="Linux\AtSpiClient.cs" />
+    <Compile Include="..\..\src\Imperium.Linux\Dbus.cs" Link="Linux\Dbus.cs" />
+  </ItemGroup>
+</Project>

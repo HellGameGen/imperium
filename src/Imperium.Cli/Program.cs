@@ -1,0 +1,180 @@
+using System.Text;
+using System.Text.Json;
+using Imperium.Core;
+
+namespace Imperium.Cli;
+
+internal static class Program
+{
+    static async Task<int> Main(string[] args)
+    {
+        Console.OutputEncoding = new UTF8Encoding(false);
+
+        if (args.Length == 0 || args[0] is "-h" or "--help" or "help")
+        {
+            PrintUsage();
+            return 0;
+        }
+
+        if (args[0] == "--mcp" || args[0] == "mcp")
+        {
+            await McpServer.RunAsync().ConfigureAwait(false);
+            return 0;
+        }
+
+        var req = ParseCliArgs(args);
+        if (req == null) return 2;
+
+        using var client = new ImperiumClient();
+        bool autoStart = req.Command is not ("shutdown" or "stop");
+        var resp = await client.SendAsync(req, autoStart: autoStart).ConfigureAwait(false);
+        Console.WriteLine(JsonSerializer.Serialize(resp, ImperiumDefaults.JsonOptions));
+        return resp.Ok ? 0 : 1;
+    }
+
+    private static ImperiumRequest? ParseCliArgs(string[] args)
+    {
+        var cmd = args[0].ToLowerInvariant();
+        if (cmd == "raw")
+        {
+            if (args.Length < 2) return null;
+            return JsonSerializer.Deserialize<ImperiumRequest>(args[1], ImperiumDefaults.JsonOptions);
+        }
+
+        var req = new ImperiumRequest { Command = cmd };
+        int i = 1;
+
+        // Optional positional sub-mode for overlay / policy / voice
+        if (cmd is "overlay" or "policy" or "voice" && i < args.Length && !args[i].StartsWith("--"))
+        {
+            req.Mode = args[i++];
+        }
+
+        while (i < args.Length)
+        {
+            var flag = args[i];
+            if (!flag.StartsWith("--")) { i++; continue; }
+            var key = flag[2..].ToLowerInvariant();
+
+            string Next() => (i + 1 < args.Length) ? args[++i] : "";
+            int NextInt() => int.TryParse(Next(), out var v) ? v : 0;
+            long NextLong() => long.TryParse(Next(), out var v) ? v : 0;
+            double NextDbl() => double.TryParse(Next(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var v) ? v : 0;
+            bool NextBool()
+            {
+                if (i + 1 < args.Length && !args[i + 1].StartsWith("--"))
+                {
+                    var val = args[i + 1].ToLowerInvariant();
+                    if (val is "true" or "false" or "1" or "0") { i++; return val is "true" or "1"; }
+                }
+                return true;
+            }
+
+            switch (key)
+            {
+                case "hwnd": req.Hwnd = NextLong(); break;
+                case "id": req.Id = NextInt(); break;
+                case "app": req.App = Next(); break;
+                case "args": req.Args = Next(); break;
+                case "query": req.Query = Next(); break;
+                case "name": req.Name = Next(); break;
+                case "role": req.Role = Next(); break;
+                case "automation-id": req.AutomationId = Next(); break;
+                case "text": req.Text = Next(); break;
+                case "keys": req.Keys = Next(); break;
+                case "button": req.Button = Next(); break;
+                case "clicks": req.Clicks = NextInt(); break;
+                case "double": req.Double = NextBool(); break;
+                case "semantic": req.Semantic = NextBool(); break;
+                case "x": req.X = NextInt(); break;
+                case "y": req.Y = NextInt(); break;
+                case "to-x": req.ToX = NextInt(); break;
+                case "to-y": req.ToY = NextInt(); break;
+                case "width": req.Width = NextInt(); break;
+                case "height": req.Height = NextInt(); break;
+                case "delta": req.Delta = NextInt(); break;
+                case "delta-x": req.DeltaX = NextInt(); break;
+                case "image": req.IncludeImage = NextBool(); break;
+                case "save": req.SaveImage = NextBool(); break;
+                case "out": req.OutPath = Next(); break;
+                case "format": req.Format = Next(); break;
+                case "quality": req.Quality = NextInt(); break;
+                case "max-width": req.MaxWidth = NextInt(); break;
+                case "max-nodes": req.MaxNodes = NextInt(); break;
+                case "max-depth": req.MaxDepth = NextInt(); break;
+                case "timeout-ms": req.TimeoutMs = NextInt(); break;
+                case "interval-ms": req.IntervalMs = NextInt(); break;
+                case "settle-ms": req.SettleMs = NextInt(); break;
+                case "frames": req.Frames = NextInt(); break;
+                case "min-change": req.MinChangeRatio = NextDbl(); break;
+                case "until": req.UntilText = Next(); break;
+                case "until-gone": req.UntilGoneText = Next(); break;
+                case "color": req.Color = Next(); break;
+                case "tolerance": req.ColorTolerance = NextInt(); break;
+                case "state": req.State = Next(); break;
+                case "reason": req.Reason = Next(); break;
+                case "mode": req.Mode = Next(); break;
+                case "enabled": req.Enabled = NextBool(); break;
+                case "animate": req.Animate = NextBool(); break;
+                case "som": req.DrawSom = NextBool(); break;
+                case "diff": req.ReturnDiff = NextBool(); break;
+                case "tree": req.ReturnTree = NextBool(); break;
+                case "force": req.ForceRefresh = NextBool(); break;
+                case "region":
+                    var parts = Next().Split(',');
+                    if (parts.Length == 4 && int.TryParse(parts[0], out var rx) && int.TryParse(parts[1], out var ry) && int.TryParse(parts[2], out var rw) && int.TryParse(parts[3], out var rh))
+                        req.Region = new RectInfo { X = rx, Y = ry, Width = rw, Height = rh };
+                    break;
+                case "frame-token": req.FrameToken = Next(); break;
+                case "pending-id": req.PendingId = Next(); break;
+                case "steps-file":
+                    var filePath = Next();
+                    if (File.Exists(filePath))
+                        req.Steps = JsonSerializer.Deserialize<List<ImperiumRequest>>(File.ReadAllText(filePath), ImperiumDefaults.JsonOptions);
+                    break;
+                case "steps":
+                    req.Steps = JsonSerializer.Deserialize<List<ImperiumRequest>>(Next(), ImperiumDefaults.JsonOptions);
+                    break;
+                case "items":
+                    req.Items = JsonSerializer.Deserialize<List<OverlayItem>>(Next(), ImperiumDefaults.JsonOptions);
+                    break;
+                case "json":
+                    return JsonSerializer.Deserialize<ImperiumRequest>(Next(), ImperiumDefaults.JsonOptions);
+            }
+            i++;
+        }
+        return req;
+    }
+
+    private static void PrintUsage()
+    {
+        Console.WriteLine("""
+Imperium v1.0.0 — Universal Real-Time Desktop Engine (Rp 0/min Local-First)
+
+Usage:
+  imperium --mcp                       Start stdio MCP server (Antigravity, Claude Code, Codex, Cursor, etc.)
+  imperium status                      Show daemon state, cursor, and screen bounds
+  imperium apps                        List visible desktop windows
+  imperium launch --app notepad.exe    Launch app and return hwnd
+  imperium snapshot --app Notepad [--som] [--image --out snap.jpg]
+  imperium screenshot [--hwnd H] [--out cap.jpg] [--som]
+  imperium diff [--hwnd H]             Fast tile-based dirty-rect diff (~1-4ms)
+  imperium ocr [--hwnd H]              Zero-cost local Windows OCR
+  imperium click --id 3 --hwnd H       Instant click on cached SoM element (or --x X --y Y / --name N)
+  imperium type --text "Hello"         Fast Unicode typing
+  imperium key --keys "ctrl+s"         Chord or timed burst ("w:400,none:100")
+  imperium set_value --id 2 --text hi  Instant UIA ValuePattern set
+  imperium drag --x 100 --y 100 --to-x 300 --to-y 200
+  imperium batch --steps-file plan.json
+  imperium wait_change --hwnd H [--timeout-ms 5000]
+  imperium wait_stable --hwnd H [--settle-ms 300]
+  imperium wait_text --hwnd H --until "Done"
+  imperium burst --hwnd H --frames 6 --interval-ms 120 --out sheet.jpg
+  imperium overlay <annotate|highlight|point|caption|som|clear|show|hide|snapshot> ...
+  imperium voice <say|listen> [--text "Halo"]
+  imperium policy <get|approve|revoke> [--app notepad]
+  imperium stop | resume | shutdown
+  imperium raw '<json>'                Send raw ImperiumRequest JSON
+""");
+    }
+}

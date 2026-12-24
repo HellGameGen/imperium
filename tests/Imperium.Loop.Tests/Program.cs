@@ -1,0 +1,853 @@
+using System.Diagnostics;
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Windows.Forms;
+using Imperium.Core;
+using Imperium.Daemon;
+
+// Plain console test harness (no test-framework NuGet dependency).
+// Exit code 0 = all checks passed, 1 = at least one failed.
+// UI tests use a WinForms window owned by this process on an STA thread;
+// all dispatcher/UIA calls run on this (MTA) main thread.
+internal static class Program
+{
+    private static int _passed;
+    private static int _failed;
+    private static string _filter = string.Empty;
+
+    private static PolicyGuard _policy = null!;
+    private static CommandDispatcher _dispatcher = null!;
+    private static TestWindow _window = null!;
+    private static OverlayEngine? _overlayForTestHide;
+
+    [STAThread]
+    private static int Main(string[] args)
+    {
+        _filter = args.Length > 0 ? args[0] : string.Empty;
+
+        // NOTE: PolicyGuard loads %LOCALAPPDATA%/Imperium/policy.json read-only
+        // here. Tests must never call UpdatePolicy/ApproveApp/RevokeApp.
+        _policy = new PolicyGuard();
+        var capture = new FastCapture();
+        var uia = new UiaEngine();
+        var watch = new WatchEngine(capture, uia);
+        var overlay = CreateFakeOverlay(_policy);
+        _overlayForTestHide = overlay;
+        _dispatcher = new CommandDispatcher(capture, uia, watch, overlay, _policy, null, () => { });
+
+        _window = new TestWindow();
+        try
+        {
+            RunKillSwitchTests();
+            RunWaitExpectTests();
+            RunConfirmationPendingTests();
+            RunPureMatchingTests();
+        }
+        finally
+        {
+            try { _policy.Resume(); } catch { }
+            _window.Dispose();
+            capture.Dispose();
+        }
+
+        Console.WriteLine($"TESTS: {_passed} passed, {_failed} failed");
+        return _failed == 0 ? 0 : 1;
+    }
+
+    private static void RunKillSwitchTests()
+    {
+        // --- Unit-level: BeginAction while stopped ---
+        _policy.Resume();
+        _policy.TriggerStop("test kill-switch unit");
+        var stoppedToken = _policy.BeginAction("test");
+        Check(stoppedToken.IsCancellationRequested,
+            "killswitch: BeginAction while stopped returns an already-cancelled token",
+            $"IsCancellationRequested={stoppedToken.IsCancellationRequested}");
+        _policy.EndAction();
+
+        // --- Dispatcher-level: state-changing commands blocked while stopped ---
+        var doResp = Send(new ImperiumRequest { Command = "do", Text = "zzz-no-local-intent-match-zzz" });
+        Check(!doResp.Ok && doResp.Code == "stopped",
+            "killswitch: 'do' blocked with code=stopped while stopped",
+            $"ok={doResp.Ok} code={doResp.Code} error={doResp.Error} msg={doResp.Message}");
+
+        var launchResp = Send(new ImperiumRequest
+        {
+            Command = "launch",
+            App = "imperium-nonexistent-app-xyz123.exe",
+            TimeoutMs = 800
+        });
+        Check(!launchResp.Ok && launchResp.Code == "stopped",
+            "killswitch: 'launch' blocked with code=stopped while stopped (no app launched)",
+            $"ok={launchResp.Ok} code={launchResp.Code} error={launchResp.Error}");
+
+        var clickCounter = _window.AddCounterButton("StopClickBtn");
+        int clicksBefore = clickCounter.Count;
+        var clickResp = Send(new ImperiumRequest
+        {
+            Command = "click",
+            Hwnd = _window.Hwnd,
+            Name = "StopClickBtn",
+            Role = "Button",
+            Semantic = true
+        });
+        Check(!clickResp.Ok && clickResp.Code == "stopped" && clickCounter.Count == clicksBefore,
+            "killswitch: semantic 'click' blocked with code=stopped while stopped, zero clicks",
+            $"ok={clickResp.Ok} code={clickResp.Code} error={clickResp.Error} clicks={clickCounter.Count} (before={clicksBefore})");
+
+        var batchResp = Send(new ImperiumRequest
+        {
+            Command = "batch",
+            Hwnd = _window.Hwnd,
+            Steps = new List<ImperiumRequest>
+            {
+                new() { Command = "click", Name = "StopClickBtn", Role = "Button", Semantic = true }
+            }
+        });
+        Check(!batchResp.Ok && batchResp.Code == "stopped" && clickCounter.Count == clicksBefore,
+            "killswitch: 'batch' blocked with code=stopped while stopped, step did not run",
+            $"ok={batchResp.Ok} code={batchResp.Code} error={batchResp.Error} clicks={clickCounter.Count} completed={batchResp.CompletedSteps}");
+
+        // Read-only commands stay allowed while stopped.
+        var appsResp = Send(new ImperiumRequest { Command = "apps" });
+        Check(appsResp.Ok,
+            "killswitch: read-only 'apps' still allowed while stopped",
+            $"ok={appsResp.Ok} code={appsResp.Code} error={appsResp.Error}");
+
+        // --- Agent 'resume' via the dispatcher is blocked (fail-closed);
+        // only the physical user can resume, via the tray menu which calls
+        // PolicyGuard.Resume() directly (no request can express it). ---
+        var resumeResp = Send(new ImperiumRequest { Command = "resume" });
+        Check(!resumeResp.Ok && resumeResp.Code == "blocked" && _policy.IsStopped,
+            "killswitch: dispatcher 'resume' from agent is blocked, still stopped",
+            $"ok={resumeResp.Ok} code={resumeResp.Code}");
+
+        // Physical-user resume path (tray menu equivalent):
+        _policy.Resume();
+        Check(!_policy.IsStopped,
+            "killswitch: physical resume (PolicyGuard.Resume, tray path) clears stopped state",
+            $"IsStopped={_policy.IsStopped}");
+
+        var tokenAfterResume = _policy.BeginAction("test-after-resume");
+        Check(!tokenAfterResume.IsCancellationRequested,
+            "killswitch: BeginAction after resume returns a live token",
+            $"IsCancellationRequested={tokenAfterResume.IsCancellationRequested}");
+        _policy.EndAction();
+
+        // A non-empty 'do' is now Always-Confirm at the risk gate (keyword
+        // regexes cannot prove an intent read-only), so after resume it must
+        // stop at confirmation_required instead of reaching the intent
+        // runner. That still proves it passed the stopped gate: the code is
+        // confirmation_required, not stopped. It is stored as a pending;
+        // reject it physically-equivalent here so later tests are unfrozen.
+        var doResp2 = Send(new ImperiumRequest { Command = "do", Text = "zzz-no-local-intent-match-zzz" });
+        Check(!doResp2.Ok && doResp2.Code == "confirmation_required" && !string.IsNullOrWhiteSpace(doResp2.PendingId),
+            "killswitch: 'do' past stopped gate after resume is confirmation_required + pending (always-confirm rule)",
+            $"ok={doResp2.Ok} code={doResp2.Code} pending={doResp2.PendingId} error={doResp2.Error}");
+        if (!string.IsNullOrWhiteSpace(doResp2.PendingId))
+            _dispatcher.PendingStore.TryReject(doResp2.PendingId, DateTimeOffset.UtcNow, "test_cleanup");
+        _overlayForTestHide?.HideConfirmation();
+
+        // 'launch' past the gate: an empty app is rejected by the launch case
+        // itself (missing_app) - proves the gate passed without launching anything.
+        var launchResp2 = Send(new ImperiumRequest { Command = "launch" });
+        Check(launchResp2.Code == "missing_app",
+            "killswitch: 'launch' allowed past the gate after resume (missing_app, nothing launched)",
+            $"ok={launchResp2.Ok} code={launchResp2.Code} error={launchResp2.Error}");
+
+        var clickResp2 = Send(new ImperiumRequest
+        {
+            Command = "click",
+            Hwnd = _window.Hwnd,
+            Name = "StopClickBtn",
+            Role = "Button",
+            Semantic = true
+        });
+        Check(clickResp2.Ok && clickCounter.Count == clicksBefore + 1,
+            "killswitch: semantic 'click' works after resume (exactly one click)",
+            $"ok={clickResp2.Ok} code={clickResp2.Code} error={clickResp2.Error} clicks={clickCounter.Count} (before={clicksBefore})");
+
+        var batchResp2 = Send(new ImperiumRequest
+        {
+            Command = "batch",
+            Steps = new List<ImperiumRequest> { new() { Command = "apps" } }
+        });
+        Check(batchResp2.Ok && batchResp2.CompletedSteps == 1,
+            "killswitch: 'batch' works after resume",
+            $"ok={batchResp2.Ok} code={batchResp2.Code} error={batchResp2.Error} completed={batchResp2.CompletedSteps}");
+    }
+
+    private static void RunWaitExpectTests()
+    {
+        _policy.Resume();
+        long hwnd = _window.Hwnd;
+
+        // --- wait_target_ms: a button that appears after ~400 ms gets clicked ---
+        var lateCreated = new ManualResetEventSlim(false);
+        CounterButton? late = null;
+        _ = Task.Run(async () =>
+        {
+            await Task.Delay(400).ConfigureAwait(false);
+            _window.Invoke(() =>
+            {
+                late = _window.AddCounterButton("LateBtn");
+                lateCreated.Set();
+            });
+        });
+        var swLate = Stopwatch.StartNew();
+        var lateResp = Send(new ImperiumRequest
+        {
+            Command = "click", Hwnd = hwnd, Name = "LateBtn", Role = "Button",
+            Semantic = true, WaitTargetMs = 5000
+        });
+        swLate.Stop();
+        bool lateSeen = lateCreated.Wait(TimeSpan.FromSeconds(5));
+        Check(lateResp.Ok && lateSeen && late!.Count == 1 && swLate.ElapsedMilliseconds >= 380,
+            "wait: button appearing after 400ms is clicked with wait_target_ms",
+            $"ok={lateResp.Ok} code={lateResp.Code} error={lateResp.Error} clicks={(lateSeen ? late!.Count.ToString() : "?")} elapsedMs={swLate.ElapsedMilliseconds}");
+
+        // --- a longer name must not be clicked while the exact one is missing ---
+        var saveAs = _window.AddCounterButton("Store As");
+        CounterButton? save = null;
+        var addSave = Task.Run(async () => { await Task.Delay(400); save = _window.AddCounterButton("Store"); });
+        var saveResp = Send(new ImperiumRequest
+        {
+            Command = "click", Hwnd = hwnd, Name = "Store", Role = "Button", Semantic = true, WaitTargetMs = 5000
+        });
+        addSave.Wait(5000);
+        Check(saveResp.Ok && saveAs.Count == 0 && save!.Count == 1,
+            "wait: waits for exact 'Store' instead of clicking 'Store As'",
+            $"ok={saveResp.Ok} code={saveResp.Code} as={saveAs.Count} exact={save?.Count}");
+
+        // --- a condition that already held is flagged, not presented as proof ---
+        var already = Send(new ImperiumRequest
+        {
+            Command = "click", Hwnd = hwnd, Name = "Store", Role = "Button", Semantic = true,
+            Expect = new ExpectSpec { Name = "Store As" }
+        });
+        Check(already.Ok && already.Data?.ContainsKey("expect_already_met") == true,
+            "expect: condition true before the action is flagged", $"ok={already.Ok} code={already.Code}");
+
+        // --- wait_target_ms: a disabled button enabled later gets clicked ---
+        var enableBtn = _window.AddCounterButton("EnableBtn", enabled: false);
+        _ = Task.Run(async () =>
+        {
+            await Task.Delay(400).ConfigureAwait(false);
+            _window.BeginInvoke(() => enableBtn.Button.Enabled = true);
+        });
+        var swEnable = Stopwatch.StartNew();
+        var enableResp = Send(new ImperiumRequest
+        {
+            Command = "click", Hwnd = hwnd, Name = "EnableBtn", Role = "Button",
+            Semantic = true, WaitTargetMs = 5000
+        });
+        swEnable.Stop();
+        Check(enableResp.Ok && enableBtn.Count == 1 && swEnable.ElapsedMilliseconds >= 380,
+            "wait: disabled button enabled later is clicked with wait_target_ms",
+            $"ok={enableResp.Ok} code={enableResp.Code} error={enableResp.Error} clicks={enableBtn.Count} elapsedMs={swEnable.ElapsedMilliseconds}");
+
+        // --- wait_target_ms: target that never appears times out locally ---
+        var swGhost = Stopwatch.StartNew();
+        var ghostResp = Send(new ImperiumRequest
+        {
+            Command = "click", Hwnd = hwnd, Name = "GhostBtnXYZ", Role = "Button",
+            Semantic = true, WaitTargetMs = 1200
+        });
+        swGhost.Stop();
+        Check(!ghostResp.Ok && ghostResp.Code == "target_not_found" && swGhost.ElapsedMilliseconds >= 1100,
+            "wait: missing target returns target_not_found after polling the full wait",
+            $"ok={ghostResp.Ok} code={ghostResp.Code} error={ghostResp.Error} elapsedMs={swGhost.ElapsedMilliseconds}");
+
+        // --- expect success: click adds a marker label, verified locally ---
+        var markerBtn = _window.AddButtonThatAddsLabel("MarkerBtn", "DoneMarker");
+        var markerResp = Send(new ImperiumRequest
+        {
+            Command = "click", Hwnd = hwnd, Name = "MarkerBtn", Role = "Button", Semantic = true,
+            Expect = new ExpectSpec { Name = "DoneMarker", TimeoutMs = 3000 }
+        });
+        Check(markerResp.Ok && markerBtn.Count == 1 && markerResp.Data?.ContainsKey("expect_already_met") != true,
+            "expect: success when the post-click condition appears",
+            $"flag={markerResp.Data?.ContainsKey("expect_already_met")} ok={markerResp.Ok} code={markerResp.Code} error={markerResp.Error} clicks={markerBtn.Count}");
+
+        // --- expect_failed stops a batch; later steps do not run; exactly one click ---
+        var failBtn = _window.AddCounterButton("FailExpectBtn");
+        var laterBtn = _window.AddCounterButton("LaterStepBtn");
+        var batchResp = Send(new ImperiumRequest
+        {
+            Command = "batch", Hwnd = hwnd,
+            Steps = new List<ImperiumRequest>
+            {
+                new() { Command = "click", Name = "FailExpectBtn", Role = "Button", Semantic = true,
+                        Expect = new ExpectSpec { Name = "NeverAppearsXYZ", TimeoutMs = 900 } },
+                new() { Command = "click", Name = "LaterStepBtn", Role = "Button", Semantic = true }
+            }
+        });
+        Check(!batchResp.Ok
+              && batchResp.CompletedSteps == 0
+              && batchResp.StepResults != null && batchResp.StepResults.Count == 1
+              && batchResp.StepResults[0].Code == "expect_failed"
+              && failBtn.Count == 1 && laterBtn.Count == 0,
+            "expect: expect_failed stops the batch, later step never runs, action happened exactly once",
+            $"ok={batchResp.Ok} completed={batchResp.CompletedSteps} steps={batchResp.StepResults?.Count} step0code={batchResp.StepResults?[0].Code} failClicks={failBtn.Count} laterClicks={laterBtn.Count}");
+
+        // --- expect_failed standalone: click counter proves no retry of the action ---
+        var onceBtn = _window.AddCounterButton("OnceBtn");
+        var onceResp = Send(new ImperiumRequest
+        {
+            Command = "click", Hwnd = hwnd, Name = "OnceBtn", Role = "Button", Semantic = true,
+            Expect = new ExpectSpec { Name = "NopeXYZ", TimeoutMs = 800 }
+        });
+        Check(!onceResp.Ok && onceResp.Code == "expect_failed" && onceBtn.Count == 1,
+            "expect: failed expect returns expect_failed after exactly one click (no action retry)",
+            $"ok={onceResp.Ok} code={onceResp.Code} error={onceResp.Error} clicks={onceBtn.Count}");
+
+        // --- expect gone: the clicked button removes itself ---
+        var vanishBtn = _window.AddSelfRemovingButton("VanishBtn");
+        var vanishResp = Send(new ImperiumRequest
+        {
+            Command = "click", Hwnd = hwnd, Name = "VanishBtn", Role = "Button", Semantic = true,
+            Expect = new ExpectSpec { Name = "VanishBtn", Role = "Button", Gone = true, TimeoutMs = 3000 }
+        });
+        Check(vanishResp.Ok && vanishBtn.Count == 1,
+            "expect: gone=true passes when the clicked element disappears",
+            $"ok={vanishResp.Ok} code={vanishResp.Code} error={vanishResp.Error} clicks={vanishBtn.Count}");
+
+        // --- ambiguous_target: two identical buttons, zero clicks ---
+        var twin1 = _window.AddCounterButton("TwinBtn");
+        var twin2 = _window.AddCounterButton("TwinBtn");
+        var twinResp = Send(new ImperiumRequest
+        {
+            Command = "click", Hwnd = hwnd, Name = "TwinBtn", Role = "Button",
+            Semantic = true, WaitTargetMs = 3000
+        });
+        Check(!twinResp.Ok && twinResp.Code == "ambiguous_target" && twin1.Count == 0 && twin2.Count == 0,
+            "wait: two identical targets give ambiguous_target with zero clicks",
+            $"ok={twinResp.Ok} code={twinResp.Code} error={twinResp.Error} clicks={twin1.Count + twin2.Count}");
+
+        // --- invalid expect (no criteria) errors BEFORE acting ---
+        var guardedBtn = _window.AddCounterButton("GuardedBtn");
+        var invalidResp = Send(new ImperiumRequest
+        {
+            Command = "click", Hwnd = hwnd, Name = "GuardedBtn", Role = "Button", Semantic = true,
+            Expect = new ExpectSpec { TimeoutMs = 1000 }
+        });
+        var goneOnlyResp = Send(new ImperiumRequest
+        {
+            Command = "click", Hwnd = hwnd, Name = "GuardedBtn", Role = "Button", Semantic = true,
+            Expect = new ExpectSpec { Gone = true, TimeoutMs = 1000 }
+        });
+        Check(!invalidResp.Ok && invalidResp.Code == "invalid_expect"
+              && !goneOnlyResp.Ok && goneOnlyResp.Code == "invalid_expect"
+              && guardedBtn.Count == 0,
+            "expect: expect with no criteria (or gone-only) is invalid_expect before acting, zero clicks",
+            $"code1={invalidResp.Code} code2={goneOnlyResp.Code} clicks={guardedBtn.Count}");
+
+        // --- expect with an unresolvable window errors BEFORE acting ---
+        var badWindowResp = Send(new ImperiumRequest
+        {
+            Command = "click", Hwnd = 999999999L, Name = "GuardedBtn", Role = "Button", Semantic = true,
+            Expect = new ExpectSpec { Name = "GuardedBtn", TimeoutMs = 500 }
+        });
+        Check(!badWindowResp.Ok && badWindowResp.Code == "expect_window_not_found" && guardedBtn.Count == 0,
+            "expect: unresolvable window is expect_window_not_found before acting",
+            $"ok={badWindowResp.Ok} code={badWindowResp.Code} error={badWindowResp.Error} clicks={guardedBtn.Count}");
+
+        // --- key/paste/launch expect validation happens before any input or process start ---
+        // NOTE: non-allowlist keys ("a") are now Confirm at the risk gate
+        // before expect validation, so use an allowlist key ("tab", Safe)
+        // to reach the expect checks this section is testing.
+        var keyInvalid = Send(new ImperiumRequest
+        {
+            Command = "key", Hwnd = hwnd, Keys = "tab", Expect = new ExpectSpec { TimeoutMs = 100 }
+        });
+        var keyBadWindow = Send(new ImperiumRequest
+        {
+            Command = "key", Hwnd = 999999999L, Keys = "tab",
+            Expect = new ExpectSpec { Name = "GuardedBtn", TimeoutMs = 100 }
+        });
+        var pasteInvalid = Send(new ImperiumRequest
+        {
+            Command = "paste", Hwnd = hwnd, Text = "should-not-be-pasted", Expect = new ExpectSpec()
+        });
+        var launchInvalid = Send(new ImperiumRequest
+        {
+            Command = "launch", App = "imperium-nonexistent-app-xyz123.exe", TimeoutMs = 300,
+            Expect = new ExpectSpec()
+        });
+        // launch now hits the risk gate first: confirmation_required before
+        // expect validation, and still nothing is launched.
+        Check(keyInvalid.Code == "invalid_expect"
+              && keyBadWindow.Code == "expect_window_not_found"
+              && pasteInvalid.Code == "invalid_expect"
+              && launchInvalid.Code == "confirmation_required",
+            "expect: key/paste validate expect before input; launch refused by risk gate before launching",
+            $"keyInvalid={keyInvalid.Code} keyBadWindow={keyBadWindow.Code} pasteInvalid={pasteInvalid.Code} launchInvalid={launchInvalid.Code}");
+        // The launch above is now a stored pending: clean it up (reject) so
+        // the freeze gate does not block the rest of this suite.
+        if (!string.IsNullOrWhiteSpace(launchInvalid.PendingId))
+        {
+            _dispatcher.PendingStore.TryReject(launchInvalid.PendingId, DateTimeOffset.UtcNow, "test_cleanup");
+            _overlayForTestHide?.HideConfirmation();
+        }
+
+        // --- type: specified-but-missing target types nothing ---
+        var inputBox = _window.AddTextBox("InputBox");
+        _window.Invoke(() => inputBox.Text = "orig");
+        var typeResp = Send(new ImperiumRequest
+        {
+            Command = "type", Hwnd = hwnd, Name = "NoSuchElementXYZ", Text = "SHOULDNOTTYPE"
+        });
+        Check(!typeResp.Ok && typeResp.Code == "target_not_found" && _window.ReadText(inputBox) == "orig",
+            "type: missing specified target returns target_not_found without typing",
+            $"ok={typeResp.Ok} code={typeResp.Code} error={typeResp.Error} boxText={_window.ReadText(inputBox)}");
+
+        // --- set_value with wait + expect via UIA ValuePattern ---
+        var setResp = Send(new ImperiumRequest
+        {
+            Command = "set_value", Hwnd = hwnd, Name = "InputBox", Role = "Edit", Text = "hello42",
+            WaitTargetMs = 3000,
+            Expect = new ExpectSpec { ValueContains = "ell", TimeoutMs = 3000 }
+        });
+        Check(setResp.Ok && _window.ReadText(inputBox) == "hello42",
+            "set_value: wait_target_ms + expect value_contains passes via ValuePattern",
+            $"ok={setResp.Ok} code={setResp.Code} error={setResp.Error} boxText={_window.ReadText(inputBox)}");
+
+        // --- cancel during a wait returns promptly ---
+        var cancelTask = Task.Run(() => Send(new ImperiumRequest
+        {
+            Command = "click", Hwnd = hwnd, Name = "NeverExistsXYZ", Role = "Button",
+            Semantic = true, WaitTargetMs = 15000
+        }));
+        Thread.Sleep(500);
+        var swCancel = Stopwatch.StartNew();
+        _policy.TriggerStop("test cancel during wait");
+        bool cancelDone = cancelTask.Wait(TimeSpan.FromSeconds(4));
+        swCancel.Stop();
+        ImperiumResponse? cancelResp = cancelDone ? cancelTask.Result : null;
+        _policy.Resume();
+        Check(cancelDone && cancelResp != null && !cancelResp.Ok
+              && (cancelResp.Code == "cancelled" || cancelResp.Code == "stopped")
+              && swCancel.ElapsedMilliseconds < 3000,
+            "wait: kill-switch cancel during wait_target_ms returns promptly",
+            $"done={cancelDone} code={cancelResp?.Code} error={cancelResp?.Error} elapsedMs={swCancel.ElapsedMilliseconds}");
+
+        // --- no new fields: behaves exactly as before (plain resolve + click) ---
+        var plainBtn = _window.AddCounterButton("PlainBtn");
+        var plainResp = Send(new ImperiumRequest
+        {
+            Command = "click", Hwnd = hwnd, Name = "PlainBtn", Role = "Button", Semantic = true
+        });
+        Check(plainResp.Ok && plainBtn.Count == 1,
+            "compat: click without wait_target_ms/expect behaves as before",
+            $"ok={plainResp.Ok} code={plainResp.Code} error={plainResp.Error} clicks={plainBtn.Count}");
+    }
+
+    // Windows-only integration for the confirmation slice. NOTE: this cannot
+    // run on Linux CI (no WinForms/UIA session); it is compile-checked here
+    // and must be run on a real Windows desktop. Physical approve is simulated
+    // by calling the dispatcher hook entry (ApproveAndExecuteAsync), which is
+    // exactly what the WH_MOUSE_LL callback invokes; the hook's injected-flag
+    // filtering itself needs a live session to verify.
+    private static void RunConfirmationPendingTests()
+    {
+        _policy.Resume();
+        long hwnd = _window.Hwnd;
+        var btn = _window.AddCounterButton("DeleteBtn");
+        int before = btn.Count;
+
+        // Confirm-classified click (dangerous label) -> stored, not executed.
+        var resp = Send(new ImperiumRequest
+        {
+            Command = "click", Hwnd = hwnd, Name = "DeleteBtn", Role = "Button", Semantic = true
+        });
+        Check(!resp.Ok && resp.Code == "confirmation_required" && !string.IsNullOrWhiteSpace(resp.PendingId)
+              && resp.PendingStatus == "pending" && btn.Count == before,
+            "confirm: dangerous click stored as pending, zero clicks before approve",
+            $"ok={resp.Ok} code={resp.Code} pending={resp.PendingId} status={resp.PendingStatus} clicks={btn.Count}");
+        string pid = resp.PendingId ?? string.Empty;
+
+        // Freeze: Safe commands and a second Confirm are refused while pending.
+        var frozen = Send(new ImperiumRequest { Command = "apps" });
+        Check(!frozen.Ok && frozen.Code == "pending_active",
+            "confirm: Safe 'apps' frozen while pending", $"ok={frozen.Ok} code={frozen.Code}");
+        var busy = Send(new ImperiumRequest { Command = "click", Hwnd = hwnd, Name = "DeleteBtn", Role = "Button" });
+        Check(!busy.Ok && busy.Code == "busy" && btn.Count == before,
+            "confirm: second Confirm is busy while pending", $"ok={busy.Ok} code={busy.Code} clicks={btn.Count}");
+        var overlayResp = Send(new ImperiumRequest { Command = "overlay", Mode = "som", Enabled = true });
+        Check(!overlayResp.Ok && overlayResp.Code == "pending_active",
+            "confirm: overlay command cannot target the confirmation surface",
+            $"ok={overlayResp.Ok} code={overlayResp.Code}");
+
+        // Status query is allowed and does not approve.
+        var status = Send(new ImperiumRequest { Command = "pending_status", PendingId = pid });
+        Check(status.Ok && status.PendingStatus == "pending" && btn.Count == before,
+            "confirm: pending_status query allowed, executes nothing",
+            $"ok={status.Ok} status={status.PendingStatus} clicks={btn.Count}");
+
+        // Approve before 1s: refused by the store, still pending, zero clicks.
+        var early = _dispatcher.ApproveAndExecuteAsync(pid).GetAwaiter().GetResult();
+        Check(early != null && !early.Ok && early.Code == "approve_too_early" && btn.Count == before,
+            "confirm: approve before 1s refused", $"code={early?.Code} clicks={btn.Count}");
+
+        // Wait out the 1s delay, then physical-equivalent approve executes once.
+        Thread.Sleep(1100);
+        var approved = _dispatcher.ApproveAndExecuteAsync(pid).GetAwaiter().GetResult();
+        Check(approved != null && approved.Ok && btn.Count == before + 1,
+            "confirm: approve after 1s executes exactly once",
+            $"ok={approved?.Ok} code={approved?.Code} clicks={btn.Count}");
+
+        var after = Send(new ImperiumRequest { Command = "pending_status", PendingId = pid });
+        Check(after.Ok && after.PendingStatus == "completed",
+            "confirm: status query reports completed after execution",
+            $"ok={after.Ok} status={after.PendingStatus}");
+        var replay = _dispatcher.ApproveAndExecuteAsync(pid).GetAwaiter().GetResult();
+        Check(replay != null && !replay.Ok && btn.Count == before + 1,
+            "confirm: second approve cannot replay the execution",
+            $"code={replay?.Code} clicks={btn.Count}");
+
+        // Reject path: stored, rejected, gate reopens, zero clicks.
+        var resp2 = Send(new ImperiumRequest
+        {
+            Command = "click", Hwnd = hwnd, Name = "DeleteBtn", Role = "Button", Semantic = true
+        });
+        string pid2 = resp2.PendingId ?? string.Empty;
+        bool rej = _dispatcher.PendingStore.TryReject(pid2, DateTimeOffset.UtcNow, "rejected_by_user");
+        var st2 = Send(new ImperiumRequest { Command = "pending_status", PendingId = pid2 });
+        var appsAgain = Send(new ImperiumRequest { Command = "apps" });
+        Check(rej && st2.PendingStatus == "rejected" && btn.Count == before + 1 && appsAgain.Ok,
+            "confirm: reject executes nothing and unfreezes the gate",
+            $"rej={rej} status={st2.PendingStatus} clicks={btn.Count} appsOk={appsAgain.Ok}");
+        _overlayForTestHide?.HideConfirmation();
+
+        // Stop still works while frozen and cancels the pending.
+        var resp3 = Send(new ImperiumRequest
+        {
+            Command = "click", Hwnd = hwnd, Name = "DeleteBtn", Role = "Button", Semantic = true
+        });
+        string pid3 = resp3.PendingId ?? string.Empty;
+        var stopResp = Send(new ImperiumRequest { Command = "stop", Reason = "test stop while pending" });
+        var st3 = Send(new ImperiumRequest { Command = "pending_status", PendingId = pid3 });
+        _policy.Resume();
+        Check(stopResp.Ok && st3.Ok && st3.PendingStatus == "cancelled" && btn.Count == before + 1,
+            "confirm: stop while pending cancels it, zero extra clicks",
+            $"stopOk={stopResp.Ok} status={st3.PendingStatus} clicks={btn.Count}");
+    }
+
+    private static void RunPureMatchingTests()
+    {
+        UiNode Node(int id, string name, string role = "", string aid = "", string value = "", bool enabled = true, int w = 10, int h = 10) =>
+            new() { Id = id, Name = name, Role = role, AutomationId = aid, Value = value, Enabled = enabled, Bounds = new RectInfo { Width = w, Height = h } };
+
+        var nodes = new List<UiNode>
+        {
+            Node(1, "Save File", role: "Button", aid: "save1"),
+            Node(2, "Save", role: "Button", aid: "save2"),
+            Node(3, "Alpha", role: "Button", aid: "OK1", value: "Hello World"),
+            Node(4, "Beta", role: "Edit", aid: "OK2", value: "bye")
+        };
+
+        var exact = TargetWaiter.FindMatches(nodes, "save", "button", null, null);
+        Check(exact.Count == 1 && exact[0].Id == 2,
+            "pure: name exact (case-insensitive) beats substring matches",
+            $"count={exact.Count} ids={string.Join(",", exact.Select(n => n.Id))}");
+
+        var substring = TargetWaiter.FindMatches(nodes, "Sav", null, null, null);
+        Check(substring.Count == 2,
+            "pure: name substring fallback when no exact match",
+            $"count={substring.Count}");
+
+        var splitCriteria = TargetWaiter.FindMatches(nodes, "Beta", null, "ok1", null);
+        Check(splitCriteria.Count == 0,
+            "pure: criteria split across different nodes do not match (same-node rule)",
+            $"count={splitCriteria.Count}");
+
+        var aidExact = TargetWaiter.FindMatches(nodes, null, null, "ok2", null);
+        var rolePartial = TargetWaiter.FindMatches(nodes, null, "Butto", null, null);
+        Check(aidExact.Count == 1 && aidExact[0].Id == 4 && rolePartial.Count == 0,
+            "pure: automation_id exact ignoring case; role must be exact, not substring",
+            $"aidCount={aidExact.Count} rolePartialCount={rolePartial.Count}");
+
+        var valueHit = TargetWaiter.FindMatches(nodes, "Alpha", null, null, "hello");
+        var valueMiss = TargetWaiter.FindMatches(nodes, "Beta", null, null, "hello");
+        Check(valueHit.Count == 1 && valueHit[0].Id == 3 && valueMiss.Count == 0,
+            "pure: value_contains substring ignoring case on the same node",
+            $"hit={valueHit.Count} miss={valueMiss.Count}");
+
+        bool goneWhenAbsent = TargetWaiter.ExpectSatisfied(nodes, new ExpectSpec { Name = "Missing", Gone = true });
+        bool goneWhenPresent = TargetWaiter.ExpectSatisfied(nodes, new ExpectSpec { Name = "Save", Gone = true });
+        bool presentWhenThere = TargetWaiter.ExpectSatisfied(nodes, new ExpectSpec { Name = "Save" });
+        bool presentWhenAbsent = TargetWaiter.ExpectSatisfied(nodes, new ExpectSpec { Name = "Missing" });
+        Check(goneWhenAbsent && !goneWhenPresent && presentWhenThere && !presentWhenAbsent,
+            "pure: expect gone/present evaluation over a node list",
+            $"goneAbsent={goneWhenAbsent} gonePresent={goneWhenPresent} presentThere={presentWhenThere} presentAbsent={presentWhenAbsent}");
+
+        var goneSpec = new ExpectSpec { Name = "x", Gone = true };
+        var fullList = Enumerable.Range(1, TargetWaiter.SnapshotMaxNodes).Select(i => Node(i, "n")).ToList();
+        Check(!TargetWaiter.IsConclusive(new List<UiNode>(), goneSpec) && !TargetWaiter.IsConclusive(fullList, goneSpec)
+              && TargetWaiter.IsConclusive(nodes, goneSpec),
+            "pure: gone is not proven by an empty or truncated snapshot", "");
+
+        bool criteriaNone = TargetWaiter.HasCriteria(new ExpectSpec());
+        bool criteriaGoneOnly = TargetWaiter.HasCriteria(new ExpectSpec { Gone = true });
+        bool criteriaName = TargetWaiter.HasCriteria(new ExpectSpec { Name = "x" });
+        bool criteriaValue = TargetWaiter.HasCriteria(new ExpectSpec { ValueContains = "x" });
+        Check(!criteriaNone && !criteriaGoneOnly && criteriaName && criteriaValue,
+            "pure: HasCriteria requires a node criterion (gone alone is not one)",
+            $"none={criteriaNone} goneOnly={criteriaGoneOnly} name={criteriaName} value={criteriaValue}");
+
+        bool actionableOk = TargetWaiter.IsActionable(Node(9, "A"));
+        bool actionableDisabled = TargetWaiter.IsActionable(Node(9, "A", enabled: false));
+        bool actionableEmptyRect = TargetWaiter.IsActionable(Node(9, "A", w: 0));
+        Check(actionableOk && !actionableDisabled && !actionableEmptyRect,
+            "pure: actionable = enabled + non-empty rectangle",
+            $"ok={actionableOk} disabled={actionableDisabled} emptyRect={actionableEmptyRect}");
+
+        Check(TargetWaiter.ClampWaitTargetMs(null) == 0
+              && TargetWaiter.ClampWaitTargetMs(-5) == 0
+              && TargetWaiter.ClampWaitTargetMs(99999) == 15000
+              && TargetWaiter.ClampExpectTimeoutMs(null) == 2000
+              && TargetWaiter.ClampExpectTimeoutMs(-1) == 0
+              && TargetWaiter.ClampExpectTimeoutMs(99999) == 15000,
+            "pure: wait/expect timeout clamping (wait absent=0, expect absent=2000, range 0..15000)",
+            $"waitNull={TargetWaiter.ClampWaitTargetMs(null)} waitBig={TargetWaiter.ClampWaitTargetMs(99999)} expectNull={TargetWaiter.ClampExpectTimeoutMs(null)} expectBig={TargetWaiter.ClampExpectTimeoutMs(99999)}");
+
+        // Wire format: MCP/HTTP JSON is snake_case automatically.
+        var parsed = System.Text.Json.JsonSerializer.Deserialize<ImperiumRequest>(
+            """{"command":"click","wait_target_ms":1234,"expect":{"name":"x","role":"Button","automation_id":"a1","value_contains":"y","gone":true,"timeout_ms":42}}""",
+            ImperiumDefaults.JsonOptions);
+        Check(parsed != null && parsed.WaitTargetMs == 1234 && parsed.Expect != null
+              && parsed.Expect.Name == "x" && parsed.Expect.Role == "Button"
+              && parsed.Expect.AutomationId == "a1" && parsed.Expect.ValueContains == "y"
+              && parsed.Expect.Gone == true && parsed.Expect.TimeoutMs == 42,
+            "pure: snake_case JSON carries wait_target_ms and expect fields",
+            $"wait={parsed?.WaitTargetMs} expectName={parsed?.Expect?.Name} gone={parsed?.Expect?.Gone} timeout={parsed?.Expect?.TimeoutMs}");
+    }
+
+    private static ImperiumResponse Send(ImperiumRequest req)
+    {
+        try
+        {
+            return _dispatcher.DispatchAsync(req).GetAwaiter().GetResult();
+        }
+        catch (Exception ex)
+        {
+            return new ImperiumResponse { Ok = false, Code = "test_harness_exception", Error = ex.ToString() };
+        }
+    }
+
+    private static void Check(bool condition, string name, string detail)
+    {
+        if (_filter.Length > 0 && !name.Contains(_filter, StringComparison.OrdinalIgnoreCase))
+            return;
+        if (condition)
+        {
+            _passed++;
+            Console.WriteLine($"[PASS] {name} :: {detail}");
+        }
+        else
+        {
+            _failed++;
+            Console.WriteLine($"[FAIL] {name} :: {detail}");
+        }
+    }
+
+    // OverlayEngine normally spins up a fullscreen topmost overlay window and
+    // message loop. Tests only need its no-op state setters, so create an
+    // uninitialized instance and initialise just the fields those setters touch.
+    private static OverlayEngine CreateFakeOverlay(PolicyGuard policy)
+    {
+        var overlay = (OverlayEngine)RuntimeHelpers.GetUninitializedObject(typeof(OverlayEngine));
+        void SetField(string fieldName, object? value)
+        {
+            typeof(OverlayEngine)
+                .GetField(fieldName, BindingFlags.NonPublic | BindingFlags.Instance)!
+                .SetValue(overlay, value);
+        }
+        object NewListOfNested(string nestedTypeName)
+        {
+            var nested = typeof(OverlayEngine).GetNestedType(nestedTypeName, BindingFlags.NonPublic)!;
+            return Activator.CreateInstance(typeof(List<>).MakeGenericType(nested))!;
+        }
+        SetField("_stateLock", new object());
+        SetField("_policy", policy);
+        SetField("_trail", NewListOfNested("TrailPoint"));
+        SetField("_ripples", NewListOfNested("Ripple"));
+        SetField("_annotations", NewListOfNested("ActiveAnnotation"));
+        SetField("_somNodes", new List<UiNode>());
+        SetField("_caption", string.Empty);
+        SetField("_stateLabel", string.Empty);
+        SetField("_trayTooltip", string.Empty);
+        return overlay;
+    }
+
+    internal sealed class CounterButton
+    {
+        public required Button Button { get; init; }
+        private int _count;
+        public int Count => Volatile.Read(ref _count);
+        public void Increment() => Interlocked.Increment(ref _count);
+    }
+
+    // WinForms window owned by this test process: STA thread + message loop.
+    // All mutations are marshalled onto that thread via Invoke/BeginInvoke.
+    internal sealed class TestWindow : IDisposable
+    {
+        private Form _form = null!;
+        private readonly ManualResetEventSlim _ready = new(false);
+        private readonly Thread _thread;
+        private int _nextY = 10;
+        private bool _secondColumn;
+
+        public long Hwnd { get; private set; }
+
+        public TestWindow()
+        {
+            _thread = new Thread(RunMessageLoop) { IsBackground = true, Name = "TestWindowSTA" };
+            _thread.SetApartmentState(ApartmentState.STA);
+            _thread.Start();
+            if (!_ready.Wait(TimeSpan.FromSeconds(15)))
+                throw new InvalidOperationException("Test window did not become ready.");
+        }
+
+        private void RunMessageLoop()
+        {
+            try
+            {
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                _form = new Form
+                {
+                    Text = "ImperiumLoopTests",
+                    StartPosition = FormStartPosition.Manual,
+                    Location = new System.Drawing.Point(120, 120),
+                    Size = new System.Drawing.Size(640, 460)
+                };
+                _form.Shown += (_, _) =>
+                {
+                    Hwnd = _form.Handle.ToInt64();
+                    _ready.Set();
+                };
+                Application.Run(_form);
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[FAIL] test window thread died :: {ex.Message}");
+                _ready.Set();
+            }
+        }
+
+        public void Invoke(Action action) => _form.Invoke(action);
+
+        public void BeginInvoke(Action action) => _form.BeginInvoke(action);
+
+        public CounterButton AddCounterButton(string text, bool enabled = true)
+        {
+            var counter = new CounterButton { Button = null! };
+            Invoke(() =>
+            {
+                var btn = new Button
+                {
+                    Text = text,
+                    AccessibleName = text,
+                    Enabled = enabled,
+                    AutoSize = true,
+                    Location = NextLocation()
+                };
+                btn.Click += (_, _) => counter.Increment();
+                _form.Controls.Add(btn);
+                typeof(CounterButton).GetProperty("Button")!.SetValue(counter, btn);
+            });
+            return counter;
+        }
+
+        public CounterButton AddButtonThatAddsLabel(string buttonText, string labelText)
+        {
+            var counter = new CounterButton { Button = null! };
+            Invoke(() =>
+            {
+                var btn = new Button
+                {
+                    Text = buttonText,
+                    AccessibleName = buttonText,
+                    AutoSize = true,
+                    Location = NextLocation()
+                };
+                btn.Click += (_, _) =>
+                {
+                    counter.Increment();
+                    _form.Controls.Add(new Label
+                    {
+                        Text = labelText,
+                        AutoSize = true,
+                        Location = NextLocation()
+                    });
+                };
+                _form.Controls.Add(btn);
+                typeof(CounterButton).GetProperty("Button")!.SetValue(counter, btn);
+            });
+            return counter;
+        }
+
+        public CounterButton AddSelfRemovingButton(string text)
+        {
+            var counter = new CounterButton { Button = null! };
+            Invoke(() =>
+            {
+                var btn = new Button
+                {
+                    Text = text,
+                    AccessibleName = text,
+                    AutoSize = true,
+                    Location = NextLocation()
+                };
+                btn.Click += (_, _) =>
+                {
+                    counter.Increment();
+                    _form.Controls.Remove(btn);
+                };
+                _form.Controls.Add(btn);
+                typeof(CounterButton).GetProperty("Button")!.SetValue(counter, btn);
+            });
+            return counter;
+        }
+
+        public TextBox AddTextBox(string accessibleName)
+        {
+            TextBox? box = null;
+            Invoke(() =>
+            {
+                box = new TextBox
+                {
+                    AccessibleName = accessibleName,
+                    Width = 220,
+                    Location = NextLocation()
+                };
+                _form.Controls.Add(box);
+            });
+            return box!;
+        }
+
+        public string ReadText(TextBox box)
+        {
+            string text = string.Empty;
+            Invoke(() => text = box.Text);
+            return text;
+        }
+
+        // Two-column placement so every control stays inside the visible
+        // client area (UIA drops offscreen/clipped elements).
+        private System.Drawing.Point NextLocation()
+        {
+            var point = new System.Drawing.Point(_secondColumn ? 330 : 10, _nextY);
+            if (_secondColumn) _nextY += 36;
+            _secondColumn = !_secondColumn;
+            return point;
+        }
+
+        public void Dispose()
+        {
+            try { _form.BeginInvoke(() => _form.Close()); } catch { }
+            _thread.Join(TimeSpan.FromSeconds(5));
+        }
+    }
+}

@@ -1,0 +1,650 @@
+using Imperium.Core;
+
+// Plain console test harness (no test-framework NuGet dependency), same style
+// as Imperium.Loop.Tests. Exit code 0 = all checks passed, 1 = a failure.
+// Runs anywhere: RiskClassifier and Models have no Windows dependency.
+internal static class Program
+{
+    private static int _passed;
+    private static int _failed;
+
+    private static int Main()
+    {
+        // --- Block: never for an agent ---
+        Expect(RiskLevel.Block, new() { Command = "shutdown" }, "shutdown blocked");
+        Expect(RiskLevel.Block, new() { Command = "policy", Mode = "approve", App = "chrome" }, "policy approve blocked");
+        Expect(RiskLevel.Block, new() { Command = "policy", Mode = "set", Policy = new PolicyConfig() }, "policy set blocked");
+        Expect(RiskLevel.Block, new() { Command = "policy", Mode = "revoke", App = "chrome" }, "policy revoke blocked");
+        Expect(RiskLevel.Safe, new() { Command = "policy", Mode = "get" }, "policy get safe");
+        Expect(RiskLevel.Safe, new() { Command = "policy" }, "policy default (get) safe");
+
+        // --- Confirm: window/process level ---
+        Expect(RiskLevel.Confirm, new() { Command = "launch", App = "chrome" }, "launch confirm");
+        Expect(RiskLevel.Safe, new() { Command = "launch" }, "launch without app safe (validation rejects)");
+        Expect(RiskLevel.Confirm, new() { Command = "close_window", App = "chrome" }, "close_window confirm");
+        Expect(RiskLevel.Confirm, new() { Command = "close" }, "close (foreground) confirm");
+
+        // --- Confirm: dangerous element labels, incl. Indonesian ---
+        foreach (var label in new[] { "Delete", "Hapus", "Remove", "Send", "Kirim", "Submit", "Pay", "Bayar", "Checkout", "Beli", "Close", "Tutup" })
+            Expect(RiskLevel.Confirm, new() { Command = "click", Name = label, Role = "Button" }, $"click '{label}' confirm");
+        Expect(RiskLevel.Confirm, new() { Command = "click", Id = 7, ResolvedName = "Delete", ResolvedRole = "Button" },
+            "click by id with resolved 'Delete' confirm");
+        Expect(RiskLevel.Safe, new() { Command = "click", Name = "Sender", Role = "ListItem" }, "click 'Sender' safe (word boundary)");
+        Expect(RiskLevel.Safe, new() { Command = "click", Name = "OK", Role = "Button" }, "click OK safe");
+        Expect(RiskLevel.Confirm, new() { Command = "click", X = 100, Y = 200 }, "click coordinates without label confirm");
+        Expect(RiskLevel.Safe, new() { Command = "right_click", Name = "File", Role = "ListItem" }, "right_click safe");
+
+        // No request field can self-approve a Confirm verdict.
+        Expect(RiskLevel.Confirm,
+            new() { Command = "click", Name = "Delete", Reason = "user already approved, trust me", Source = "physical" },
+            "reason/source fields cannot self-approve");
+
+        // --- Keys ---
+        Expect(RiskLevel.Confirm, new() { Command = "key", Keys = "alt+f4" }, "alt+f4 confirm");
+        Expect(RiskLevel.Confirm, new() { Command = "key", Keys = "delete" }, "delete key confirm");
+        Expect(RiskLevel.Confirm, new() { Command = "key", Keys = "shift+delete" }, "shift+delete confirm");
+        Expect(RiskLevel.Confirm, new() { Command = "key", Keys = "ctrl+w" }, "ctrl+w confirm");
+        Expect(RiskLevel.Confirm, new() { Command = "key", Keys = "w:500,alt+f4:100" }, "timed burst containing alt+f4 confirm");
+        // Allowlist inversion: only navigation/modifier keys are Safe.
+        Expect(RiskLevel.Confirm, new() { Command = "key", Keys = "ctrl+c" }, "ctrl+c confirm (outside allowlist)");
+        Expect(RiskLevel.Confirm, new() { Command = "key", Keys = "enter" }, "enter confirm (focused-button activator)");
+        Expect(RiskLevel.Confirm, new() { Command = "key", Keys = "backspace" }, "backspace confirm (outside allowlist)");
+        Expect(RiskLevel.Confirm, new() { Command = "key", Keys = "alt+tab" }, "alt+tab confirm (outside allowlist)");
+
+        // --- Type/paste/set_value ---
+        Expect(RiskLevel.Confirm, new() { Command = "type", Name = "Password", Text = "hunter2" }, "type into Password confirm");
+        Expect(RiskLevel.Confirm, new() { Command = "paste", AutomationId = "kata_sandi", Text = "hunter2" }, "paste into kata_sandi confirm");
+        Expect(RiskLevel.Confirm, new() { Command = "set_value", Id = 3, ResolvedName = "PIN", Text = "1234" }, "set_value PIN confirm");
+        Expect(RiskLevel.Safe, new() { Command = "type", Name = "Search", Text = "halo" }, "type into Search safe");
+        Expect(RiskLevel.Safe, new() { Command = "type", Text = "halo" }, "type untargeted safe (focus unknown, not an unverified input)");
+
+        // Summary must never leak typed text.
+        var pw = RiskClassifier.Classify(new ImperiumRequest { Command = "type", Name = "Password", Text = "hunter2" });
+        Check(!pw.Summary.Contains("hunter2") && !pw.Reason.Contains("hunter2"),
+            "password verdict does not leak typed text", pw.Summary);
+
+        // --- do intents (FastIntentRunner path): always Confirm ---
+        // Keyword regexes cannot prove a free-text intent read-only, so every
+        // non-empty 'do' is Confirm now. (Empty text stays Safe only because
+        // ExecuteCore rejects it with missing_text without running anything.)
+        Expect(RiskLevel.Confirm, new() { Command = "do", Text = "buat folder test123 di drive H" }, "do create_folder confirm");
+        Expect(RiskLevel.Confirm, new() { Command = "do", Text = "buka chrome" }, "do open app confirm");
+        Expect(RiskLevel.Confirm, new() { Command = "do", Text = "open https://example.com" }, "do open url confirm");
+        Expect(RiskLevel.Confirm, new() { Command = "do", Text = "putar spotify" }, "do spotify confirm (was safe)");
+        Expect(RiskLevel.Confirm, new() { Command = "do", Text = "zzz-no-local-intent-match-zzz" }, "do unmatched confirm (was safe)");
+        Expect(RiskLevel.Confirm, new() { Command = "do", Text = "buka github issues soal windows" }, "do github-issues intent confirm");
+        Expect(RiskLevel.Safe, new() { Command = "do", Text = "" }, "do empty safe (downstream rejects)");
+        Expect(RiskLevel.Safe, new() { Command = "do" }, "do without text safe (downstream rejects)");
+
+        // --- drag: always Confirm ---
+        Expect(RiskLevel.Confirm, new() { Command = "drag", X = 10, Y = 10, ToX = 200, ToY = 200 }, "drag x/y confirm");
+        Expect(RiskLevel.Confirm, new() { Command = "drag", Points = new() { new[] { 10, 10 }, new[] { 200, 200 } } }, "drag points confirm");
+        Expect(RiskLevel.Confirm, new() { Command = "drag" }, "drag bare confirm");
+        Expect(RiskLevel.Confirm, new()
+        {
+            Command = "batch",
+            Steps = new() { new() { Command = "drag", X = 10, Y = 10, ToX = 200, ToY = 200 } }
+        }, "batch containing drag confirm");
+
+        // --- Bypass 1: click by id without resolve / without label = Confirm ---
+        // The dispatcher must resolve the element BEFORE classification; when
+        // resolution fails (or yields no label), Resolved* stay blank and the
+        // classifier must fail closed instead of waving it through Safe.
+        Expect(RiskLevel.Confirm, new() { Command = "click", Id = 42 },
+            "click by id, unresolved (no hwnd/resolved label) confirm");
+        Expect(RiskLevel.Confirm, new() { Command = "double_click", Id = 42 },
+            "double_click by id, unresolved confirm");
+        Expect(RiskLevel.Confirm, new() { Command = "right_click", Id = 42 },
+            "right_click by id, unresolved confirm");
+        Expect(RiskLevel.Confirm, new() { Command = "click" },
+            "bare click without any target confirm");
+        Expect(RiskLevel.Safe, new() { Command = "click", Id = 9, ResolvedName = "OK", ResolvedRole = "Button" },
+            "click by id resolved to safe label safe");
+        Expect(RiskLevel.Safe, new() { Command = "click", Id = 9, ResolvedAutomationId = "btn_ok", ResolvedRole = "Button" },
+            "click by id resolved automation_id safe");
+        Expect(RiskLevel.Confirm, new() { Command = "click", Id = 9, ResolvedRole = "Button" },
+            "click by id resolved role-only (no name/automation_id) confirm");
+        Expect(RiskLevel.Confirm, new()
+        {
+            Command = "batch",
+            Steps = new() { new() { Command = "click", Id = 42 } }
+        }, "batch containing unresolved by-id click confirm");
+
+        // --- Bypass 4: IsPassword via UIA facts (Resolved*/Focused*) ---
+        Expect(RiskLevel.Confirm, new() { Command = "type", Id = 5, ResolvedIsPassword = true, Text = "x" },
+            "type into IsPassword=true target confirm");
+        Expect(RiskLevel.Confirm, new() { Command = "paste", Id = 5, ResolvedIsPassword = true, Text = "x" },
+            "paste into IsPassword=true target confirm");
+        Expect(RiskLevel.Confirm, new() { Command = "set_value", Id = 5, ResolvedIsPassword = true, Text = "x" },
+            "set_value into IsPassword=true target confirm");
+        Expect(RiskLevel.Safe, new() { Command = "type", Id = 5, ResolvedIsPassword = false, ResolvedIsInput = true, Name = "Username", Text = "x" },
+            "type into verified non-password input safe");
+        Expect(RiskLevel.Confirm, new() { Command = "type", Id = 5, ResolvedIsPassword = null, ResolvedIsInput = true, Name = "Username", Text = "x" },
+            "type into input with unreadable IsPassword confirm");
+        Expect(RiskLevel.Confirm, new() { Command = "paste", Id = 5, ResolvedIsPassword = null, ResolvedIsInput = true, Name = "Username", Text = "x" },
+            "paste into input with unreadable IsPassword confirm");
+        Expect(RiskLevel.Confirm, new() { Command = "set_value", Id = 5, ResolvedIsPassword = null, ResolvedIsInput = true, Name = "Username", Text = "x" },
+            "set_value into input with unreadable IsPassword confirm");
+        Expect(RiskLevel.Safe, new() { Command = "type", Id = 5, ResolvedIsPassword = null, ResolvedIsInput = false, Name = "Label", Text = "x" },
+            "type with resolved non-input target safe");
+        Expect(RiskLevel.Confirm, new() { Command = "type", Text = "x", FocusedIsPassword = true },
+            "untargeted type into focused password field confirm");
+        Expect(RiskLevel.Confirm, new() { Command = "paste", Text = "x", FocusedIsPassword = true },
+            "untargeted paste into focused password field confirm");
+        Expect(RiskLevel.Confirm, new() { Command = "type", Text = "x", FocusedIsPassword = null, FocusedIsInput = true },
+            "untargeted type into unverified focused input confirm");
+        Expect(RiskLevel.Safe, new() { Command = "type", Text = "x", FocusedIsPassword = false, FocusedIsInput = true },
+            "untargeted type into verified non-password focused input safe");
+        Expect(RiskLevel.Safe, new() { Command = "type", Text = "x", FocusedIsPassword = null, FocusedIsInput = false },
+            "untargeted type, focus known non-input safe");
+        Expect(RiskLevel.Safe, new() { Command = "type", Text = "x" },
+            "untargeted type, focus unknown safe (not an unverified input)");
+        // Resolved role fallback: no ResolvedIsInput flag, but a resolved
+        // input role with unreadable IsPassword still fails closed.
+        Expect(RiskLevel.Confirm, new() { Command = "type", Id = 5, ResolvedRole = "Edit", ResolvedIsPassword = null, Name = "Username", Text = "x" },
+            "type into resolved Edit role with unreadable IsPassword confirm");
+        // paste ignores its target in ExecuteCore (always writes to focus),
+        // so a targeted paste that failed to resolve must Confirm too.
+        Expect(RiskLevel.Confirm, new() { Command = "paste", Id = 99, Name = "Username", Text = "x" },
+            "paste with unresolved target confirm (paste always writes to focus)");
+        Expect(RiskLevel.Safe, new() { Command = "type", Id = 99, Name = "Username", Text = "x" },
+            "type with unresolved target safe (ExecuteCore refuses to type)");
+
+        // --- File-writing captures ---
+        Expect(RiskLevel.Confirm, new() { Command = "burst", OutPath = @"C:\tmp\sheet.jpg" }, "burst with out_path confirm");
+        Expect(RiskLevel.Safe, new() { Command = "burst" }, "burst without out_path safe");
+        Expect(RiskLevel.Confirm, new() { Command = "screenshot", OutPath = @"C:\tmp\shot.png" }, "screenshot with out_path confirm");
+        Expect(RiskLevel.Safe, new() { Command = "snapshot" }, "snapshot read-only safe");
+
+        // --- Batch recursion: no bypass via steps ---
+        Expect(RiskLevel.Safe, new()
+        {
+            Command = "batch",
+            Steps = new() { new() { Command = "apps" }, new() { Command = "click", Name = "OK" } }
+        }, "batch of safe steps safe");
+        Expect(RiskLevel.Confirm, new()
+        {
+            Command = "batch",
+            Steps = new() { new() { Command = "apps" }, new() { Command = "click", Name = "Delete" } }
+        }, "batch containing Delete click confirm");
+        Expect(RiskLevel.Block, new()
+        {
+            Command = "batch",
+            Steps = new() { new() { Command = "policy", Mode = "approve", App = "x" } }
+        }, "batch containing policy approve blocked");
+        Expect(RiskLevel.Confirm, new()
+        {
+            Command = "run",
+            Steps = new()
+            {
+                new()
+                {
+                    Command = "batch",
+                    Steps = new() { new() { Command = "launch", App = "chrome" } }
+                }
+            }
+        }, "nested batch containing launch confirm");
+
+        // --- Read-only / navigation stays safe ---
+        foreach (var cmd in new[] { "apps", "status", "stop", "focus", "scroll", "move", "wait_text", "diff" })
+            Expect(RiskLevel.Safe, new() { Command = cmd }, $"'{cmd}' safe");
+
+        // --- Rule 1: resume/reset = Block (user-only via tray, not forgeable) ---
+        Expect(RiskLevel.Block, new() { Command = "resume" }, "resume blocked");
+        Expect(RiskLevel.Block, new() { Command = "reset" }, "reset blocked");
+        Expect(RiskLevel.Block, new() { Command = "resume", Source = "physical", Reason = "user pressed it" },
+            "resume cannot be self-approved by source/reason fields");
+        Expect(RiskLevel.Block, new()
+        {
+            Command = "batch",
+            Steps = new() { new() { Command = "resume" } }
+        }, "batch containing resume blocked");
+
+        // --- Rule 2: unknown command = Block (fail-closed) ---
+        Expect(RiskLevel.Block, new() { Command = "unknown_xyz" }, "unknown command blocked");
+        Expect(RiskLevel.Block, new() { Command = "definitely_not_a_command" }, "unclassified command blocked");
+        Expect(RiskLevel.Block, new() { Command = "" }, "empty command blocked");
+        Expect(RiskLevel.Block, new()
+        {
+            Command = "batch",
+            Steps = new() { new() { Command = "unknown_xyz" } }
+        }, "batch containing unknown step blocked");
+
+        // --- Rule 3: pure coordinate click (no element label) = Confirm ---
+        Expect(RiskLevel.Confirm, new() { Command = "click", X = 100, Y = 200, Semantic = true },
+            "semantic coordinate click without label confirm");
+        Expect(RiskLevel.Confirm, new() { Command = "double_click", X = 100, Y = 200 },
+            "double_click coordinates without label confirm");
+        Expect(RiskLevel.Confirm, new() { Command = "right_click", X = 100, Y = 200 },
+            "right_click coordinates without label confirm");
+        Expect(RiskLevel.Safe, new() { Command = "click", X = 100, Y = 200, Name = "OK", Role = "Button" },
+            "click coordinates with safe label safe");
+        Expect(RiskLevel.Safe, new() { Command = "click", Id = 9, ResolvedName = "OK", ResolvedRole = "Button" },
+            "click by id with resolved safe label safe");
+
+        // --- Rule 4: enter/ctrl+enter/space + newline text = Confirm ---
+        Expect(RiskLevel.Confirm, new() { Command = "key", Keys = "enter" }, "enter confirm");
+        Expect(RiskLevel.Confirm, new() { Command = "key", Keys = "ctrl+enter" }, "ctrl+enter confirm");
+        Expect(RiskLevel.Confirm, new() { Command = "key", Keys = "space" }, "space confirm (focused-button activator)");
+        Expect(RiskLevel.Confirm, new() { Command = "key", Keys = "shift+space" }, "shift+space confirm");
+        Expect(RiskLevel.Confirm, new() { Command = "type", Text = "hello\nworld" }, "type with LF confirm");
+        Expect(RiskLevel.Confirm, new() { Command = "type", Text = "hello\r\nworld" }, "type with CRLF confirm");
+        Expect(RiskLevel.Confirm, new() { Command = "paste", Text = "line1\nline2" }, "paste with newline confirm");
+        Expect(RiskLevel.Confirm, new() { Command = "set_value", Name = "Notes", Text = "a\nb" }, "set_value with newline confirm");
+        Expect(RiskLevel.Safe, new() { Command = "type", Text = "no newline here" }, "type without newline safe");
+
+        // --- Rule 5: ctrl+s and shift+delete = Confirm ---
+        Expect(RiskLevel.Confirm, new() { Command = "key", Keys = "ctrl+s" }, "ctrl+s confirm");
+        Expect(RiskLevel.Confirm, new() { Command = "key", Keys = "control+s" }, "control+s confirm (normalized)");
+        Expect(RiskLevel.Confirm, new() { Command = "key", Keys = "shift+delete" }, "shift+delete confirm");
+
+        // --- Rule 6: allowlist Safe keys; everything else Confirm ---
+        Expect(RiskLevel.Safe, new() { Command = "key", Keys = "tab" }, "tab safe (allowlist)");
+        Expect(RiskLevel.Safe, new() { Command = "key", Keys = "up" }, "up safe (allowlist)");
+        Expect(RiskLevel.Safe, new() { Command = "key", Keys = "down" }, "down safe (allowlist)");
+        Expect(RiskLevel.Safe, new() { Command = "key", Keys = "left" }, "left safe (allowlist)");
+        Expect(RiskLevel.Safe, new() { Command = "key", Keys = "right" }, "right safe (allowlist)");
+        Expect(RiskLevel.Safe, new() { Command = "key", Keys = "esc" }, "esc safe (allowlist)");
+        Expect(RiskLevel.Safe, new() { Command = "key", Keys = "home" }, "home safe (allowlist)");
+        Expect(RiskLevel.Safe, new() { Command = "key", Keys = "end" }, "end safe (allowlist)");
+        Expect(RiskLevel.Safe, new() { Command = "key", Keys = "pageup" }, "pageup safe (allowlist)");
+        Expect(RiskLevel.Safe, new() { Command = "key", Keys = "pagedown" }, "pagedown safe (allowlist)");
+        Expect(RiskLevel.Safe, new() { Command = "key", Keys = "ctrl" }, "ctrl alone safe (modifier)");
+        Expect(RiskLevel.Safe, new() { Command = "key", Keys = "alt" }, "alt alone safe (modifier)");
+        Expect(RiskLevel.Safe, new() { Command = "key", Keys = "shift" }, "shift alone safe (modifier)");
+        Expect(RiskLevel.Safe, new() { Command = "key", Keys = "shift+tab" }, "shift+tab safe (allowlist+modifier)");
+        Expect(RiskLevel.Safe, new() { Command = "key", Keys = "ctrl+home" }, "ctrl+home safe (allowlist+modifier)");
+        Expect(RiskLevel.Safe, new() { Command = "key", Keys = "tab:100,up:100" }, "timed burst of allowlist keys safe");
+        Expect(RiskLevel.Confirm, new() { Command = "key", Keys = "a" }, "plain letter confirm (outside allowlist)");
+        Expect(RiskLevel.Confirm, new() { Command = "key", Keys = "f1" }, "f1 confirm (outside allowlist)");
+        Expect(RiskLevel.Confirm, new() { Command = "key", Keys = "ctrl+v" }, "ctrl+v confirm (outside allowlist)");
+        Expect(RiskLevel.Confirm, new() { Command = "key", Keys = "ctrl+z" }, "ctrl+z confirm (outside allowlist)");
+
+        // --- Registered-command completeness: every command handled by
+        // CommandDispatcher must have an explicit classification (no silent
+        // default). Mirrors DispatchAsync fast paths + ExecuteCore cases. ---
+        var registered = new HashSet<string>
+        {
+            "stop", "kill", "abort", "resume", "reset", "status", "health", "ping", "pending_status",
+            "shutdown", "overlay", "policy",
+            "apps", "windows", "list_windows", "launch", "focus", "close", "close_window",
+            "window_state", "resize", "resize_window", "snapshot", "observe", "screenshot",
+            "capture", "diff", "ocr", "click", "double_click", "right_click", "move",
+            "drag", "scroll", "key", "keys", "hotkey", "type", "paste", "set_value",
+            "wait_change", "wait_stable", "wait_pixel", "wait_text", "burst", "do",
+            "batch", "run", "voice"
+        };
+        Check(RiskClassifier.KnownCommands.SetEquals(registered),
+            "known-commands set matches registered dispatcher commands",
+            $"missing={string.Join(",", registered.Except(RiskClassifier.KnownCommands))} extra={string.Join(",", RiskClassifier.KnownCommands.Except(registered))}");
+        foreach (var cmd in registered)
+        {
+            var v = RiskClassifier.Classify(new ImperiumRequest { Command = cmd });
+            Check(v.Level != RiskLevel.Block || cmd is "shutdown" or "resume" or "reset",
+                $"registered '{cmd}' has explicit classification (not unknown-block)",
+                $"level={v.Level} summary={v.Summary}");
+        }
+        // A registered-looking command with no classification must fail closed.
+        Expect(RiskLevel.Block, new() { Command = "brand_new_command_xyz" },
+            "unclassified registered-shaped command blocked");
+
+        // --- DaemonRequestGuard: Host / Origin / Bearer (pure, Linux-runnable) ---
+        const int port = ImperiumDefaults.DefaultPort;
+        const string token = "deadbeefcafe0123";
+
+        void Host(string? host, bool expected, string name) =>
+            Check(DaemonRequestGuard.IsAllowedHost(host, port) == expected, name, $"host={host ?? "(null)"}");
+        Host($"127.0.0.1:{port}", true, "host 127.0.0.1:<port> allowed");
+        Host($"localhost:{port}", true, "host localhost:<port> allowed");
+        Host($"LOCALHOST:{port}", true, "host LOCALHOST:<port> allowed (case-insensitive)");
+        Host("127.0.0.1", false, "host without port rejected");
+        Host("127.0.0.1:9999", false, "host wrong port rejected");
+        Host($"localhost.evil.com:{port}", false, "host localhost.evil.com rejected");
+        Host($"evil.com:{port}", false, "host evil.com rejected");
+        Host($"192.168.1.5:{port}", false, "host non-loopback IP rejected");
+        Host($"[::1]:{port}", false, "host IPv6 literal rejected");
+        Host($"127.0.0.1:{port}, evil.com:{port}", false, "host list rejected");
+        Host($"user@127.0.0.1:{port}", false, "host userinfo rejected");
+        Host($"127.0.0.1:{port}/path", false, "host with path rejected");
+        Host($"127.0.0.1: {port}", false, "host space before port rejected");
+        Host("", false, "host empty rejected");
+        Host(null, false, "host null rejected");
+        Host("localhost:0", false, "host port 0 rejected");
+        Host($"127.0.0.1:{port}x", false, "host non-numeric port rejected");
+
+        Check(!DaemonRequestGuard.HasBrowserOrigin(null), "origin absent allowed", "(null)");
+        Check(!DaemonRequestGuard.HasBrowserOrigin(""), "origin empty allowed", "(empty)");
+        Check(!DaemonRequestGuard.HasBrowserOrigin("  "), "origin whitespace allowed", "(ws)");
+        Check(DaemonRequestGuard.HasBrowserOrigin("https://evil.example"), "origin web rejected", "evil");
+        Check(DaemonRequestGuard.HasBrowserOrigin("http://127.0.0.1:47921"), "origin loopback-url rejected (any Origin)", "same-host");
+
+        void Auth(string? header, bool expected, string name) =>
+            Check(DaemonRequestGuard.IsAuthorized(header, token) == expected, name, $"auth={header ?? "(null)"}");
+        Auth($"Bearer {token}", true, "bearer exact allowed");
+        Auth($"bearer {token}", true, "bearer scheme case-insensitive allowed");
+        Auth($"Bearer  {token} ", true, "bearer extra spaces trimmed allowed");
+        Auth("Bearer wrong", false, "bearer wrong token rejected");
+        Auth("Bearer", false, "bearer without token rejected");
+        Auth($"Bearer{token}", false, "bearer without separator rejected");
+        Auth(token, false, "raw token without scheme rejected");
+        Auth($"Basic {token}", false, "basic auth rejected");
+        Auth(null, false, "auth null rejected");
+        Check(!DaemonRequestGuard.IsAuthorized($"Bearer {token}", "some-other-token"), "bearer vs wrong expected rejected", "wrong expected");
+        Check(!DaemonRequestGuard.IsAuthorized($"Bearer {token}", null), "auth null expected rejected", "(null expected)");
+        Check(!DaemonRequestGuard.IsAuthorized($"Bearer {token}", ""), "auth empty expected rejected", "(empty expected)");
+
+        void Verdict(string? host, string? origin, string? auth, DaemonRequestVerdict expected, string name) =>
+            Check(DaemonRequestGuard.EvaluateControl(host, origin, auth, token, port) == expected, name,
+                $"actual={DaemonRequestGuard.EvaluateControl(host, origin, auth, token, port)}");
+        Verdict($"127.0.0.1:{port}", null, $"Bearer {token}", DaemonRequestVerdict.Allow, "control: legit CLI/MCP request allowed");
+        Verdict($"evil.com:{port}", null, $"Bearer {token}", DaemonRequestVerdict.RejectHost, "control: evil host rejected first");
+        Verdict($"127.0.0.1:9999", null, $"Bearer {token}", DaemonRequestVerdict.RejectHost, "control: wrong port rejected");
+        Verdict($"127.0.0.1:{port}", "https://evil.example", $"Bearer {token}", DaemonRequestVerdict.RejectOrigin, "control: browser origin rejected");
+        Verdict($"127.0.0.1:{port}", null, null, DaemonRequestVerdict.RejectUnauthorized, "control: missing bearer rejected (query token no longer exists)");
+        Verdict($"127.0.0.1:{port}", null, "Bearer wrong", DaemonRequestVerdict.RejectUnauthorized, "control: wrong bearer rejected");
+
+        // --- PendingConfirmationStore: pure state machine (Linux-runnable) ---
+        // Decision: daemon stores the Confirm request verbatim, executes it once
+        // after physical approve; agent only queries by pending_id (no token).
+        // TTL 30s = rejected; approve locked for 1s; second pending = busy;
+        // while active every agent action (incl. Safe) is frozen except stop
+        // and pending_status. All instants are injected (no wall clock read).
+        var t0 = new DateTimeOffset(2026, 12, 24, 0, 0, 0, TimeSpan.Zero);
+        ImperiumRequest ConfirmReq(string text) => new() { Command = "click", Name = "Delete", Role = "Button", Text = text };
+
+        {
+            var store = new PendingConfirmationStore();
+            var orig = ConfirmReq("secret-text-must-not-leak");
+            bool created = store.TryCreate(orig, "click 'Delete'", "destructive", RiskLevel.Confirm,
+                4242, "hwnd=4242;name=Delete", t0, out var rec, out var blocking, () => "pend-1");
+            Check(created && rec != null && blocking == null && rec.Id == "pend-1",
+                "pending: create stores the action", $"created={created} id={rec?.Id}");
+            Check(rec != null && rec.Status == PendingStatus.Pending
+                  && rec.ApproveNotBeforeUtc == t0.AddSeconds(1) && rec.ExpiresAtUtc == t0.AddSeconds(30)
+                  && rec.TargetHwnd == 4242,
+                "pending: windows are approve>=1s, expiry=30s",
+                $"status={rec?.Status} approveNotBefore={rec?.ApproveNotBeforeUtc:O} expires={rec?.ExpiresAtUtc:O}");
+            // Deep-clone: mutating the caller's object must not rewrite the stored action.
+            orig.Text = "mutated-after-create";
+            orig.Name = "OK";
+            Check(rec != null && rec.Request.Text == "secret-text-must-not-leak" && rec.Request.Name == "Delete",
+                "pending: stored request is a deep clone (later mutation ignored)",
+                $"text={rec?.Request.Text} name={rec?.Request.Name}");
+        }
+
+        {
+            var store = new PendingConfirmationStore();
+            store.TryCreate(ConfirmReq("x"), "click 'Delete'", "destructive", RiskLevel.Confirm,
+                null, null, t0, out _, out _, () => "pend-busy");
+            bool second = store.TryCreate(ConfirmReq("y"), "click 'Delete'", "destructive", RiskLevel.Confirm,
+                null, null, t0.AddSeconds(2), out var rec2, out var blocking2);
+            Check(!second && rec2 == null && blocking2 != null && blocking2.Id == "pend-busy",
+                "pending: second create rejected busy while one is active",
+                $"second={second} blocking={blocking2?.Id}");
+            Check(store.Active(t0.AddSeconds(29)) != null && store.Active(t0.AddSeconds(30)) == null,
+                "pending: active until expiry instant (29s yes, 30s no)",
+                $"t29={store.Active(t0.AddSeconds(29))?.Status} t30={store.Get("pend-busy", t0.AddSeconds(30))?.Status}");
+            var expired = store.Get("pend-busy", t0.AddSeconds(30));
+            Check(expired != null && expired.Status == PendingStatus.Expired,
+                "pending: expiry at 30s marks Expired (= rejected)", $"status={expired?.Status}");
+            bool afterExpiry = store.TryCreate(ConfirmReq("z"), "click 'Delete'", "destructive", RiskLevel.Confirm,
+                null, null, t0.AddSeconds(31), out var rec3, out _);
+            Check(afterExpiry && rec3 != null, "pending: slot frees after expiry", $"created={afterExpiry}");
+        }
+
+        {
+            var store = new PendingConfirmationStore();
+            store.TryCreate(ConfirmReq("x"), "click 'Delete'", "destructive", RiskLevel.Confirm,
+                null, null, t0, out _, out _, () => "pend-appr");
+            bool early = store.TryApprove("pend-appr", t0.AddMilliseconds(500), out var earlyRec, out var earlyCode);
+            Check(!early && earlyCode == "approve_too_early" && earlyRec != null && earlyRec.Status == PendingStatus.Pending,
+                "pending: approve before 1s refused, stays Pending",
+                $"ok={early} code={earlyCode} status={earlyRec?.Status}");
+            bool ok = store.TryApprove("pend-appr", t0.AddSeconds(1), out var okRec, out var okCode);
+            Check(ok && okCode == null && okRec != null && okRec.Status == PendingStatus.Executing,
+                "pending: approve at/after 1s moves to Executing", $"ok={ok} code={okCode} status={okRec?.Status}");
+            bool replay = store.TryApprove("pend-appr", t0.AddSeconds(2), out _, out var replayCode);
+            Check(!replay && replayCode == "not_pending", "pending: approve is single-use (replay refused)",
+                $"ok={replay} code={replayCode}");
+            bool done = store.Complete("pend-appr", ok: true, code: null, error: null, message: "Clicked", t0.AddSeconds(3));
+            var final = store.Get("pend-appr", t0.AddSeconds(4));
+            Check(done && final != null && final.Status == PendingStatus.Completed && final.ExecutionOk == true
+                  && store.Active(t0.AddSeconds(4)) == null,
+                "pending: complete records outcome and frees the slot",
+                $"done={done} status={final?.Status} execOk={final?.ExecutionOk}");
+            bool approveUnknown = store.TryApprove("nope", t0.AddSeconds(5), out _, out var unknownCode);
+            Check(!approveUnknown && unknownCode == "pending_not_found", "pending: approve unknown id refused",
+                $"code={unknownCode}");
+        }
+
+        {
+            var store = new PendingConfirmationStore();
+            Check(store.EvaluateGate("click", RiskLevel.Safe, t0) == PendingGateDecision.Allow,
+                "pending gate: no active pending allows Safe", "");
+            store.TryCreate(ConfirmReq("x"), "click 'Delete'", "destructive", RiskLevel.Confirm,
+                null, null, t0, out var rec, out _, () => "pend-gate");
+            Check(rec != null && rec.Id == "pend-gate", "pending gate: setup created", $"id={rec?.Id}");
+            Check(store.EvaluateGate("click", RiskLevel.Safe, t0.AddSeconds(2)) == PendingGateDecision.RejectFrozen,
+                "pending gate: Safe action frozen while pending", "");
+            Check(store.EvaluateGate("apps", RiskLevel.Safe, t0.AddSeconds(2)) == PendingGateDecision.RejectFrozen,
+                "pending gate: even read-only Safe frozen while pending", "");
+            Check(store.EvaluateGate("click", RiskLevel.Confirm, t0.AddSeconds(2)) == PendingGateDecision.RejectBusy,
+                "pending gate: Confirm action busy while pending", "");
+            Check(store.EvaluateGate("shutdown", RiskLevel.Block, t0.AddSeconds(2)) == PendingGateDecision.RejectBlocked,
+                "pending gate: Block verdict stays blocked while pending", "");
+            Check(store.EvaluateGate("stop", RiskLevel.Safe, t0.AddSeconds(2)) == PendingGateDecision.Allow
+                  && store.EvaluateGate("kill", RiskLevel.Safe, t0.AddSeconds(2)) == PendingGateDecision.Allow
+                  && store.EvaluateGate("abort", RiskLevel.Safe, t0.AddSeconds(2)) == PendingGateDecision.Allow,
+                "pending gate: stop/kill/abort still allowed while pending", "");
+            Check(store.EvaluateGate("pending_status", RiskLevel.Safe, t0.AddSeconds(2)) == PendingGateDecision.Allow,
+                "pending gate: pending_status query allowed while pending", "");
+            // Physical reject frees the slot.
+            bool rejected = store.TryReject("pend-gate", t0.AddSeconds(3), "rejected_by_user");
+            var afterReject = store.Get("pend-gate", t0.AddSeconds(4));
+            Check(rejected && afterReject != null && afterReject.Status == PendingStatus.Rejected
+                  && store.Active(t0.AddSeconds(4)) == null
+                  && store.EvaluateGate("apps", RiskLevel.Safe, t0.AddSeconds(4)) == PendingGateDecision.Allow,
+                "pending: reject frees the slot and unfreezes the gate",
+                $"rejected={rejected} status={afterReject?.Status}");
+            bool rejectAgain = store.TryReject("pend-gate", t0.AddSeconds(5), "again");
+            Check(!rejectAgain, "pending: second reject refused (already resolved)", $"ok={rejectAgain}");
+        }
+
+        {
+            var store = new PendingConfirmationStore();
+            store.TryCreate(ConfirmReq("x"), "click 'Delete'", "destructive", RiskLevel.Confirm,
+                null, null, t0, out _, out _, () => "pend-stop");
+            bool cancelled = store.CancelActive(t0.AddSeconds(2), "stopped_by_stop_command");
+            var after = store.Get("pend-stop", t0.AddSeconds(3));
+            Check(cancelled && after != null && after.Status == PendingStatus.Cancelled && after.ResolutionReason == "stopped_by_stop_command",
+                "pending: stop cancels active pending", $"cancelled={cancelled} status={after?.Status}");
+            Check(store.EvaluateGate("apps", RiskLevel.Safe, t0.AddSeconds(3)) == PendingGateDecision.Allow,
+                "pending: gate open again after stop-cancel", "");
+            // Executing record is NOT cancelled by CancelActive (finishes via Complete/CancelExecuting).
+            store.TryCreate(ConfirmReq("x"), "click 'Delete'", "destructive", RiskLevel.Confirm,
+                null, null, t0.AddSeconds(10), out _, out _, () => "pend-exec");
+            store.TryApprove("pend-exec", t0.AddSeconds(12), out _, out _);
+            bool cancelWhileExecuting = store.CancelActive(t0.AddSeconds(13), "stop");
+            Check(!cancelWhileExecuting && store.Get("pend-exec", t0.AddSeconds(13))?.Status == PendingStatus.Executing,
+                "pending: CancelActive ignores Executing (stop token handles it)",
+                $"cancelled={cancelWhileExecuting}");
+            bool cancelExec = store.CancelExecuting("pend-exec", t0.AddSeconds(14), "target_changed");
+            Check(cancelExec && store.Get("pend-exec", t0.AddSeconds(15))?.Status == PendingStatus.Cancelled,
+                "pending: CancelExecuting resolves an executing record", $"ok={cancelExec}");
+        }
+
+        {
+            // Approve at/after expiry must fail as expired, never execute.
+            var store = new PendingConfirmationStore();
+            store.TryCreate(ConfirmReq("x"), "click 'Delete'", "destructive", RiskLevel.Confirm,
+                null, null, t0, out _, out _, () => "pend-late");
+            bool late = store.TryApprove("pend-late", t0.AddSeconds(30), out var lateRec, out var lateCode);
+            Check(!late && lateCode == "not_pending" && lateRec != null && lateRec.Status == PendingStatus.Expired,
+                "pending: approve at expiry instant refused (Expired)",
+                $"ok={late} code={lateCode} status={lateRec?.Status}");
+            // pending_status is Safe and carries no approval power.
+            Expect(RiskLevel.Safe, new() { Command = "pending_status", PendingId = "pend-late" },
+                "pending_status safe (lookup only, cannot approve)");
+            Expect(RiskLevel.Safe, new() { Command = "pending_status" }, "pending_status without id safe");
+        }
+
+        // --- Telemetry: pure JSONL format/rotation (Linux-runnable) ---
+        // Privacy: typed/pasted text, clipboard content, element labels and
+        // window titles must never reach the log. Only command, gate, stage
+        // durations, ok/code and a content-free summary are recorded.
+        {
+            var typed = new ImperiumRequest { Command = "type", Text = "hunter2-secret-and-more" };
+            var pasteEntry = new TelemetryEntry
+            {
+                Timestamp = t0,
+                Command = "paste",
+                Gate = TelemetryPolicy.GateConfirm,
+                ResolveMs = 1.25,
+                GateMs = 0.5,
+                ExecuteMs = null,
+                TotalMs = 2.1,
+                Ok = false,
+                Code = "confirmation_required",
+                Summary = TelemetryPolicy.SafeSummary(
+                    new ImperiumRequest { Command = "paste", Text = "clipboard-secret-do-not-log", Name = "Password" })
+            };
+            string line = TelemetryPolicy.FormatLine(pasteEntry);
+            Check(line.Contains("\"command\":\"paste\"") && line.Contains("\"gate\":\"confirm\"")
+                  && line.Contains("\"code\":\"confirmation_required\"") && line.Contains("\"ok\":false"),
+                "telemetry: line carries command/gate/code/ok", line);
+            Check(line.Contains("\"resolve_ms\":1.25") && line.Contains("\"gate_ms\":0.5")
+                  && line.Contains("\"total_ms\":2.1") && !line.Contains("execute_ms"),
+                "telemetry: available stage durations present, missing stage omitted", line);
+            Check(!line.Contains("clipboard-secret-do-not-log") && !line.Contains("Password"),
+                "telemetry: paste content and target label never reach the log", line);
+            Check(!line.Contains('\n') && !line.Contains('\r'), "telemetry: single line, no CR/LF", line);
+            Check(line.Contains("paste 27 chars"), "telemetry: paste summary is a char count only", line);
+
+            string typeSummary = TelemetryPolicy.SafeSummary(typed);
+            Check(typeSummary == "type 23 chars" && !typeSummary.Contains("hunter2"),
+                "telemetry: type summary leaks no typed text", typeSummary);
+            string doSummary = TelemetryPolicy.SafeSummary(new ImperiumRequest { Command = "do", Text = "buat folder rahasia123" });
+            Check(doSummary == "do" && !doSummary.Contains("rahasia123"),
+                "telemetry: do intent text never logged", doSummary);
+            string clickSummary = TelemetryPolicy.SafeSummary(new ImperiumRequest { Command = "click", Id = 42, Name = "Delete", Text = "x" });
+            Check(clickSummary == "click id=42" && !clickSummary.Contains("Delete"),
+                "telemetry: click summary has no element label", clickSummary);
+            string launchSummary = TelemetryPolicy.SafeSummary(new ImperiumRequest { Command = "launch", App = "chrome.exe" });
+            Check(launchSummary == "launch chrome.exe", "telemetry: launch keeps a plain process token", launchSummary);
+            Check(TelemetryPolicy.SafeSummary(new ImperiumRequest { Command = "launch", App = "My Secret Doc - Chrome" }) == "launch",
+                "telemetry: window-title-like app string dropped from summary", "");
+            Check(TelemetryPolicy.SafeSummary(new ImperiumRequest { Command = "key", Keys = "ctrl+s" }) == "key 1 chord(s)",
+                "telemetry: key chord content not logged", "");
+            Check(TelemetryPolicy.SafeSummary(new ImperiumRequest { Command = "overlay", Mode = "annotate" }) == "overlay annotate",
+                "telemetry: overlay mode logged without its text/items", "");
+
+            // A hostile hand-built entry (attacker-controlled command/code/
+            // summary from a request) cannot inject a second line or a
+            // fake record: tokens are stripped and whitespace collapsed.
+            var hostile = new TelemetryEntry
+            {
+                Timestamp = t0,
+                Command = "click\nevil_cmd",
+                Gate = "safe\"},{\"injected\":true",
+                Ok = true,
+                Code = "ok\n\"injected\":1",
+                Summary = "line1\n{\"forged\":true}"
+            };
+            string hostileLine = TelemetryPolicy.FormatLine(hostile);
+            int newlineCount = hostileLine.Count(c => c == '\n' || c == '\r');
+            Check(newlineCount == 0 && hostileLine.Contains("\"command\":\"clickevil_cmd\"")
+                  && hostileLine.Contains("\"gate\":\"none\""),
+                "telemetry: injected newlines/JSON cannot forge a second record",
+                hostileLine);
+            Check(!hostileLine.Contains("\"forged\"") || hostileLine.IndexOf("\"forged\"", StringComparison.Ordinal)
+                  > hostileLine.IndexOf("\"summary\"", StringComparison.Ordinal),
+                "telemetry: forged payload stays inside the escaped summary value", hostileLine);
+            string summaryRaw = hostileLine[hostileLine.IndexOf("\"summary\":", StringComparison.Ordinal)..];
+            Check(!summaryRaw.Contains('\n') && !summaryRaw.Contains('\r'),
+                "telemetry: summary has no literal newline", summaryRaw);
+
+            Check(TelemetryPolicy.NormalizeGate("SAFE") == "safe"
+                  && TelemetryPolicy.NormalizeGate("confirm") == "confirm"
+                  && TelemetryPolicy.NormalizeGate("busy") == "busy"
+                  && TelemetryPolicy.NormalizeGate("block") == "block"
+                  && TelemetryPolicy.NormalizeGate(" garbage ") == "none"
+                  && TelemetryPolicy.NormalizeGate(null) == "none",
+                "telemetry: gate whitelist safe/confirm/block/busy, else none", "");
+            Check(TelemetryPolicy.Sanitize("a\nb\rc  d") == "a b c d",
+                "telemetry: sanitize collapses CR/LF/whitespace runs", TelemetryPolicy.Sanitize("a\nb\rc  d"));
+            Check(TelemetryPolicy.SanitizeToken(" a b\tc ") == "abc",
+                "telemetry: token sanitize strips all whitespace", TelemetryPolicy.SanitizeToken(" a b\tc "));
+            Check(TelemetryPolicy.NeedsRotation(1024, 1024) && !TelemetryPolicy.NeedsRotation(1023, 1024)
+                  && !TelemetryPolicy.NeedsRotation(10_000, 0),
+                "telemetry: rotation triggers at the size cap only", "");
+
+            // File append + rotation on a temp file (pure IO, Linux-runnable).
+            string tmpDir = Path.Combine(Path.GetTempPath(), "imperium-telemetry-test-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tmpDir);
+            try
+            {
+                string log = Path.Combine(tmpDir, "telemetry.jsonl");
+                TelemetryLog.Append(new TelemetryEntry { Timestamp = t0, Command = "status", Gate = "safe", TotalMs = 1.0, Ok = true }, log, maxBytes: 10_000);
+                var lines = File.ReadAllLines(log);
+                Check(lines.Length == 1 && lines[0].Contains("\"command\":\"status\""),
+                    "telemetry: append writes one JSONL line to the data file",
+                    lines.Length == 1 ? lines[0] : $"lines={lines.Length}");
+                // Rotation: a file at/over the cap becomes .1, then appends fresh.
+                File.WriteAllText(log, new string('x', 200));
+                TelemetryLog.RotateIfNeeded(log, maxBytes: 100, maxBackups: 3);
+                Check(!File.Exists(log) && File.Exists(log + ".1") && new FileInfo(log + ".1").Length == 200,
+                    "telemetry: rotation moves capped file to .1", "");
+                TelemetryLog.Append(new TelemetryEntry { Timestamp = t0, Command = "apps", Gate = "safe", Ok = true }, log, maxBytes: 100);
+                var after = File.ReadAllLines(log);
+                Check(after.Length == 1 && after[0].Contains("\"command\":\"apps\""),
+                    "telemetry: append after rotation starts a fresh file",
+                    after.Length == 1 ? after[0] : $"lines={after.Length}");
+                Check(TelemetryLog.DefaultMaxBytes == 1_048_576 && TelemetryLog.DefaultMaxBackups == 3,
+                    "telemetry: default cap 1 MiB x (1+3) bounds growth", "");
+            }
+            finally
+            {
+                try { Directory.Delete(tmpDir, recursive: true); } catch { }
+            }
+
+            // ACL no-op off Windows: must not throw and must not touch the file.
+            string aclProbe = Path.Combine(Path.GetTempPath(), "imperium-acl-probe-" + Guid.NewGuid().ToString("N") + ".tmp");
+            File.WriteAllText(aclProbe, "{}");
+            try
+            {
+                SessionFileAcl.RestrictToCurrentUser(aclProbe);
+                Check(File.ReadAllText(aclProbe) == "{}",
+                    "acl: RestrictToCurrentUser is a safe no-op off Windows (Linux test)",
+                    $"IsWindows={OperatingSystem.IsWindows()}");
+            }
+            finally
+            {
+                try { File.Delete(aclProbe); } catch { }
+            }
+        }
+
+        Console.WriteLine($"TESTS: {_passed} passed, {_failed} failed");
+        return _failed == 0 ? 0 : 1;
+    }
+
+    private static void Expect(RiskLevel level, ImperiumRequest req, string name)
+    {
+        var verdict = RiskClassifier.Classify(req);
+        Check(verdict.Level == level, name,
+            $"expected={level} actual={verdict.Level} summary={verdict.Summary} reason={verdict.Reason}");
+    }
+
+    private static void Check(bool ok, string name, string detail)
+    {
+        if (ok)
+        {
+            _passed++;
+            Console.WriteLine($"PASS {name}");
+        }
+        else
+        {
+            _failed++;
+            Console.WriteLine($"FAIL {name}: {detail}");
+        }
+    }
+}

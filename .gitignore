@@ -1,0 +1,18 @@
+# Build output
+bin/
+obj/
+dist/
+out/
+
+# Visual Studio local state (contains absolute user paths)
+.vs/
+*.user
+
+# Local runtime state — session.json holds the Bearer token, never commit it
+session.json*
+policy.json
+telemetry.jsonl*
+*.log
+
+# Raw benchmark output (benchmark scripts are source; results are not)
+bench/*results*.json

@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <!-- Plain net10.0 (NOT -windows): the Linux executor. It references
+         Imperium.Core's plain net10.0 slice (pure models + risk gate); the
+         Windows executor keeps resolving Core's net10.0-windows slice. -->
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <AssemblyName>imperium-linux</AssemblyName>
+    <RootNamespace>Imperium.Linux</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Imperium.Core\Imperium.Core.csproj" />
+  </ItemGroup>
+</Project>

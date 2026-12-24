@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <UseWPF>true</UseWPF>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AssemblyName>Imperium.Uia.Tests</AssemblyName>
+    <RootNamespace>Imperium.Uia.Tests</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <Using Include="System.IO" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Imperium.Core\Imperium.Core.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- Daemon types under test are internal; compile the needed sources directly
+         instead of referencing (or editing) the daemon project. -->
+    <Compile Include="..\..\src\Imperium.Daemon\UiaEngine.cs" Link="Daemon\UiaEngine.cs" />
+    <Compile Include="..\..\src\Imperium.Daemon\WindowManager.cs" Link="Daemon\WindowManager.cs" />
+    <Compile Include="..\..\src\Imperium.Daemon\NativeMethods.cs" Link="Daemon\NativeMethods.cs" />
+  </ItemGroup>
+</Project>

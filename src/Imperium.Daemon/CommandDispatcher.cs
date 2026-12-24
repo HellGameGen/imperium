@@ -1,0 +1,1534 @@
+using System.Diagnostics;
+using Imperium.Core;
+
+namespace Imperium.Daemon;
+
+internal sealed class CommandDispatcher
+{
+    private readonly FastCapture _capture;
+    private readonly UiaEngine _uia;
+    private readonly WatchEngine _watch;
+    private readonly OverlayEngine _overlay;
+    private readonly PolicyGuard _policy;
+    private readonly FastIntentRunner _intent;
+    private readonly TargetWaiter _waiter;
+    private readonly Action<string>? _onEvent;
+    private readonly Action _onShutdown;
+    private readonly SemaphoreSlim _actionLock = new(1, 1);
+    private readonly PendingConfirmationStore _pending = new();
+
+    // Commands that change UI/desktop state and must be blocked while stopped.
+    private static readonly HashSet<string> StateChangingCommands = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "launch", "focus", "close", "close_window", "window_state", "resize", "resize_window",
+        "click", "double_click", "right_click", "move", "drag", "scroll",
+        "key", "keys", "hotkey", "type", "paste", "set_value", "do", "batch", "run"
+    };
+
+    public CommandDispatcher(
+        FastCapture capture,
+        UiaEngine uia,
+        WatchEngine watch,
+        OverlayEngine overlay,
+        PolicyGuard policy,
+        Action<string>? onEvent,
+        Action onShutdown)
+    {
+        _capture = capture;
+        _uia = uia;
+        _watch = watch;
+        _overlay = overlay;
+        _policy = policy;
+        _intent = new FastIntentRunner(uia, capture, watch, overlay);
+        _waiter = new TargetWaiter(uia);
+        _onEvent = onEvent;
+        _onShutdown = onShutdown;
+        // Physical approve/reject come only from the WH_MOUSE_LL hook
+        // (OverlayEngine thread); the agent channel cannot express them.
+        try { _overlay.SetConfirmCallbacks(OnPhysicalApprove, OnPhysicalReject); }
+        catch { }
+    }
+
+    /// <summary>Store snapshot for Loop.Tests (physical paths are simulated
+    /// there; the hook itself needs a real Windows session).</summary>
+    internal PendingConfirmationStore PendingStore => _pending;
+
+    public async Task<ImperiumResponse> DispatchAsync(ImperiumRequest req, bool acquireLock = true)
+    {
+        var telem = new TelemetryEntry
+        {
+            Timestamp = DateTimeOffset.UtcNow,
+            Command = (req.Command ?? string.Empty).Trim().ToLowerInvariant(),
+            Gate = TelemetryPolicy.GateNone
+        };
+        var sw = Stopwatch.StartNew();
+        var cmd = (req.Command ?? string.Empty).Trim().ToLowerInvariant();
+
+        // Every exit reports exactly one telemetry line. Done wraps Finish
+        // (existing elapsed/state/overlay behavior) and records stage
+        // durations (resolve/gate) plus gate/ok/code. ExecuteMs is filled
+        // at the lock-held ExecuteCore exit below. Telemetry is best-effort
+        // and content-free (see TelemetryPolicy).
+        ImperiumResponse Done(ImperiumResponse resp, bool wakeOverlay = true, string? gate = null, double? executeMs = null)
+        {
+            telem.Gate = gate ?? telem.Gate;
+            if (executeMs.HasValue) telem.ExecuteMs = executeMs;
+            telem.TotalMs = RoundMs(MsSince(sw));
+            telem.Ok = resp.Ok;
+            telem.Code = resp.Code;
+            telem.Summary = TelemetryPolicy.SafeSummary(req, cmd);
+            var finished = Finish(resp, sw, wakeOverlay);
+            TelemetryLog.Append(telem);
+            return finished;
+        }
+
+        // Kill-switch first: while stopped, state-changing commands report
+        // 'stopped' regardless of risk (ExecuteCore re-checks for batch steps).
+        // Resume is NOT one of those paths: 'resume'/'reset' are Blocked by
+        // RiskClassifier below (agent cannot forge it); the physical user
+        // resumes via the tray menu in OverlayEngine (direct PolicyGuard.Resume()).
+        if (_policy.IsStopped && StateChangingCommands.Contains(cmd))
+            return Done(Error("stopped", "Imperium is stopped by the kill-switch. Resume via the tray menu (physical user action); agents cannot resume."));
+
+        // Agent-initiated pending_execution (daemon-internal only): an
+        // approved pending re-enters here with its stored request. Agents
+        // can never reach this branch (their requests have no such field:
+        // it is [JsonIgnore] in Core and never deserialized from the wire).
+        if (req.PendingExecutionMarker == "imperium-daemon-approved")
+        {
+            var approvedStartMs = MsSince(sw);
+            var result = ExecuteApprovedPending(req);
+            return Done(result, gate: TelemetryPolicy.GateSafe,
+                executeMs: RoundMs(MsSince(sw) - approvedStartMs));
+        }
+
+        var now = DateTimeOffset.UtcNow;
+
+        // Risk gate: every command passes here, including the lock-free
+        // policy/shutdown paths below and 'do' (always Confirm past an
+        // empty-text check; FastIntentRunner is only reached from
+        // ExecuteCore, which is only reached past this gate; batch steps
+        // are classified recursively by RiskClassifier). Click/type targets
+        // are resolved from UIA first (EnrichResolvedTargets) so an
+        // unresolvable by-id click or a password field fails closed.
+        // No field of the request can approve a Confirm verdict: Confirm
+        // actions are stored as pendings and executed only after a physical
+        // WH_MOUSE_LL approve (daemon-side; see OnPhysicalApprove). While a
+        // pending is active every other agent action is frozen except stop
+        // and the pending_status query (PendingGateDecision).
+        var resolveStartMs = MsSince(sw);
+        EnrichResolvedTargets(req, inheritedHwnd: null, inheritedFrameToken: null);
+        telem.ResolveMs = RoundMs(MsSince(sw) - resolveStartMs);
+        var gateStartMs = MsSince(sw);
+        var verdict = RiskClassifier.Classify(req);
+        telem.Gate = GateName(verdict.Level);
+        telem.GateMs = RoundMs(MsSince(sw) - gateStartMs);
+
+        if (cmd == "pending_status")
+        {
+            return Done(HandlePendingStatus(req, now));
+        }
+
+        // Freeze gate (pure store decision; stop passes inside the store).
+        var gate = _pending.EvaluateGate(cmd, verdict.Level, now);
+        if (gate == PendingGateDecision.RejectBusy)
+        {
+            telem.Gate = TelemetryPolicy.GateBusy;
+            var active = _pending.Active(now);
+            return Done(new ImperiumResponse
+            {
+                Ok = false,
+                Code = "busy",
+                Error = $"Busy: confirmation pending ({active?.Summary}). " +
+                        "Satu konfirmasi dalam satu waktu; tunggu approve/reject/expiry dulu.",
+                Message = active?.Summary,
+                Data = new Dictionary<string, object?>
+                {
+                    ["risk_level"] = "confirm",
+                    ["risk_reason"] = verdict.Reason,
+                    ["action_summary"] = verdict.Summary,
+                    ["pending_id"] = active?.Id,
+                    ["pending_status"] = active?.StatusName
+                }
+            });
+        }
+        if (gate == PendingGateDecision.RejectFrozen)
+        {
+            var active = _pending.Active(now);
+            return Done(new ImperiumResponse
+            {
+                Ok = false,
+                Code = "pending_active",
+                Error = $"Frozen: konfirmasi pending ({active?.Summary}) harus diselesaikan user dulu. " +
+                        "Hanya stop dan query pending_status yang diizinkan.",
+                Message = active?.Summary,
+                Data = new Dictionary<string, object?>
+                {
+                    ["pending_id"] = active?.Id,
+                    ["pending_status"] = active?.StatusName
+                }
+            });
+        }
+        if (gate == PendingGateDecision.RejectBlocked)
+        {
+            return Done(BlockedResponse(verdict));
+        }
+
+        if (verdict.Level == RiskLevel.Block)
+        {
+            return Done(BlockedResponse(verdict));
+        }
+        if (verdict.Level == RiskLevel.Confirm)
+        {
+            // Store the request verbatim as a pending; never execute here.
+            // The daemon executes it once after physical approval only.
+            var (targetHwnd, fingerprint) = CaptureTargetIdentity(req);
+            if (_pending.TryCreate(req, verdict.Summary, verdict.Reason, verdict.Level,
+                    targetHwnd, fingerprint, now, out var created, out var blocking))
+            {
+                ShowPendingOverlay(created!);
+                return Done(new ImperiumResponse
+                {
+                    Ok = false,
+                    Code = "confirmation_required",
+                    Error = $"Confirmation required: {verdict.Summary}. {verdict.Reason} " +
+                            "Aksi disimpan sebagai pending dan menunggu Approve fisik user (klik mouse di overlay); " +
+                            "query status dengan pending_id. Aksi belum dijalankan.",
+                    Message = verdict.Summary,
+                    PendingId = created!.Id,
+                    PendingStatus = created.StatusName,
+                    ApproveReadyInMs = (int)PendingConfirmationStore.ApproveDelay.TotalMilliseconds,
+                    ExpiresInMs = (int)PendingConfirmationStore.TimeToLive.TotalMilliseconds,
+                    Data = new Dictionary<string, object?>
+                    {
+                        ["risk_level"] = "confirm",
+                        ["risk_reason"] = verdict.Reason,
+                        ["action_summary"] = verdict.Summary,
+                        ["requires"] = "physical_confirmation",
+                        ["pending_id"] = created.Id,
+                        ["pending_status"] = created.StatusName,
+                        ["approve_not_before_utc"] = created.ApproveNotBeforeUtc.ToString("O"),
+                        ["expires_at_utc"] = created.ExpiresAtUtc.ToString("O")
+                    }
+                });
+            }
+            // Lost the single-slot race (concurrent confirm): busy, nothing stored.
+            telem.Gate = TelemetryPolicy.GateBusy;
+            return Done(new ImperiumResponse
+            {
+                Ok = false,
+                Code = "busy",
+                Error = $"Busy: confirmation pending ({blocking?.Summary}). " +
+                        "Satu konfirmasi dalam satu waktu; tunggu approve/reject/expiry dulu.",
+                Message = blocking?.Summary,
+                PendingId = blocking?.Id,
+                PendingStatus = blocking?.StatusName,
+                Data = new Dictionary<string, object?>
+                {
+                    ["risk_level"] = "confirm",
+                    ["risk_reason"] = verdict.Reason,
+                    ["action_summary"] = verdict.Summary,
+                    ["requires"] = "physical_confirmation",
+                    ["pending_id"] = blocking?.Id,
+                    ["pending_status"] = blocking?.StatusName
+                }
+            });
+        }
+
+        // Fast lock-free commands (can interrupt running actions immediately!)
+        if (cmd is "stop" or "kill" or "abort")
+        {
+            // Stop stays allowed while frozen: cancel a waiting pending too
+            // (an Executing one observes the stop token inside ExecuteCore).
+            if (_pending.CancelActive(DateTimeOffset.UtcNow, "stopped_by_stop_command"))
+                _overlay.HideConfirmation();
+            _policy.TriggerStop(req.Reason ?? "Stopped by command");
+            _overlay.SetStatus("STOPPED", "Stopped by agent/user");
+            _onEvent?.Invoke("stopped");
+            return Done(new ImperiumResponse { Ok = true, Message = "Imperium stopped and all held inputs released." });
+        }
+        if (cmd is "resume" or "reset")
+        {
+            // Unreachable past the risk gate (RiskClassifier Blocks resume),
+            // kept only as a fail-closed second line: the dispatcher cannot
+            // distinguish a tray/CLI user from an agent on this channel, so
+            // never resume from a request. Physical resume = tray menu
+            // (OverlayEngine "Resume" menu item calls PolicyGuard.Resume() directly).
+            return Done(Error("blocked", "Resume is user-only via the tray menu; agent resume requests are blocked."));
+        }
+        if (cmd is "status" or "health" or "ping")
+        {
+            var (cx, cy) = InputEngine.GetCursorPos();
+            return Done(new ImperiumResponse
+            {
+                Ok = true,
+                Message = _policy.StatusMessage,
+                FrameId = _capture.CurrentFrameId,
+                Policy = _policy.Policy,
+                Data = new Dictionary<string, object?>
+                {
+                    ["version"] = ImperiumDefaults.Version,
+                    ["pid"] = Environment.ProcessId,
+                    ["cursor_x"] = cx,
+                    ["cursor_y"] = cy,
+                    ["virtual_screen"] = FastCapture.GetVirtualScreenBounds()
+                }
+            }, wakeOverlay: false);
+        }
+        if (cmd == "shutdown")
+        {
+            _ = Task.Run(() => { Thread.Sleep(120); _onShutdown(); });
+            return Done(new ImperiumResponse { Ok = true, Message = "Imperium daemon shutting down." });
+        }
+        if (cmd == "overlay")
+        {
+            // Overlay must never become an agent command target while a
+            // confirmation is showing (it would let the agent steer the very
+            // surface the user must click). The freeze gate above already
+            // rejects this before we get here; kept as a second line.
+            if (_pending.Active(DateTimeOffset.UtcNow) != null
+                && !PendingConfirmationStore.IsPendingStatusCommand(cmd))
+                return Done(Error("pending_active", "Overlay tidak tersedia saat konfirmasi pending."));
+            return Done(HandleOverlay(req), wakeOverlay: req.Mode is "point" or "caption" or "highlight" or "annotate",
+                executeMs: RoundMs(MsSince(sw) - (telem.GateMs ?? 0) - (telem.ResolveMs ?? 0)));
+        }
+        if (cmd == "policy")
+        {
+            return Done(HandlePolicy(req), wakeOverlay: false,
+                executeMs: RoundMs(MsSince(sw) - (telem.GateMs ?? 0) - (telem.ResolveMs ?? 0)));
+        }
+
+        if (acquireLock)
+            await _actionLock.WaitAsync().ConfigureAwait(false);
+        var executeStartMs = MsSince(sw);
+        try
+        {
+            var resp = ExecuteCore(req, cmd);
+            return Done(resp, executeMs: RoundMs(MsSince(sw) - executeStartMs));
+        }
+        catch (OperationCanceledException)
+        {
+            return Done(new ImperiumResponse { Ok = false, Code = "cancelled", Error = "Action cancelled by kill-switch." },
+                executeMs: RoundMs(MsSince(sw) - executeStartMs));
+        }
+        catch (Exception ex)
+        {
+            return Done(new ImperiumResponse { Ok = false, Code = "error", Error = ex.Message },
+                executeMs: RoundMs(MsSince(sw) - executeStartMs));
+        }
+        finally
+        {
+            if (acquireLock) _actionLock.Release();
+        }
+    }
+
+    private ImperiumResponse ExecuteCore(ImperiumRequest req, string cmd)
+    {
+        // Central kill-switch gate: while stopped, no state-changing command
+        // runs (batch steps call ExecuteCore too). Read-only commands stay allowed.
+        if (_policy.IsStopped && StateChangingCommands.Contains(cmd))
+            return Error("stopped", "Imperium is stopped by the kill-switch. Resume via the tray menu (physical user action); agents cannot resume.");
+
+        // Freeze gate (second line for batch steps, which reach ExecuteCore
+        // directly and bypass DispatchAsync's gate). The daemon's own approved
+        // pending execution is exempt (it carries the internal marker).
+        if (_pending.Active(DateTimeOffset.UtcNow) != null
+            && !PendingConfirmationStore.IsStopCommand(cmd)
+            && !PendingConfirmationStore.IsPendingStatusCommand(cmd)
+            && req.PendingExecutionMarker != "imperium-daemon-approved")
+            return Error("pending_active", "Frozen: konfirmasi pending harus diselesaikan user dulu.");
+
+        switch (cmd)
+        {
+            case "apps" or "windows" or "list_windows":
+            {
+                var wins = WindowManager.ListWindows();
+                return new ImperiumResponse { Ok = true, Windows = wins, Message = $"Found {wins.Count} windows." };
+            }
+
+            case "launch":
+            {
+                if (string.IsNullOrWhiteSpace(req.App))
+                    return Error("missing_app", "Specify 'app' to launch.");
+                // Validate expect criteria before launching anything.
+                if (req.Expect != null && !TargetWaiter.HasCriteria(req.Expect))
+                    return Error("invalid_expect", "'expect' must specify at least one of name, role, automation_id, value_contains.");
+                var win = WindowManager.LaunchAndFind(req.App, req.Args, req.TimeoutMs ?? 8000);
+                if (win == null)
+                    return Error("launch_window_not_found", $"Launched '{req.App}' but no visible window appeared in time.");
+                _overlay.SetTargetWindow(win.Bounds);
+                _overlay.SetStatus("READY", $"Opened {win.Process}");
+                var launched = new ImperiumResponse { Ok = true, Window = win, Message = $"Launched {win.Process} (hwnd={win.Hwnd})." };
+                if (req.Expect == null) return launched;
+                var launchCt = _policy.BeginAction("Expect after launch");
+                try { return ApplyExpect(req, win, launchCt, launched); }
+                finally { _policy.EndAction(); }
+            }
+
+            case "focus":
+            {
+                var win = ResolveWindow(req.Hwnd, req.App);
+                if (win == null) return Error("window_not_found", "Window not found.");
+                bool focused = WindowManager.FocusWindow(win.Hwnd);
+                _overlay.SetTargetWindow(win.Bounds);
+                return new ImperiumResponse { Ok = focused, Window = WindowManager.GetWindowInfo(win.Hwnd), Message = focused ? "Focused." : "Focus attempt sent." };
+            }
+
+            case "close" or "close_window":
+            {
+                var win = ResolveWindow(req.Hwnd, req.App);
+                if (win == null) return Error("window_not_found", "Window not found.");
+                bool ok = WindowManager.CloseWindow(win.Hwnd);
+                _uia.Invalidate(win.Hwnd);
+                _overlay.SetTargetWindow(null);
+                return new ImperiumResponse { Ok = ok, Window = win, Message = ok ? "Close signal sent." : "Failed to close window." };
+            }
+
+            case "window_state":
+            {
+                var win = ResolveWindow(req.Hwnd, req.App);
+                if (win == null) return Error("window_not_found", "Window not found.");
+                bool ok = WindowManager.SetWindowState(win.Hwnd, req.State ?? "restore");
+                Thread.Sleep(60);
+                var updated = WindowManager.GetWindowInfo(win.Hwnd);
+                _overlay.SetTargetWindow(updated?.Bounds);
+                return new ImperiumResponse { Ok = ok, Window = updated };
+            }
+
+            case "resize" or "resize_window":
+            {
+                var win = ResolveWindow(req.Hwnd, req.App);
+                if (win == null) return Error("window_not_found", "Window not found.");
+                if (!req.Width.HasValue || !req.Height.HasValue)
+                    return Error("missing_size", "Specify width and height.");
+                bool ok = WindowManager.ResizeClient(win.Hwnd, req.Width.Value, req.Height.Value);
+                Thread.Sleep(60);
+                var updated = WindowManager.GetWindowInfo(win.Hwnd);
+                _overlay.SetTargetWindow(updated?.Bounds);
+                return new ImperiumResponse { Ok = ok, Window = updated };
+            }
+
+            case "snapshot" or "observe":
+            {
+                var win = ResolveWindow(req.Hwnd, req.App);
+                if (win == null) return Error("window_not_found", "No target window found.");
+                _overlay.SetTargetWindow(win.Bounds);
+
+                bool wantTree = req.ReturnTree ?? true;
+                UiaEngine.WindowCache? cache = null;
+                bool cached = false;
+                if (wantTree)
+                {
+                    (cache, cached, _) = _uia.Snapshot(
+                        win.Hwnd,
+                        query: req.Query,
+                        maxNodes: req.MaxNodes ?? 250,
+                        maxDepth: req.MaxDepth ?? (!string.IsNullOrEmpty(req.Query) ? 24 : 22),
+                        timeoutMs: req.TimeoutMs ?? 2500,
+                        forceRefresh: req.ForceRefresh ?? false);
+                    if (_policy.Policy.OverlayShowSom || (req.DrawSom ?? false))
+                        _overlay.SetSomNodes(cache.Nodes);
+                }
+
+                ImagePayload? img = null;
+                DiffInfo? diff = null;
+                if ((req.IncludeImage ?? false) || (req.SaveImage ?? false) || !string.IsNullOrEmpty(req.OutPath))
+                {
+                    var region = req.Region ?? win.Bounds;
+                    var frame = _capture.CaptureRegion(region, computeDiff: true);
+                    diff = frame.Diff;
+                    var somNodes = (req.DrawSom ?? false) ? cache?.Nodes : null;
+                    var (_, meta) = FastCapture.EncodeFrame(
+                        frame,
+                        format: req.Format ?? "jpeg",
+                        quality: req.Quality ?? _policy.Policy.DefaultJpegQuality,
+                        maxWidth: req.MaxWidth ?? 1280,
+                        somNodes: somNodes,
+                        includeBase64: req.IncludeImage ?? false,
+                        savePath: req.OutPath);
+                    img = meta;
+                }
+
+                return new ImperiumResponse
+                {
+                    Ok = true,
+                    Window = win,
+                    FrameToken = cache?.FrameToken,
+                    FrameId = img?.FrameId ?? _capture.CurrentFrameId,
+                    Tree = cache?.Nodes,
+                    NodeCount = cache?.Nodes.Count,
+                    TreeCached = cached,
+                    Image = img,
+                    Diff = diff
+                };
+            }
+
+            case "screenshot" or "capture":
+            {
+                var win = req.Hwnd.HasValue || !string.IsNullOrEmpty(req.App) ? ResolveWindow(req.Hwnd, req.App) : null;
+                var region = req.Region ?? win?.Bounds ?? FastCapture.GetVirtualScreenBounds();
+                if (win != null) _overlay.SetTargetWindow(win.Bounds);
+
+                List<UiNode>? somNodes = null;
+                if ((req.DrawSom ?? false) && win != null)
+                {
+                    var (c, _, _) = _uia.Snapshot(win.Hwnd, maxNodes: req.MaxNodes ?? 180, forceRefresh: req.ForceRefresh ?? false);
+                    somNodes = c.Nodes;
+                }
+
+                var frame = _capture.CaptureRegion(region, computeDiff: true);
+                var (_, meta) = FastCapture.EncodeFrame(
+                    frame,
+                    format: req.Format ?? "jpeg",
+                    quality: req.Quality ?? _policy.Policy.DefaultJpegQuality,
+                    maxWidth: req.MaxWidth ?? 1280,
+                    somNodes: somNodes,
+                    includeBase64: req.IncludeImage ?? string.IsNullOrEmpty(req.OutPath),
+                    savePath: req.OutPath);
+
+                return new ImperiumResponse
+                {
+                    Ok = true,
+                    Window = win,
+                    FrameId = frame.FrameId,
+                    Image = meta,
+                    Diff = frame.Diff
+                };
+            }
+
+            case "diff":
+            {
+                var win = req.Hwnd.HasValue || !string.IsNullOrEmpty(req.App) ? ResolveWindow(req.Hwnd, req.App) : null;
+                var region = req.Region ?? win?.Bounds ?? FastCapture.GetVirtualScreenBounds();
+                var diff = _capture.QuickDiff(region);
+                return new ImperiumResponse { Ok = true, Changed = diff.Changed, Diff = diff, FrameId = diff.FrameId };
+            }
+
+            case "ocr":
+            {
+                var win = req.Hwnd.HasValue || !string.IsNullOrEmpty(req.App) ? ResolveWindow(req.Hwnd, req.App) : null;
+                var region = req.Region ?? win?.Bounds ?? FastCapture.GetVirtualScreenBounds();
+                var frame = _capture.CaptureRegion(region, computeDiff: false);
+                var tmp = Path.Combine(Path.GetTempPath(), $"imperium-ocr-{Guid.NewGuid():N}.png");
+                try
+                {
+                    FastCapture.EncodeFrame(frame, format: "png", includeBase64: false, savePath: tmp);
+                    var (text, lines) = LocalOcr.RecognizeFile(tmp, frame.OriginX, frame.OriginY);
+                    return new ImperiumResponse { Ok = true, OcrText = text, OcrLines = lines, Window = win };
+                }
+                finally
+                {
+                    try { File.Delete(tmp); } catch { }
+                }
+            }
+
+            case "click":
+            case "double_click":
+            case "right_click":
+            {
+                var win = req.Hwnd.HasValue || !string.IsNullOrEmpty(req.App) ? ResolveWindow(req.Hwnd, req.App) : null;
+                var check = _policy.CheckApp(win?.Process ?? "desktop", isTextOrKeyInput: false);
+                if (!check.Allowed) return Error("policy_blocked", check.Reason!);
+
+                // For expect polling on coordinate clicks, fall back to the
+                // foreground window (same fallback ResolveWindow uses).
+                var expectWindow = win ?? ResolveWindow(req.Hwnd, req.App);
+                var expectError = ExpectPrecheckError(req, expectWindow);
+                if (expectError != null) return expectError;
+
+                var ct = _policy.BeginAction(req.Reason ?? cmd);
+                try
+                {
+                    int clicks = req.Double == true || cmd == "double_click" ? 2 : (req.Clicks ?? 1);
+                    string button = cmd == "right_click" ? "right" : (req.Button ?? "left");
+                    int tx, ty;
+                    UiNode? targetNode = null;
+
+                    if (req.X.HasValue && req.Y.HasValue)
+                    {
+                        tx = req.X.Value;
+                        ty = req.Y.Value;
+                    }
+                    else
+                    {
+                        if (win == null) return Error("window_not_found", "Specify hwnd/app or x,y coordinates.");
+                        UiaEngine.CachedEntry? entry;
+                        int waitTargetMs = TargetWaiter.ClampWaitTargetMs(req.WaitTargetMs);
+                        if (waitTargetMs > 0 && TargetedByNameRoleAutomationId(req))
+                        {
+                            // Poll locally, then act on the exact matched node:
+                            // no second, looser lookup after waiting.
+                            var (outcome, waited) = _waiter.WaitForTarget(win.Hwnd, req.Name, req.Role, req.AutomationId, waitTargetMs, ct);
+                            if (outcome == TargetWaiter.WaitOutcome.Ambiguous)
+                                return Error("ambiguous_target", "More than one actionable element matches the wait target; refusing to click.");
+                            if (outcome != TargetWaiter.WaitOutcome.Found || waited == null)
+                                return Error("target_not_found", $"Target element did not become actionable within {waitTargetMs} ms.");
+                            entry = waited;
+                        }
+                        else
+                        {
+                            entry = _uia.Resolve(win.Hwnd, req.Id, req.Name, req.Role, req.AutomationId, req.FrameToken);
+                            if (entry == null) return Error("target_not_found", "UI element not found in cache or window.");
+                        }
+                        targetNode = entry.Node;
+                        ct.ThrowIfCancellationRequested();
+
+                        if (req.Semantic == true && clicks == 1 && button == "left")
+                        {
+                            bool invoked = UiaEngine.TryInvoke(entry.Element);
+                            if (invoked)
+                            {
+                                _overlay.MoveGhostCursor(targetNode.Bounds.CenterX, targetNode.Bounds.CenterY, ripple: true, rippleColor: "#34D399");
+                                _overlay.SetStatus("READY", $"Invoked {targetNode.Name}");
+                                _uia.Invalidate(win.Hwnd);
+                                return ApplyExpect(req, expectWindow, ct, PostActionResponse(win, req, $"Semantically invoked [{targetNode.Id}] {targetNode.Name}"));
+                            }
+                        }
+                        tx = targetNode.Bounds.CenterX;
+                        ty = targetNode.Bounds.CenterY;
+                    }
+
+                    ct.ThrowIfCancellationRequested();
+                    if (win != null) WindowManager.FocusWindow(win.Hwnd);
+                    _overlay.SetStatus("ACTING", $"Click ({tx},{ty})");
+                    _overlay.MoveGhostCursor(tx, ty, ripple: true);
+                    InputEngine.Click(tx, ty, button, clicks, animate: req.Animate ?? false);
+                    if (win != null) _uia.Invalidate(win.Hwnd);
+                    if (req.SettleMs is > 0) Thread.Sleep(Math.Min(req.SettleMs.Value, 3000));
+                    _overlay.SetStatus("READY", targetNode != null ? $"Clicked [{targetNode.Id}] {targetNode.Name}" : $"Clicked ({tx},{ty})");
+                    return ApplyExpect(req, expectWindow, ct, PostActionResponse(win, req, $"Clicked ({tx},{ty})"));
+                }
+                finally { _policy.EndAction(); }
+            }
+
+            case "move":
+            {
+                if (!req.X.HasValue || !req.Y.HasValue) return Error("missing_coords", "Specify x and y.");
+                var check = _policy.CheckApp("desktop", isTextOrKeyInput: false);
+                if (!check.Allowed) return Error("policy_blocked", check.Reason!);
+                _overlay.MoveGhostCursor(req.X.Value, req.Y.Value, ripple: false);
+                InputEngine.Move(req.X.Value, req.Y.Value, animate: req.Animate ?? false);
+                return new ImperiumResponse { Ok = true, Message = $"Moved to ({req.X},{req.Y})." };
+            }
+
+            case "drag":
+            {
+                var check = _policy.CheckApp("desktop", isTextOrKeyInput: false);
+                if (!check.Allowed) return Error("policy_blocked", check.Reason!);
+                var pts = new List<(int X, int Y)>();
+                if (req.Points != null && req.Points.Count >= 2)
+                {
+                    foreach (var p in req.Points)
+                        if (p.Length >= 2) pts.Add((p[0], p[1]));
+                }
+                else if (req.X.HasValue && req.Y.HasValue && req.ToX.HasValue && req.ToY.HasValue)
+                {
+                    pts.Add((req.X.Value, req.Y.Value));
+                    pts.Add((req.ToX.Value, req.ToY.Value));
+                }
+                else
+                {
+                    return Error("missing_points", "Specify points[] or x,y,to_x,to_y.");
+                }
+
+                var ct = _policy.BeginAction("Dragging");
+                try
+                {
+                    _overlay.SetStatus("ACTING", $"Drag ({pts.Count} pts)");
+                    _overlay.MoveGhostCursor(pts[0].X, pts[0].Y, ripple: true);
+                    InputEngine.Drag(pts, stepDelayMs: req.IntervalMs ?? 4, ct: ct);
+                    _overlay.MoveGhostCursor(pts[^1].X, pts[^1].Y, ripple: true);
+                    _overlay.SetStatus("READY", "Drag done");
+                    return PostActionResponse(req.Hwnd.HasValue ? WindowManager.GetWindowInfo(req.Hwnd.Value) : null, req, $"Dragged {pts.Count} points.");
+                }
+                finally { _policy.EndAction(); }
+            }
+
+            case "scroll":
+            {
+                var check = _policy.CheckApp("desktop", isTextOrKeyInput: false);
+                if (!check.Allowed) return Error("policy_blocked", check.Reason!);
+                var (cx, cy) = InputEngine.GetCursorPos();
+                int tx = req.X ?? cx;
+                int ty = req.Y ?? cy;
+                _overlay.MoveGhostCursor(tx, ty);
+                InputEngine.Scroll(tx, ty, req.Delta ?? -3, req.DeltaX ?? 0);
+                return new ImperiumResponse { Ok = true, Message = $"Scrolled at ({tx},{ty})." };
+            }
+
+            case "key" or "keys" or "hotkey":
+            {
+                var win = req.Hwnd.HasValue || !string.IsNullOrEmpty(req.App) ? ResolveWindow(req.Hwnd, req.App) : null;
+                var check = _policy.CheckApp(win?.Process ?? "desktop", isTextOrKeyInput: true);
+                if (!check.Allowed) return Error("policy_blocked", check.Reason!);
+                if (string.IsNullOrWhiteSpace(req.Keys)) return Error("missing_keys", "Specify 'keys'.");
+                var expectWindow = win ?? ResolveWindow(req.Hwnd, req.App);
+                var expectError = ExpectPrecheckError(req, expectWindow);
+                if (expectError != null) return expectError;
+
+                var ct = _policy.BeginAction($"Key {req.Keys}");
+                try
+                {
+                    if (win != null) WindowManager.FocusWindow(win.Hwnd);
+                    _overlay.SetStatus("ACTING", $"Key: {req.Keys}");
+                    InputEngine.SendKeysChord(req.Keys, ct);
+                    if (win != null) _uia.Invalidate(win.Hwnd);
+                    if (req.SettleMs is > 0) Thread.Sleep(Math.Min(req.SettleMs.Value, 3000));
+                    _overlay.SetStatus("READY", $"Sent {req.Keys}");
+                    return ApplyExpect(req, expectWindow, ct, PostActionResponse(win, req, $"Sent keys: {req.Keys}"));
+                }
+                finally { _policy.EndAction(); }
+            }
+
+            case "type":
+            {
+                var win = req.Hwnd.HasValue || !string.IsNullOrEmpty(req.App) ? ResolveWindow(req.Hwnd, req.App) : null;
+                var check = _policy.CheckApp(win?.Process ?? "desktop", isTextOrKeyInput: true);
+                if (!check.Allowed) return Error("policy_blocked", check.Reason!);
+                if (req.Text == null) return Error("missing_text", "Specify 'text'.");
+                var expectWindow = win ?? ResolveWindow(req.Hwnd, req.App);
+                var expectError = ExpectPrecheckError(req, expectWindow);
+                if (expectError != null) return expectError;
+
+                var ct = _policy.BeginAction("Typing");
+                try
+                {
+                    if (win != null) WindowManager.FocusWindow(win.Hwnd);
+                    bool targeted = req.Id.HasValue || TargetedByNameRoleAutomationId(req);
+                    if (targeted)
+                    {
+                        // A specified target that cannot be found must fail
+                        // without typing into whatever happens to have focus.
+                        UiaEngine.CachedEntry? entry;
+                        int waitTargetMs = TargetWaiter.ClampWaitTargetMs(req.WaitTargetMs);
+                        if (waitTargetMs > 0 && TargetedByNameRoleAutomationId(req))
+                        {
+                            if (win == null) return Error("target_not_found", "Target window not found.");
+                            var (outcome, waited) = _waiter.WaitForTarget(win.Hwnd, req.Name, req.Role, req.AutomationId, waitTargetMs, ct);
+                            if (outcome == TargetWaiter.WaitOutcome.Ambiguous)
+                                return Error("ambiguous_target", "More than one actionable element matches the wait target; refusing to type.");
+                            if (outcome != TargetWaiter.WaitOutcome.Found || waited == null)
+                                return Error("target_not_found", $"Target element did not become actionable within {waitTargetMs} ms; nothing typed.");
+                            entry = waited;
+                        }
+                        else
+                        {
+                            entry = win != null
+                                ? _uia.Resolve(win.Hwnd, req.Id, req.Name, req.Role, req.AutomationId, req.FrameToken)
+                                : null;
+                            if (entry == null)
+                                return Error("target_not_found", "Target element not found; nothing typed.");
+                        }
+                        _overlay.MoveGhostCursor(entry.Node.Bounds.CenterX, entry.Node.Bounds.CenterY, ripple: true);
+                        InputEngine.Click(entry.Node.Bounds.CenterX, entry.Node.Bounds.CenterY);
+                    }
+                    ct.ThrowIfCancellationRequested();
+                    _overlay.SetStatus("ACTING", $"Typing ({req.Text.Length} chars)");
+                    InputEngine.TypeUnicode(req.Text);
+                    if (win != null) _uia.Invalidate(win.Hwnd);
+                    if (req.SettleMs is > 0) Thread.Sleep(Math.Min(req.SettleMs.Value, 3000));
+                    _overlay.SetStatus("READY", $"Typed {req.Text.Length} chars");
+                    return ApplyExpect(req, expectWindow, ct, PostActionResponse(win, req, $"Typed {req.Text.Length} chars."));
+                }
+                finally { _policy.EndAction(); }
+            }
+
+            case "paste":
+            {
+                var win = req.Hwnd.HasValue || !string.IsNullOrEmpty(req.App) ? ResolveWindow(req.Hwnd, req.App) : null;
+                var check = _policy.CheckApp(win?.Process ?? "desktop", isTextOrKeyInput: true);
+                if (!check.Allowed) return Error("policy_blocked", check.Reason!);
+                if (req.Text == null) return Error("missing_text", "Specify 'text'.");
+                var expectWindow = win ?? ResolveWindow(req.Hwnd, req.App);
+                var expectError = ExpectPrecheckError(req, expectWindow);
+                if (expectError != null) return expectError;
+                var ct = _policy.BeginAction("Pasting");
+                try
+                {
+                    ct.ThrowIfCancellationRequested();
+                    if (win != null) WindowManager.FocusWindow(win.Hwnd);
+                    bool usedClipboard = InputEngine.PasteClipboard(req.Text, req.SettleMs ?? 140);
+                    if (win != null) _uia.Invalidate(win.Hwnd);
+                    _overlay.SetStatus("READY", $"Pasted {req.Text.Length} chars");
+                    return ApplyExpect(req, expectWindow, ct, PostActionResponse(win, req, usedClipboard ? $"Pasted {req.Text.Length} chars." : $"Clipboard busy; typed {req.Text.Length} chars via Unicode."));
+                }
+                finally { _policy.EndAction(); }
+            }
+
+            case "set_value":
+            {
+                var win = ResolveWindow(req.Hwnd, req.App);
+                if (win == null) return Error("window_not_found", "Window not found.");
+                var check = _policy.CheckApp(win.Process, isTextOrKeyInput: true);
+                if (!check.Allowed) return Error("policy_blocked", check.Reason!);
+                if (req.Text == null) return Error("missing_text", "Specify 'text'.");
+                var expectError = ExpectPrecheckError(req, win);
+                if (expectError != null) return expectError;
+
+                var ct = _policy.BeginAction("Set value");
+                try
+                {
+                    UiaEngine.CachedEntry? entry;
+                    int waitTargetMs = TargetWaiter.ClampWaitTargetMs(req.WaitTargetMs);
+                    if (waitTargetMs > 0 && TargetedByNameRoleAutomationId(req))
+                    {
+                        var (outcome, waited) = _waiter.WaitForTarget(win.Hwnd, req.Name, req.Role, req.AutomationId, waitTargetMs, ct);
+                        if (outcome == TargetWaiter.WaitOutcome.Ambiguous)
+                            return Error("ambiguous_target", "More than one actionable element matches the wait target; refusing to set a value.");
+                        if (outcome != TargetWaiter.WaitOutcome.Found || waited == null)
+                            return Error("target_not_found", $"Target element did not become actionable within {waitTargetMs} ms.");
+                        entry = waited;
+                    }
+                    else
+                    {
+                        entry = _uia.Resolve(win.Hwnd, req.Id, req.Name, req.Role, req.AutomationId, req.FrameToken);
+                        if (entry == null) return Error("target_not_found", "Target element not found.");
+                    }
+
+                    ct.ThrowIfCancellationRequested();
+                    bool ok = UiaEngine.TrySetValue(entry.Element, req.Text);
+                    if (!ok)
+                    {
+                        WindowManager.FocusWindow(win.Hwnd);
+                        InputEngine.Click(entry.Node.Bounds.CenterX, entry.Node.Bounds.CenterY);
+                        InputEngine.SendKeysChord("ctrl+a");
+                        InputEngine.TypeUnicode(req.Text);
+                        ok = true;
+                    }
+                    _overlay.MoveGhostCursor(entry.Node.Bounds.CenterX, entry.Node.Bounds.CenterY, ripple: true, rippleColor: "#34D399");
+                    _uia.Invalidate(win.Hwnd);
+                    _overlay.SetStatus("READY", $"Set value on [{entry.Node.Id}]");
+                    return ApplyExpect(req, win, ct, PostActionResponse(win, req, $"Set value on [{entry.Node.Id}] {entry.Node.Name}."));
+                }
+                finally { _policy.EndAction(); }
+            }
+
+            case "wait_change":
+            {
+                var win = req.Hwnd.HasValue || !string.IsNullOrEmpty(req.App) ? ResolveWindow(req.Hwnd, req.App) : null;
+                var region = req.Region ?? win?.Bounds ?? FastCapture.GetVirtualScreenBounds();
+                var ct = _policy.BeginAction("Waiting for screen change");
+                try
+                {
+                    var (changed, timedOut, diff) = _watch.WaitChange(region, req.MinChangeRatio ?? 0.005, req.TimeoutMs ?? 10000, req.IntervalMs ?? 20, ct);
+                    return new ImperiumResponse { Ok = true, Changed = changed, TimedOut = timedOut, Diff = diff, Window = win };
+                }
+                finally { _policy.EndAction(); }
+            }
+
+            case "wait_stable":
+            {
+                var win = req.Hwnd.HasValue || !string.IsNullOrEmpty(req.App) ? ResolveWindow(req.Hwnd, req.App) : null;
+                var region = req.Region ?? win?.Bounds ?? FastCapture.GetVirtualScreenBounds();
+                var ct = _policy.BeginAction("Waiting for UI settle");
+                try
+                {
+                    var (stable, timedOut, diff) = _watch.WaitStable(region, req.SettleMs ?? 300, req.TimeoutMs ?? 10000, req.IntervalMs ?? 25, ct: ct);
+                    return new ImperiumResponse { Ok = true, Changed = !stable, TimedOut = timedOut, Diff = diff, Window = win };
+                }
+                finally { _policy.EndAction(); }
+            }
+
+            case "wait_pixel":
+            {
+                if (!req.X.HasValue || !req.Y.HasValue || string.IsNullOrEmpty(req.Color))
+                    return Error("missing_args", "Specify x, y, and color hex.");
+                var ct = _policy.BeginAction("Waiting for pixel");
+                try
+                {
+                    var (matched, timedOut, actual) = _watch.WaitPixel(req.X.Value, req.Y.Value, req.Color, req.ColorTolerance ?? 18, req.TimeoutMs ?? 10000, req.IntervalMs ?? 20, ct);
+                    return new ImperiumResponse { Ok = matched, TimedOut = timedOut, Message = $"Actual pixel: {actual}", Data = new() { ["actual_color"] = actual } };
+                }
+                finally { _policy.EndAction(); }
+            }
+
+            case "wait_text":
+            {
+                var win = ResolveWindow(req.Hwnd, req.App);
+                if (win == null) return Error("window_not_found", "Window not found.");
+                var ct = _policy.BeginAction("Waiting for text");
+                try
+                {
+                    var (matched, timedOut, cache) = _watch.WaitText(win.Hwnd, req.UntilText, req.UntilGoneText, req.TimeoutMs ?? 15000, req.IntervalMs ?? 120, ct);
+                    return new ImperiumResponse { Ok = matched, TimedOut = timedOut, Window = win, FrameToken = cache.FrameToken, Tree = cache.Nodes, NodeCount = cache.Nodes.Count };
+                }
+                finally { _policy.EndAction(); }
+            }
+
+            case "burst":
+            {
+                var win = req.Hwnd.HasValue || !string.IsNullOrEmpty(req.App) ? ResolveWindow(req.Hwnd, req.App) : null;
+                var region = req.Region ?? win?.Bounds ?? FastCapture.GetVirtualScreenBounds();
+                int count = Math.Clamp(req.Frames ?? 6, 2, 12);
+                int interval = Math.Clamp(req.IntervalMs ?? 120, 20, 2000);
+                var frames = new List<FastCapture.CapturedFrame>(count);
+                for (int i = 0; i < count; i++)
+                {
+                    frames.Add(_capture.CaptureRegion(region, computeDiff: false));
+                    if (i + 1 < count) Thread.Sleep(interval);
+                }
+                var bytes = FastCapture.BuildContactSheet(frames, req.MaxWidth ?? 1400, req.Quality ?? 76);
+                string? saved = null;
+                if (!string.IsNullOrEmpty(req.OutPath))
+                {
+                    var dir = Path.GetDirectoryName(req.OutPath);
+                    if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                    File.WriteAllBytes(req.OutPath, bytes);
+                    saved = req.OutPath;
+                }
+                return new ImperiumResponse
+                {
+                    Ok = true,
+                    Window = win,
+                    Message = $"Captured {count}-frame contact sheet.",
+                    Image = new ImagePayload
+                    {
+                        Format = "jpeg",
+                        Bytes = bytes.Length,
+                        Base64 = (req.IncludeImage ?? string.IsNullOrEmpty(saved)) ? Convert.ToBase64String(bytes) : null,
+                        Path = saved
+                    }
+                };
+            }
+
+            case "do":
+            {
+                var ct = _policy.BeginAction($"Do: {req.Text}");
+                try
+                {
+                    ct.ThrowIfCancellationRequested();
+                    return _intent.Execute(req.Text ?? string.Empty, req.App, ct);
+                }
+                finally { _policy.EndAction(); }
+            }
+
+            case "batch" or "run":
+            {
+                if (req.Steps == null || req.Steps.Count == 0)
+                    return Error("empty_batch", "Provide non-empty 'steps' list.");
+                int limit = _policy.Policy.MaxBatchSteps;
+                if (req.Steps.Count > limit)
+                    return Error("batch_too_large", $"Batch exceeds max_batch_steps ({limit}).");
+
+                var results = new List<ImperiumResponse>(req.Steps.Count);
+                bool stopOnError = req.StopOnError ?? true;
+                int completed = 0;
+
+                var ct = _policy.BeginAction($"Batch ({req.Steps.Count} steps)");
+                try
+                {
+                    foreach (var step in req.Steps)
+                    {
+                        if (_policy.IsStopped || ct.IsCancellationRequested)
+                        {
+                            results.Add(Error("stopped", "Stopped by kill-switch."));
+                            break;
+                        }
+                        step.Hwnd ??= req.Hwnd;
+                        step.App ??= req.App;
+                        step.FrameToken ??= req.FrameToken;
+                        var stepSw = Stopwatch.StartNew();
+                        var res = ExecuteCore(step, (step.Command ?? "").Trim().ToLowerInvariant());
+                        stepSw.Stop();
+                        res.ElapsedMs = Math.Round(stepSw.Elapsed.TotalMilliseconds, 2);
+                        res.State = _policy.State;
+                        results.Add(res);
+                        if (res.Ok) completed++;
+                        else if (stopOnError) break;
+                    }
+                }
+                finally { _policy.EndAction(); }
+
+                return new ImperiumResponse
+                {
+                    Ok = completed == req.Steps.Count,
+                    CompletedSteps = completed,
+                    StepResults = results,
+                    Message = $"Completed {completed}/{req.Steps.Count} batch steps."
+                };
+            }
+
+            case "voice":
+            {
+                var mode = (req.Mode ?? "say").ToLowerInvariant();
+                if (mode == "listen")
+                {
+                    var heard = LocalVoice.ListenOnce(req.TimeoutMs ?? 8000);
+                    return new ImperiumResponse { Ok = heard != null, Message = heard ?? "No speech detected.", Data = new() { ["transcript"] = heard } };
+                }
+                if (string.IsNullOrWhiteSpace(req.Text))
+                    return Error("missing_text", "Specify 'text' for voice say.");
+                bool spoke = LocalVoice.Speak(req.Text, wait: false);
+                _overlay.SetStatus("READY", req.Text);
+                return new ImperiumResponse { Ok = spoke, Message = spoke ? "Speaking locally (Rp 0/min)." : "Local SAPI voice unavailable." };
+            }
+
+            default:
+                return Error("unknown_command", $"Unknown command '{cmd}'.");
+        }
+    }
+
+    // Resolve the target element BEFORE risk classification (fail-closed):
+    // for click/type/paste/set_value fill Resolved* — label, role and UIA
+    // IsPassword — from the UIA cache. A click by id that cannot be resolved
+    // (no hwnd/app/foreground window, id not in cache, resolve throws) keeps
+    // Resolved* blank, and RiskClassifier Confirms it instead of guessing
+    // Safe from an absent label. For untargeted type/paste (text goes to
+    // whatever has focus) fill Focused* from the focused element.
+    // Best-effort: any failure leaves facts null (unknown). Recurses into
+    // batch steps, propagating hwnd/frame_token like ExecuteCore does.
+    private void EnrichResolvedTargets(ImperiumRequest req, long? inheritedHwnd, string? inheritedFrameToken)
+    {
+        var cmd = (req.Command ?? string.Empty).Trim().ToLowerInvariant();
+        long? hwnd = req.Hwnd ?? inheritedHwnd;
+        string? frameToken = req.FrameToken ?? inheritedFrameToken;
+
+        if (cmd is "click" or "double_click" or "right_click" or "type" or "paste" or "set_value")
+        {
+            bool targeted = req.Id.HasValue || TargetedByNameRoleAutomationId(req);
+            bool coordinateClick = cmd is "click" or "double_click" or "right_click"
+                && (req.X.HasValue || req.Y.HasValue);
+            if (targeted && !coordinateClick)
+            {
+                try
+                {
+                    // ExecuteCore resolves the window the same way (explicit
+                    // hwnd/app, else foreground), so mirror that here: an
+                    // id-only click without hwnd must still be resolved
+                    // before classification, not waved through Safe.
+                    var winHwnd = hwnd ?? ResolveWindow(null, req.App)?.Hwnd;
+                    if (winHwnd.HasValue)
+                    {
+                        var entry = _uia.Resolve(winHwnd.Value, req.Id, req.Name, req.Role, req.AutomationId, frameToken);
+                        if (entry != null)
+                        {
+                            req.ResolvedName = entry.Node.Name;
+                            req.ResolvedRole = entry.Node.Role;
+                            req.ResolvedAutomationId = entry.Node.AutomationId;
+                            req.ResolvedIsPassword = entry.Node.IsPassword ?? UiaEngine.ReadIsPassword(entry.Element);
+                            req.ResolvedIsInput = IsInputRole(entry.Node.Role);
+                        }
+                    }
+                }
+                catch
+                {
+                    // Enrichment must never break dispatch; facts stay null
+                    // (unknown) and the classifier fails closed.
+                }
+            }
+            else if (cmd is "type" or "paste" && !targeted)
+            {
+                // Untargeted text input lands in the focused element.
+                try
+                {
+                    var focused = UiaEngine.FocusedElement();
+                    if (focused != null)
+                    {
+                        req.FocusedIsPassword = UiaEngine.ReadIsPassword(focused);
+                        req.FocusedIsInput = IsInputRole(UiaEngine.RoleOf(focused));
+                    }
+                }
+                catch
+                {
+                    // Unknown focus stays unknown; classifier fails closed
+                    // only when focus is an unverified input field.
+                }
+            }
+        }
+        if (req.Steps != null)
+            foreach (var step in req.Steps)
+                EnrichResolvedTargets(step, hwnd, frameToken);
+    }
+
+    private static bool IsInputRole(string? role) => role switch
+    {
+        "Edit" or "ComboBox" or "Document" or "Slider" or "Spinner" or "SearchBox"
+            or "DatePicker" or "TimePicker" or "Calendar" => true,
+        _ => false
+    };
+
+    private ImperiumResponse HandleOverlay(ImperiumRequest req)
+    {
+        var mode = (req.Mode ?? "status").ToLowerInvariant();
+        switch (mode)
+        {
+            case "annotate":
+                if (req.Items != null && req.Items.Count > 0)
+                    _overlay.AddAnnotations(req.Items);
+                return new ImperiumResponse { Ok = true, Message = $"Added {req.Items?.Count ?? 0} annotations." };
+
+            case "highlight":
+                var targetRect = req.Region;
+                if (targetRect == null && req.Hwnd.HasValue)
+                {
+                    if (req.Id.HasValue || !string.IsNullOrEmpty(req.Name))
+                    {
+                        var el = _uia.Resolve(req.Hwnd.Value, req.Id, req.Name, req.Role, req.AutomationId, req.FrameToken);
+                        targetRect = el?.Node.Bounds;
+                    }
+                    else
+                    {
+                        targetRect = WindowManager.GetWindowInfo(req.Hwnd.Value)?.Bounds;
+                    }
+                }
+                if (targetRect == null) return Error("missing_region", "Provide region or hwnd.");
+                _overlay.AddAnnotations(new[]
+                {
+                    new OverlayItem
+                    {
+                        Kind = "spotlight",
+                        X = targetRect.X,
+                        Y = targetRect.Y,
+                        Width = targetRect.Width,
+                        Height = targetRect.Height,
+                        Text = req.Text,
+                        Color = req.Color ?? "#38BDF8",
+                        TtlMs = req.TimeoutMs ?? 3000
+                    }
+                });
+                return new ImperiumResponse { Ok = true, Message = "Highlight displayed." };
+
+            case "point":
+                if (!req.X.HasValue || !req.Y.HasValue) return Error("missing_coords", "Specify x and y.");
+                _overlay.MoveGhostCursor(req.X.Value, req.Y.Value, ripple: true, rippleColor: req.Color);
+                if (!string.IsNullOrEmpty(req.Text))
+                    _overlay.SetStatus("READY", req.Text);
+                return new ImperiumResponse { Ok = true, Message = $"Pointed at ({req.X},{req.Y})." };
+
+            case "caption":
+                _overlay.SetStatus(_policy.State.ToUpperInvariant(), req.Text ?? "Ready");
+                return new ImperiumResponse { Ok = true, Message = "Caption updated." };
+
+            case "clear":
+                _overlay.ClearAnnotations();
+                return new ImperiumResponse { Ok = true, Message = "Overlay cleared." };
+
+            case "som":
+                _overlay.SetOptions(som: req.Enabled ?? true);
+                return new ImperiumResponse { Ok = true, Message = $"Live SoM badges {(req.Enabled ?? true ? "ON" : "OFF")}." };
+
+            case "show":
+                _overlay.SetOptions(enabled: true);
+                return new ImperiumResponse { Ok = true, Message = "Overlay visible." };
+
+            case "hide":
+                _overlay.SetOptions(enabled: false);
+                return new ImperiumResponse { Ok = true, Message = "Overlay hidden." };
+
+            case "exclude_capture":
+                _overlay.SetOptions(excludeFromCapture: req.Enabled ?? true);
+                return new ImperiumResponse { Ok = true, Message = $"Exclude-from-capture {(req.Enabled ?? true ? "ON" : "OFF")}." };
+
+            case "snapshot":
+                var path = req.OutPath ?? Path.Combine(Path.GetTempPath(), $"imperium-overlay-{Guid.NewGuid():N}.png");
+                bool ok = _overlay.CaptureOverlaySnapshot(path);
+                return new ImperiumResponse { Ok = ok, Message = ok ? $"Overlay PNG saved to {path}" : "Overlay capture failed.", Image = ok ? new ImagePayload { Format = "png", Path = path } : null };
+
+            default:
+                return Error("unknown_overlay_mode", $"Unknown overlay mode '{mode}'.");
+        }
+    }
+
+    private ImperiumResponse HandlePolicy(ImperiumRequest req)
+    {
+        var mode = (req.Mode ?? "get").ToLowerInvariant();
+        switch (mode)
+        {
+            case "approve":
+                if (string.IsNullOrWhiteSpace(req.App)) return Error("missing_app", "Specify 'app'.");
+                _policy.ApproveApp(req.App);
+                return new ImperiumResponse { Ok = true, Policy = _policy.Policy, Message = $"Approved '{req.App}'." };
+            case "revoke":
+                if (string.IsNullOrWhiteSpace(req.App)) return Error("missing_app", "Specify 'app'.");
+                _policy.RevokeApp(req.App);
+                return new ImperiumResponse { Ok = true, Policy = _policy.Policy, Message = $"Revoked '{req.App}'." };
+            case "set":
+                if (req.Policy == null) return Error("missing_policy", "Provide 'policy' object.");
+                _policy.UpdatePolicy(req.Policy);
+                _overlay.SetOptions(
+                    enabled: req.Policy.OverlayEnabled,
+                    ghost: req.Policy.OverlayGhostCursor,
+                    glow: req.Policy.OverlayWindowGlow,
+                    som: req.Policy.OverlayShowSom,
+                    hud: req.Policy.OverlayHudVisible,
+                    excludeFromCapture: req.Policy.ExcludeOverlayFromCapture);
+                return new ImperiumResponse { Ok = true, Policy = _policy.Policy, Message = "Policy updated." };
+            default:
+                return new ImperiumResponse { Ok = true, Policy = _policy.Policy };
+        }
+    }
+
+    // Validates 'expect' before any action runs: it needs at least one node
+    // criterion and a resolvable window to poll. Returns null when usable.
+    private static ImperiumResponse BlockedResponse(RiskVerdict verdict) => new()
+    {
+        Ok = false,
+        Code = "blocked",
+        Error = $"Blocked: {verdict.Summary}. {verdict.Reason}",
+        Message = verdict.Summary,
+        Data = new Dictionary<string, object?>
+        {
+            ["risk_level"] = "block",
+            ["risk_reason"] = verdict.Reason,
+            ["action_summary"] = verdict.Summary,
+            ["requires"] = "never_for_agent"
+        }
+    };
+
+    // --- Confirmation pendings (physical approve only; see ConfirmHook) ---
+
+    private ImperiumResponse HandlePendingStatus(ImperiumRequest req, DateTimeOffset now)
+    {
+        // Lookup only: this command can never approve (RiskClassifier: Safe,
+        // and the freeze gate lets it through expressly).
+        _pending.Sweep(now);
+        PendingConfirmation? rec = null;
+        if (!string.IsNullOrWhiteSpace(req.PendingId))
+            rec = _pending.Get(req.PendingId, now);
+        else
+            rec = _pending.Active(now);
+
+        if (rec == null)
+        {
+            return new ImperiumResponse
+            {
+                Ok = false,
+                Code = "pending_not_found",
+                Error = string.IsNullOrWhiteSpace(req.PendingId)
+                    ? "No active confirmation pending."
+                    : $"Konfirmasi '{req.PendingId}' tidak ditemukan (sudah dibersihkan atau tidak pernah ada).",
+                PendingId = req.PendingId
+            };
+        }
+
+        int approveInMs = rec.Status == PendingStatus.Pending
+            ? (int)Math.Max(0, (rec.ApproveNotBeforeUtc - now).TotalMilliseconds)
+            : 0;
+        int expiresInMs = rec.Status is PendingStatus.Pending or PendingStatus.Executing
+            ? (int)Math.Max(0, (rec.ExpiresAtUtc - now).TotalMilliseconds)
+            : 0;
+        var data = new Dictionary<string, object?>
+        {
+            ["pending_id"] = rec.Id,
+            ["pending_status"] = rec.StatusName,
+            ["action_summary"] = rec.Summary,
+            ["risk_reason"] = rec.Reason,
+            ["risk_level"] = rec.RiskLevel.ToString().ToLowerInvariant(),
+            ["created_at_utc"] = rec.CreatedAtUtc.ToString("O"),
+            ["approve_not_before_utc"] = rec.ApproveNotBeforeUtc.ToString("O"),
+            ["expires_at_utc"] = rec.ExpiresAtUtc.ToString("O"),
+            ["resolved_at_utc"] = rec.ResolvedAtUtc?.ToString("O"),
+            ["resolution_reason"] = rec.ResolutionReason,
+            ["execution_ok"] = rec.ExecutionOk,
+            ["execution_code"] = rec.ExecutionCode,
+            ["execution_message"] = rec.ExecutionMessage,
+            ["execution_error"] = rec.ExecutionError
+        };
+        // Terminal statuses are reported Ok=true (the query succeeded and the
+        // outcome is in pending_status/execution_*); the stored action's own
+        // Ok lives in execution_ok. Only unknown ids / no active pending fail.
+        return new ImperiumResponse
+        {
+            Ok = true,
+            Message = rec.Status == PendingStatus.Pending
+                ? $"Pending confirmation: {rec.Summary} (approve via overlay fisik)."
+                : $"Confirmation {rec.StatusName}: {rec.Summary}" + (rec.ExecutionMessage != null ? $" — {rec.ExecutionMessage}" : string.Empty),
+            PendingId = rec.Id,
+            PendingStatus = rec.StatusName,
+            ApproveReadyInMs = approveInMs,
+            ExpiresInMs = expiresInMs,
+            Data = data
+        };
+    }
+
+    private (long? TargetHwnd, string? Fingerprint) CaptureTargetIdentity(ImperiumRequest req)
+    {
+        try
+        {
+            var win = ResolveWindow(req.Hwnd, req.App);
+            string? fp = null;
+            if (win != null)
+            {
+                // Identity at creation: hwnd + process/title, plus the element
+                // identity when the request targets one (name/role/automation).
+                fp = $"hwnd={win.Hwnd};proc={win.Process};title={win.Title}";
+                if (req.Id.HasValue || TargetedByNameRoleAutomationId(req))
+                {
+                    var entry = _uia.Resolve(win.Hwnd, req.Id, req.Name, req.Role, req.AutomationId, req.FrameToken);
+                    if (entry != null)
+                        fp += $";elem={entry.Node.Name}|{entry.Node.Role}|{entry.Node.AutomationId}";
+                }
+            }
+            return (win?.Hwnd, fp);
+        }
+        catch
+        {
+            return (req.Hwnd, null);
+        }
+    }
+
+    private string? BuildTargetFingerprint(ImperiumRequest req, long? expectedHwnd)
+    {
+        try
+        {
+            if (expectedHwnd.HasValue)
+            {
+                var cur = NativeMethods.GetForegroundWindow();
+                if (cur.ToInt64() != expectedHwnd.Value)
+                    return null; // focus could not be restored: target differs
+            }
+            return CaptureTargetIdentity(req).Fingerprint;
+        }
+        catch { return null; }
+    }
+
+    private void ShowPendingOverlay(PendingConfirmation rec)
+    {
+        try
+        {
+            var nowMs = Environment.TickCount64;
+            _overlay.ShowConfirmation(
+                "Konfirmasi diperlukan",
+                "Klik Approve hanya bila Anda mengenali aksi ini.",
+                rec.Summary, rec.Reason,
+                nowMs,
+                (long)PendingConfirmationStore.ApproveDelay.TotalMilliseconds,
+                (long)PendingConfirmationStore.TimeToLive.TotalMilliseconds);
+            _onEvent?.Invoke("confirmation_pending");
+        }
+        catch { }
+    }
+
+    // Physical approve (WH_MOUSE_LL hook thread). The only execution path for a
+    // Confirm action: approve in the store (1 s delay + 30 s expiry enforced
+    // there), refocus the target window, verify identity, then execute once.
+    private void OnPhysicalApprove(int x, int y)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var active = _pending.Active(now);
+        if (active == null || active.Status != PendingStatus.Pending) return;
+        _ = Task.Run(async () =>
+        {
+            try { await ApproveAndExecuteAsync(active.Id).ConfigureAwait(false); }
+            catch { }
+        });
+    }
+
+    private void OnPhysicalReject(int x, int y)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var active = _pending.Active(now);
+        if (active == null) return;
+        if (_pending.TryReject(active.Id, now, "rejected_by_user"))
+        {
+            _overlay.HideConfirmation();
+            _onEvent?.Invoke("confirmation_rejected");
+        }
+    }
+
+    internal async Task<ImperiumResponse?> ApproveAndExecuteAsync(string pendingId)
+    {
+        var now = DateTimeOffset.UtcNow;
+        if (!_pending.TryApprove(pendingId, now, out var rec, out var failureCode) || rec == null)
+        {
+            if (rec != null && rec.Status == PendingStatus.Expired)
+                _overlay.HideConfirmation();
+            return new ImperiumResponse
+            {
+                Ok = false,
+                Code = failureCode ?? "approve_failed",
+                Error = "Approval fisik ditolak/tidak valid (terlalu cepat, sudah lewat, atau sudah diproses). " +
+                        "Aksi tidak dijalankan.",
+                PendingId = pendingId,
+                PendingStatus = rec?.StatusName
+            };
+        }
+
+        _overlay.HideConfirmation();
+        try
+        {
+            // Refocus target window, then re-verify identity before executing.
+            // Any mismatch cancels: the user may have switched windows while
+            // the confirmation sat on screen.
+            string? cancelReason = null;
+            ImperiumResponse? result = null;
+            var stored = rec.Request;
+            if (rec.TargetHwnd.HasValue && rec.TargetHwnd.Value != 0)
+            {
+                bool focused;
+                try { focused = WindowManager.FocusWindow(rec.TargetHwnd.Value); }
+                catch { focused = false; }
+                if (!focused)
+                    cancelReason = "target_refocus_failed";
+                else
+                {
+                    var freshFp = BuildTargetFingerprint(stored, rec.TargetHwnd);
+                    if (freshFp == null || (rec.TargetFingerprint != null && freshFp != rec.TargetFingerprint))
+                        cancelReason = "target_changed";
+                }
+            }
+            else if (rec.TargetFingerprint != null)
+            {
+                var freshFp = BuildTargetFingerprint(stored, null);
+                if (freshFp == null || freshFp != rec.TargetFingerprint)
+                    cancelReason = "target_changed";
+            }
+
+            if (cancelReason != null)
+            {
+                _pending.CancelExecuting(rec.Id, DateTimeOffset.UtcNow, cancelReason);
+                result = new ImperiumResponse
+                {
+                    Ok = false,
+                    Code = cancelReason == "target_changed" ? "target_changed" : "target_refocus_failed",
+                    Error = cancelReason == "target_changed"
+                        ? "Target berubah sejak konfirmasi dibuat; aksi dibatalkan tanpa eksekusi."
+                        : "Fokus ke window target gagal dipulihkan; aksi dibatalkan tanpa eksekusi.",
+                    PendingId = rec.Id,
+                    PendingStatus = PendingStatus.Cancelled.ToString().ToLowerInvariant()
+                };
+            }
+            else
+            {
+                stored.PendingExecutionMarker = "imperium-daemon-approved";
+                result = await DispatchAsync(stored, acquireLock: true).ConfigureAwait(false);
+                _overlay.SetStatus("READY", $"Pending executed: {rec.Summary}");
+            }
+
+            _pending.Complete(rec.Id, result.Ok, result.Code, result.Error, result.Message, DateTimeOffset.UtcNow);
+            _onEvent?.Invoke("confirmation_executed");
+            return result;
+        }
+        catch (Exception ex)
+        {
+            _pending.CancelExecuting(rec.Id, DateTimeOffset.UtcNow, "execution_error");
+            _onEvent?.Invoke("confirmation_cancelled");
+            return new ImperiumResponse
+            {
+                Ok = false,
+                Code = "execution_error",
+                Error = ex.Message,
+                PendingId = rec.Id,
+                PendingStatus = PendingStatus.Cancelled.ToString().ToLowerInvariant()
+            };
+        }
+    }
+
+    // DispatchAsync entry for the daemon's own approved execution. Runs the
+    // stored request through ExecuteCore under the action lock; never goes
+    // through the risk/freeze gate again (approval already happened).
+    private ImperiumResponse ExecuteApprovedPending(ImperiumRequest req)
+    {
+        var cmd = (req.Command ?? string.Empty).Trim().ToLowerInvariant();
+        if (_policy.IsStopped && StateChangingCommands.Contains(cmd))
+            return Error("stopped", "Imperium is stopped by the kill-switch; approved pending tidak dijalankan.");
+        return ExecuteCore(req, cmd);
+    }
+
+    private ImperiumResponse? ExpectPrecheckError(ImperiumRequest req, WindowInfo? expectWindow)
+    {
+        if (req.Expect == null) return null;
+        if (!TargetWaiter.HasCriteria(req.Expect))
+            return Error("invalid_expect", "'expect' must specify at least one of name, role, automation_id, value_contains.");
+        if (expectWindow == null)
+            return Error("expect_window_not_found", "'expect' requires a resolvable target window; specify hwnd or app.");
+        req.Expect.AlreadyMet = _waiter.IsAlreadyMet(expectWindow.Hwnd, req.Expect);
+        return null;
+    }
+
+    // Post-action verification: polls fresh snapshots of the target window
+    // until the expect condition holds. Never retries the action itself.
+    private ImperiumResponse ApplyExpect(ImperiumRequest req, WindowInfo? expectWindow, CancellationToken ct, ImperiumResponse success)
+    {
+        if (req.Expect == null) return success;
+        if (expectWindow == null)
+            return Error("expect_window_not_found", "'expect' requires a resolvable target window; specify hwnd or app.");
+        bool satisfied = _waiter.WaitForExpect(expectWindow.Hwnd, req.Expect, ct);
+        if (satisfied)
+        {
+            // The condition held before the action too, so it proves nothing about it.
+            if (req.Expect.AlreadyMet)
+                (success.Data ??= new())["expect_already_met"] = true;
+            return success;
+        }
+        int timeoutMs = TargetWaiter.ClampExpectTimeoutMs(req.Expect.TimeoutMs);
+        return Error("expect_failed", $"Expected condition was not met within {timeoutMs} ms after the action.");
+    }
+
+    private static bool TargetedByNameRoleAutomationId(ImperiumRequest req) =>
+        !string.IsNullOrEmpty(req.Name) || !string.IsNullOrEmpty(req.Role) || !string.IsNullOrEmpty(req.AutomationId);
+
+    private ImperiumResponse PostActionResponse(WindowInfo? win, ImperiumRequest req, string message)
+    {
+        var resp = new ImperiumResponse { Ok = true, Window = win, Message = message };
+        if (req.ReturnDiff ?? false)
+        {
+            var region = req.Region ?? win?.Bounds ?? FastCapture.GetVirtualScreenBounds();
+            resp.Diff = _capture.QuickDiff(region);
+            resp.Changed = resp.Diff.Changed;
+        }
+        if ((req.IncludeImage ?? false) || !string.IsNullOrEmpty(req.OutPath))
+        {
+            var region = req.Region ?? win?.Bounds ?? FastCapture.GetVirtualScreenBounds();
+            var frame = _capture.CaptureRegion(region, computeDiff: true);
+            var (_, meta) = FastCapture.EncodeFrame(
+                frame,
+                format: req.Format ?? "jpeg",
+                quality: req.Quality ?? _policy.Policy.DefaultJpegQuality,
+                maxWidth: req.MaxWidth ?? 1280,
+                includeBase64: req.IncludeImage ?? false,
+                savePath: req.OutPath);
+            resp.Image = meta;
+            resp.Diff = frame.Diff;
+            resp.FrameId = frame.FrameId;
+        }
+        if ((req.ReturnTree ?? false) && win != null)
+        {
+            var (cache, _, _) = _uia.Snapshot(win.Hwnd, maxNodes: req.MaxNodes ?? 200, forceRefresh: true);
+            resp.Tree = cache.Nodes;
+            resp.NodeCount = cache.Nodes.Count;
+            resp.FrameToken = cache.FrameToken;
+        }
+        return resp;
+    }
+
+    private static WindowInfo? ResolveWindow(long? hwnd, string? app)
+    {
+        if (hwnd.HasValue && hwnd.Value != 0)
+            return WindowManager.GetWindowInfo(hwnd.Value);
+        if (!string.IsNullOrWhiteSpace(app))
+        {
+            var wins = WindowManager.ListWindows();
+            return wins.FirstOrDefault(w =>
+                w.Process.Contains(app, StringComparison.OrdinalIgnoreCase)
+                || w.Title.Contains(app, StringComparison.OrdinalIgnoreCase));
+        }
+        var fg = NativeMethods.GetForegroundWindow();
+        return fg != nint.Zero ? WindowManager.GetWindowInfo(fg.ToInt64()) : WindowManager.ListWindows().FirstOrDefault();
+    }
+
+    private static double MsSince(Stopwatch sw) => sw.Elapsed.TotalMilliseconds;
+
+    private static double RoundMs(double ms) => Math.Round(Math.Max(0, ms), 2);
+
+    private static string GateName(RiskLevel level) => level switch
+    {
+        RiskLevel.Safe => TelemetryPolicy.GateSafe,
+        RiskLevel.Confirm => TelemetryPolicy.GateConfirm,
+        RiskLevel.Block => TelemetryPolicy.GateBlock,
+        _ => TelemetryPolicy.GateNone
+    };
+
+    private ImperiumResponse Finish(ImperiumResponse resp, Stopwatch sw, bool wakeOverlay = true)
+    {
+        sw.Stop();
+        resp.ElapsedMs = Math.Round(sw.Elapsed.TotalMilliseconds, 2);
+        resp.State = _policy.State;
+        if (wakeOverlay && resp.Ok && _overlay != null && resp.ElapsedMs > 0)
+            _overlay.SetStatus(_policy.State.ToUpperInvariant(), _policy.StatusMessage, resp.ElapsedMs);
+        return resp;
+    }
+
+    private static ImperiumResponse Error(string code, string msg) =>
+        new() { Ok = false, Code = code, Error = msg };
+}
