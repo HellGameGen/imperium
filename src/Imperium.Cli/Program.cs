@@ -26,6 +26,12 @@ internal static class Program
         if (args[0] == "autostart")
             return AutostartCli.Run(args);
 
+        if (args[0] == "local")
+            return await LocalModelCli.RunAsync(args).ConfigureAwait(false);
+
+        if (args[0] == "pick")
+            return await LocalModelCli.RunPickAsync(args).ConfigureAwait(false);
+
         var req = ParseCliArgs(args);
         if (req == null) return 2;
 
@@ -175,6 +181,8 @@ Usage:
   imperium --mcp                       Start stdio MCP server (Antigravity, Claude Code, Codex, Cursor, etc.)
   imperium status                      Daemon state + working set MB (hard limit 100 MB, warns when over)
   imperium autostart on|off|status     Start daemon at logon via HKCU Run (no admin, default off)
+  imperium local on|off|status         Tier-1 local model (LFM3-1.7B via llama-server): enable/disable/probe (default off)
+  imperium pick --instruction "..."    Let the local model pick which element to click (same gate; --app/--hwnd to target)
   imperium apps                        List visible desktop windows
   imperium launch --app notepad.exe    Launch app and return hwnd
   imperium snapshot --app Notepad [--som] [--image --out snap.jpg]

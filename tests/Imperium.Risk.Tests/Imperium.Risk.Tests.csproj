@@ -17,5 +17,6 @@
     <Compile Include="..\..\src\Imperium.Core\Telemetry.cs" Link="Core\Telemetry.cs" />
     <Compile Include="..\..\src\Imperium.Core\Island.cs" Link="Core\Island.cs" />
     <Compile Include="..\..\src\Imperium.Core\SessionFileAcl.cs" Link="Core\SessionFileAcl.cs" />
+    <Compile Include="..\..\src\Imperium.Core\LocalModel\LocalModel.cs" Link="Core\LocalModel\LocalModel.cs" />
   </ItemGroup>
 </Project>

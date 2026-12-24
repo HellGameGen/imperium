@@ -81,6 +81,20 @@ the request as a pending action and replies:
    - `imperium_ocr` runs offline `Windows.Media.Ocr`.
    - `imperium_voice` (`mode: "say"` / `"listen"`): `say` is local TTS;
      `listen` opens the microphone and is Confirm-classified.
+7. **Tier-1 local pick (opt-in)**:
+   - `imperium_pick` (or CLI `imperium pick --instruction "..." --app/--hwnd`)
+     lets the on-device LFM3-1.7B model (separate `llama-server` on
+     `127.0.0.1:8080`; enable with `imperium local on`, off by default)
+     choose which snapshot element matches your instruction. The daemon
+     then clicks it through the **same** gate as a normal click: a
+     destructive label still returns `confirmation_required` for the
+     physical user. The model answers `{"id": N}` or `{"id": null}` when
+     nothing matches, and a fresh-snapshot binding re-check runs before
+     the click. Model down/timeout/invalid (`local_model_unavailable` /
+     `local_model_invalid`), no match (`no_match`), an out-of-snapshot id
+     (`invalid_target`), or a stale snapshot (`stale_snapshot`) clicks
+     **nothing** — fall back to snapshot ids yourself, never expect a
+     guessed click.
 
 ## Safety
 

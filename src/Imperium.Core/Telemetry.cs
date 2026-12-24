@@ -137,6 +137,8 @@ public static class TelemetryPolicy
                 return req.Id.HasValue ? $"{cmd} id={req.Id.Value}" : cmd;
             case "do":
                 return "do"; // free-text intent: never logged
+            case "pick":
+                return req.Id.HasValue ? $"pick id={req.Id.Value}" : "pick"; // instruction never logged
             case "launch":
             {
                 var app = SafeAppToken(req.App);

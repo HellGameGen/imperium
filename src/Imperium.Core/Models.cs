@@ -241,6 +241,17 @@ public sealed class ImperiumRequest
     // dispatcher WITHOUT storing a pending (the action cannot run, so
     // there is nothing meaningful to approve).
     [JsonIgnore] public bool? ResolvedTargetFound { get; set; }
+    // Tier-1 pick snapshot binding (daemon-internal, JsonIgnore like the
+    // other daemon-filled facts): the identity the local model picked
+    // (window hwnd + element id + sanitized role/name). Set ONLY by the
+    // daemon onto the re-dispatched click; carried into the stored pending
+    // so that, before the click executes, a FRESH snapshot must still show
+    // that id with the same role/name in the same window — otherwise
+    // stale_snapshot and nothing is clicked.
+    [JsonIgnore] public long? PickBindingHwnd { get; set; }
+    [JsonIgnore] public int? PickBindingId { get; set; }
+    [JsonIgnore] public string? PickBindingRole { get; set; }
+    [JsonIgnore] public string? PickBindingName { get; set; }
 }
 
 public sealed class ExpectSpec

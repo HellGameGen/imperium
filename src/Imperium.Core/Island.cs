@@ -120,6 +120,17 @@ public static class IslandText
                 return "Waiting";
             case "do":
                 return "Running an intent"; // free-text intent: never echoed
+            case "pick":
+            {
+                // Tier-1 local pick: describe the picked element (never the
+                // instruction text itself), tagged (local) so the user sees
+                // the model chose the target. Falls back to a plain label
+                // when the daemon has not resolved it yet.
+                var target = FirstLabel(req.ResolvedName, req.Name, req.ResolvedAutomationId, req.AutomationId);
+                return !string.IsNullOrEmpty(target)
+                    ? $"Picking {Trim(target, 30)} (local)"
+                    : "Picking an element (local)";
+            }
             case "voice":
                 return (req.Mode ?? "say").Trim().Equals("listen", StringComparison.OrdinalIgnoreCase)
                     ? "Listening" : "Speaking";

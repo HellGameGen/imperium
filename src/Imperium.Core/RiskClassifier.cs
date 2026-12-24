@@ -58,7 +58,7 @@ public static class RiskClassifier
         "capture", "diff", "ocr", "click", "double_click", "right_click", "move",
         "drag", "scroll", "key", "keys", "hotkey", "type", "paste", "set_value",
         "wait_change", "wait_stable", "wait_pixel", "wait_text", "burst", "do",
-        "batch", "run", "voice"
+        "batch", "run", "voice", "pick"
     };
 
     // Element labels whose activation is destructive or commits something.
@@ -257,6 +257,19 @@ public static class RiskClassifier
             case "drag":
                 return Confirm("Drag memindahkan/memilih/mengubah elemen secara fisik dan tidak bisa diverifikasi baca-saja.",
                     "drag");
+
+            // Tier-1 local pick: the dispatcher resolves the element via the
+            // local model, then re-dispatches an ordinary by-id click
+            // through this same gate — so a pick is never Safe-by-itself and
+            // a dangerous label still Confirms. Classifying 'pick' itself:
+            // the instruction is free text and the dispatched click is what
+            // Confirm must judge, so — like 'do' — fail closed as Confirm
+            // (the re-dispatched click is gated again on its own merits).
+            case "pick":
+                return string.IsNullOrWhiteSpace(req.Text)
+                    ? Safe("Instruksi pick kosong ditolak validasi downstream.", "pick (empty)")
+                    : Confirm("Pick Tier-1 lokal mengeksekusi klik elemen hasil pilihan model; kliknya digate ulang sebagai click biasa.",
+                        $"pick (local): {Trim(req.Text)}");
 
             case "burst":
                 return string.IsNullOrWhiteSpace(req.OutPath)

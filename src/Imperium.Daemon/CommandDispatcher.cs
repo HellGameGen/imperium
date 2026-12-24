@@ -22,7 +22,7 @@ internal sealed class CommandDispatcher
     {
         "launch", "focus", "close", "close_window", "window_state", "resize", "resize_window",
         "click", "double_click", "right_click", "move", "drag", "scroll",
-        "key", "keys", "hotkey", "type", "paste", "set_value", "do", "batch", "run"
+        "key", "keys", "hotkey", "type", "paste", "set_value", "do", "batch", "run", "pick"
     };
 
     public CommandDispatcher(
@@ -365,6 +365,62 @@ internal sealed class CommandDispatcher
             return Done(HandlePolicy(req), wakeOverlay: false,
                 executeMs: RoundMs(MsSince(sw) - (telem.GateMs ?? 0) - (telem.ResolveMs ?? 0)));
         }
+        if (cmd == "pick")
+        {
+            // Tier-1 local pick: resolve the element with the local model,
+            // then dispatch an ordinary by-id click through THIS SAME
+            // DispatchAsync — the click passes EnrichResolvedTargets +
+            // RiskClassifier + pending/confirm overlay exactly like any
+            // agent click. A dangerous label therefore still needs physical
+            // confirmation; nothing here can execute a click directly.
+            // Failures (model dead/timeout/invalid/out-of-snapshot) return
+            // honestly WITHOUT dispatching any click — no guessed fallback.
+            var pickResp = await HandlePickAsync(req).ConfigureAwait(false);
+            if (!pickResp.Ok || pickResp.Data == null
+                || !pickResp.Data.TryGetValue("local_pick_id", out var pidObj) || pidObj == null)
+            {
+                return Done(pickResp, wakeOverlay: false,
+                    executeMs: RoundMs(MsSince(sw) - (telem.GateMs ?? 0) - (telem.ResolveMs ?? 0)));
+            }
+            var pickedId = Convert.ToInt32(pidObj);
+            // Carry the snapshot binding onto the click so it survives into
+            // the stored pending (if Confirm) and is re-verified against a
+            // fresh snapshot immediately before the click executes.
+            long? bindingHwnd = pickResp.Data.TryGetValue("local_binding_hwnd", out var bh) && bh != null
+                ? Convert.ToInt64(bh) : null;
+            string? bindingRole = pickResp.Data.TryGetValue("local_binding_role", out var br) ? br as string : null;
+            string? bindingName = pickResp.Data.TryGetValue("local_binding_name", out var bn) ? bn as string : null;
+            var clickReq = new ImperiumRequest
+            {
+                Command = "click",
+                Hwnd = bindingHwnd ?? req.Hwnd,
+                App = req.App,
+                Id = pickedId,
+                PickBindingHwnd = bindingHwnd,
+                PickBindingId = pickedId,
+                PickBindingRole = bindingRole,
+                PickBindingName = bindingName,
+                FrameToken = pickResp.FrameToken ?? req.FrameToken,
+                Semantic = req.Semantic,
+                Animate = req.Animate,
+                SettleMs = req.SettleMs,
+                IncludeImage = req.IncludeImage,
+                ReturnDiff = req.ReturnDiff,
+                ReturnTree = req.ReturnTree,
+                OutPath = req.OutPath,
+                Reason = "pick (local)"
+            };
+            var clickResp = await DispatchAsync(clickReq, acquireLock: acquireLock).ConfigureAwait(false);
+            // Tag the outcome as coming from the local pick (island already
+            // logged the inner click as "Clicking <label>"; the pick entry
+            // below additionally records "Picking <label> (local)").
+            clickResp.Data ??= new Dictionary<string, object?>();
+            clickResp.Data["local_pick_id"] = pickedId;
+            clickResp.Data["local_pick"] = true;
+            if (pickResp.Data.TryGetValue("local_model", out var lm)) clickResp.Data["local_model"] = lm;
+            return Done(clickResp, gate: telem.Gate,
+                executeMs: RoundMs(MsSince(sw) - (telem.GateMs ?? 0) - (telem.ResolveMs ?? 0)));
+        }
 
         if (acquireLock)
             await _actionLock.WaitAsync().ConfigureAwait(false);
@@ -388,6 +444,33 @@ internal sealed class CommandDispatcher
         {
             if (acquireLock) _actionLock.Release();
         }
+    }
+
+    // Test seam: the Loop suite compiles this file; a fake transport lets
+    // pick tests run without a real llama-server. Null in production.
+    internal ILocalModelTransport? PickTransportOverride { get; set; }
+
+    /// <summary>Fresh-snapshot stale check for a Tier-1 picked click:
+    /// re-snapshots the bound window (forced refresh) and requires the
+    /// bound id to still carry the same sanitized role/name. Returns the
+    /// stale_snapshot error response, or null when the binding still holds.</summary>
+    private ImperiumResponse? VerifyPickBinding(ImperiumRequest req, long windowHwnd)
+    {
+        if (!req.PickBindingHwnd.HasValue || !req.PickBindingId.HasValue) return null;
+        var binding = new PickPrompt.SnapshotBinding(
+            req.PickBindingHwnd.Value, req.PickBindingId.Value,
+            req.PickBindingRole ?? string.Empty, req.PickBindingName ?? string.Empty);
+        UiaEngine.WindowCache fresh;
+        try
+        {
+            (fresh, _, _) = _uia.Snapshot(windowHwnd, maxNodes: 250, maxDepth: 22, timeoutMs: 2500, forceRefresh: true);
+        }
+        catch (Exception ex)
+        {
+            return Error("stale_snapshot", $"Fresh snapshot failed before picked click ({ex.Message}); nothing clicked.");
+        }
+        var check = PickPrompt.VerifyBinding(binding, fresh.Hwnd, PickPrompt.ToCandidates(fresh.Nodes));
+        return check.Ok ? null : Error(check.Code ?? "stale_snapshot", check.Error ?? "Stale pick snapshot; nothing clicked.");
     }
 
     private ImperiumResponse ExecuteCore(ImperiumRequest req, string cmd)
@@ -647,6 +730,18 @@ internal sealed class CommandDispatcher
                         }
                         targetNode = entry.Node;
                         ct.ThrowIfCancellationRequested();
+
+                        // Tier-1 pick binding: a model-picked click may only
+                        // run while a FRESH snapshot still shows the bound id
+                        // with the same role/name in the same window. Any
+                        // drift (element reused for a different label, window
+                        // swapped) fails stale_snapshot — nothing is clicked
+                        // and no semantic invoke happens either.
+                        if (req.PickBindingHwnd.HasValue && req.PickBindingId.HasValue)
+                        {
+                            var stale = VerifyPickBinding(req, win.Hwnd);
+                            if (stale != null) return stale;
+                        }
 
                         if (req.Semantic == true && clicks == 1 && button == "left")
                         {
@@ -1088,6 +1183,82 @@ internal sealed class CommandDispatcher
                 };
             }
 
+            case "pick":
+            {
+                // Reached only via an approved pending (daemon-internal
+                // marker): agent 'pick' requests are Confirm-classified and
+                // stored, never executed directly. Re-run the pick NOW (the
+                // model re-chooses on a fresh snapshot) and dispatch the
+                // ordinary by-id click through this same ExecuteCore — the
+                // click case above re-verifies the snapshot binding before
+                // clicking, and its own policy check still applies.
+                if (req.PendingExecutionMarker != "imperium-daemon-approved")
+                    return Error("pick_not_approved",
+                        "Pick execution requires a physically approved pending; nothing clicked.");
+                var pickResp = HandlePickAsync(req).GetAwaiter().GetResult();
+                if (!pickResp.Ok || pickResp.Data == null
+                    || !pickResp.Data.TryGetValue("local_pick_id", out var pidObj) || pidObj == null)
+                    return pickResp;
+                var pickedId = Convert.ToInt32(pidObj);
+                long? bh = pickResp.Data.TryGetValue("local_binding_hwnd", out var bho) && bho != null
+                    ? Convert.ToInt64(bho) : null;
+                var clickStep = new ImperiumRequest
+                {
+                    Command = "click",
+                    Hwnd = bh ?? req.Hwnd,
+                    App = req.App,
+                    Id = pickedId,
+                    FrameToken = pickResp.FrameToken ?? req.FrameToken,
+                    PickBindingHwnd = bh,
+                    PickBindingId = pickedId,
+                    PickBindingRole = pickResp.Data.TryGetValue("local_binding_role", out var bro) ? bro as string : null,
+                    PickBindingName = pickResp.Data.TryGetValue("local_binding_name", out var bno) ? bno as string : null,
+                    Semantic = req.Semantic,
+                    Animate = req.Animate,
+                    SettleMs = req.SettleMs,
+                    IncludeImage = req.IncludeImage,
+                    ReturnDiff = req.ReturnDiff,
+                    ReturnTree = req.ReturnTree,
+                    OutPath = req.OutPath,
+                    Reason = "pick (local)"
+                };
+                // The approved 'pick' pending approved the INSTRUCTION, not
+                // the element the model happens to choose now. The picked
+                // click is therefore judged on its own label: a destructive
+                // pick must NOT ride the pick approval — it stops here as
+                // confirmation_required (a fresh pending for the click
+                // itself, so the user approves the actual element).
+                EnrichResolvedTargets(clickStep, null, null);
+                var clickVerdict = RiskClassifier.Classify(clickStep);
+                if (clickVerdict.Level != RiskLevel.Safe)
+                {
+                    var denied = new ImperiumResponse
+                    {
+                        Ok = false,
+                        Code = clickVerdict.Level == RiskLevel.Block ? "blocked" : "confirmation_required",
+                        Error = $"Picked click '{clickStep.ResolvedName ?? pickedId.ToString()}' is {clickVerdict.Level.ToString().ToLowerInvariant()} by its own label ({clickVerdict.Reason}); " +
+                                "the pick approval covers the instruction only, not this element. Nothing clicked.",
+                        Message = clickVerdict.Summary,
+                        Data = new Dictionary<string, object?>
+                        {
+                            ["risk_level"] = clickVerdict.Level.ToString().ToLowerInvariant(),
+                            ["risk_reason"] = clickVerdict.Reason,
+                            ["action_summary"] = clickVerdict.Summary,
+                            ["local_pick_id"] = pickedId,
+                            ["local_pick"] = true
+                        }
+                    };
+                    if (pickResp.Data.TryGetValue("local_model", out var lm0)) denied.Data["local_model"] = lm0;
+                    return denied;
+                }
+                var clickResp = ExecuteCore(clickStep, "click");
+                clickResp.Data ??= new Dictionary<string, object?>();
+                clickResp.Data["local_pick_id"] = pickedId;
+                clickResp.Data["local_pick"] = true;
+                if (pickResp.Data.TryGetValue("local_model", out var lm)) clickResp.Data["local_model"] = lm;
+                return clickResp;
+            }
+
             case "voice":
             {
                 var mode = (req.Mode ?? "say").ToLowerInvariant();
@@ -1508,6 +1679,90 @@ internal sealed class CommandDispatcher
             default:
                 return Error("unknown_overlay_mode", $"Unknown overlay mode '{mode}'.");
         }
+    }
+
+    // Tier-1 local pick resolution (daemon side only): snapshot the target
+    // window, offer the compact numbered list to the local model, strictly
+    // parse + validate the id against that snapshot, and hand the id back to
+    // the caller — which re-dispatches it as an ordinary click through the
+    // full gate. This method NEVER clicks. Every failure is honest
+    // (local_model_unavailable / local_model_invalid / invalid_target) and
+    // dispatches nothing: no guessed fallback, ever.
+    private async Task<ImperiumResponse> HandlePickAsync(ImperiumRequest req)
+    {
+        if (string.IsNullOrWhiteSpace(req.Text))
+            return Error("missing_instruction", "Specify 'text' (the instruction, e.g. --instruction \"Save button\"). Nothing clicked.");
+
+        LocalModelConfig config;
+        try { config = LocalModelConfig.Load(); }
+        catch { config = LocalModelConfig.Defaults(); }
+        if (!config.Enabled)
+            return Error("local_model_unavailable",
+                "Tier-1 local model is disabled (imperium local on to enable). Nothing clicked.");
+
+        var win = ResolveWindow(req.Hwnd, req.App);
+        if (win == null)
+            return Error("window_not_found", "No target window found for pick. Nothing clicked.");
+
+        UiaEngine.WindowCache cache;
+        try
+        {
+            (cache, _, _) = _uia.Snapshot(
+                win.Hwnd,
+                maxNodes: req.MaxNodes ?? 250,
+                maxDepth: req.MaxDepth ?? 22,
+                timeoutMs: req.TimeoutMs ?? 2500,
+                forceRefresh: req.ForceRefresh ?? false);
+        }
+        catch (Exception ex)
+        {
+            return Error("invalid_target", $"Snapshot failed for pick ({ex.Message}). Nothing clicked.");
+        }
+
+        var candidates = PickPrompt.ToCandidates(cache.Nodes);
+        if (candidates.Count == 0)
+            return Error("invalid_target", "Snapshot has no elements to pick from. Nothing clicked.");
+
+        // Island: show the pick in progress with the picked label once known.
+        try { _overlay.SetStatus("ACTING", "Picking element (local)"); } catch { }
+
+        ILocalModelTransport transport = PickTransportOverride ?? new LocalModelClient();
+        var result = await LocalPicker.PickAsync(config, req.Text, candidates, transport).ConfigureAwait(false);
+        if (!result.Ok || !result.Id.HasValue)
+            return Error(result.Code ?? "local_model_invalid", result.Error ?? "Local pick failed. Nothing clicked.");
+
+        var node = cache.Nodes.FirstOrDefault(n => n.Id == result.Id.Value);
+        var label = node != null ? IslandText.Describe(new ImperiumRequest
+        {
+            Command = "click", ResolvedName = node.Name, ResolvedAutomationId = node.AutomationId
+        }) : "a button";
+        try { _overlay.SetStatus("ACTING", label.Replace("Clicking", "Picking") + " (local)"); } catch { }
+
+        // Snapshot binding: remember the exact identity (window + sanitized
+        // role/name) the model picked. The click may only run when a FRESH
+        // snapshot still shows that id with the same role/name — see
+        // VerifyPickBindingBeforeClick, enforced on the execution path.
+        var picked = PickPrompt.ToCandidate(node!);
+        var binding = PickPrompt.Bind(win.Hwnd, picked);
+
+        return new ImperiumResponse
+        {
+            Ok = true,
+            Window = win,
+            FrameToken = cache.FrameToken,
+            Message = $"Local model picked id {result.Id.Value} ({label}). Dispatching click through the gate.",
+            Data = new Dictionary<string, object?>
+            {
+                ["local_pick_id"] = result.Id.Value,
+                ["local_pick"] = true,
+                ["local_model"] = config.Model,
+                ["local_base_url"] = config.NormalizedBaseUrl,
+                ["local_label"] = node?.Name,
+                ["local_binding_hwnd"] = binding.Hwnd,
+                ["local_binding_role"] = binding.Role,
+                ["local_binding_name"] = binding.Name
+            }
+        };
     }
 
     private ImperiumResponse HandlePolicy(ImperiumRequest req)

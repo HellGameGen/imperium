@@ -305,6 +305,13 @@ internal static class McpServer
             text = Str("Text to speak for say mode"),
             timeout_ms = Int("Listen timeout in ms")
         }),
+        Tool("imperium_pick", "Tier-1 local element picker: the on-device LFM3-1.7B model (separate llama-server, disabled by default — enable with `imperium local on`) chooses which snapshot element matches the instruction, then the daemon clicks it through the SAME risk gate + physical-confirmation overlay as a normal click (a destructive label still needs physical approval). The model must answer {\"id\": N} or {\"id\": null} when nothing matches; a fresh-snapshot binding re-check runs before the click. If the model is down/timeout/invalid, finds no match (no_match), picks an id outside the snapshot (invalid_target), or the snapshot went stale (stale_snapshot), returns an honest error code and clicks NOTHING — never a guessed fallback.", new
+        {
+            text = Str("Instruction describing the element to click, e.g. 'Save button'"),
+            hwnd = Int("Target window handle"),
+            app = Str("Process name or title substring"),
+            max_nodes = Int("Maximum UI nodes offered to the model (default 250)")
+        }, ["text"]),
         Tool("imperium_pending_status", "Query a stored Confirm action by pending_id (status lookup only; cannot approve). Omit pending_id for the currently active pending.", new { pending_id = Str("Pending ID returned by a confirmation_required response") }),
         Tool("imperium_stop", "Emergency kill-switch: immediately cancel active actions and release held inputs. NOTE: there is deliberately NO imperium_resume tool — resume is a physical user action via the tray menu only; agent resume requests are Blocked.", new { reason = Str("Optional reason") })
     ];
