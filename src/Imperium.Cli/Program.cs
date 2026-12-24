@@ -40,9 +40,11 @@ internal static class Program
             if (resp.Data.TryGetValue("working_set_mb", out var mb) && mb != null)
             {
                 Console.WriteLine(DaemonMemoryBudget.Describe(
-                    resp.Data.TryGetValue("working_set_bytes", out var wb) && wb is long lwb
+                    resp.Data.TryGetValue("working_set_bytes", out var wb) && wb is System.Text.Json.JsonElement je && je.TryGetInt64(out var lwb)
                         ? lwb
-                        : (long)(Convert.ToDouble(mb, System.Globalization.CultureInfo.InvariantCulture) * 1048576)));
+                        : mb is System.Text.Json.JsonElement jmb && jmb.TryGetDouble(out var dmb)
+                            ? (long)(dmb * 1048576)
+                            : 0));
                 if (resp.Data.TryGetValue("memory_warning", out var warn) && warn is string ws)
                     Console.WriteLine(ws);
             }
