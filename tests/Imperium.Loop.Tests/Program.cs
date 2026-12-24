@@ -43,7 +43,9 @@ internal static class Program
             RunConfirmationPendingTests();
             RunExternalReviewTests();
             RunPureMatchingTests();
+            RunDeepSeekReviewTests();
             RunIslandTests();
+            RunUxGateFixTests();
         }
         finally
         {
@@ -477,10 +479,17 @@ internal static class Program
             $"ok={resp.Ok} code={resp.Code} pending={resp.PendingId} status={resp.PendingStatus} clicks={btn.Count}");
         string pid = resp.PendingId ?? string.Empty;
 
-        // Freeze: Safe commands and a second Confirm are refused while pending.
-        var frozen = Send(new ImperiumRequest { Command = "apps" });
-        Check(!frozen.Ok && frozen.Code == "pending_active",
-            "confirm: Safe 'apps' frozen while pending", $"ok={frozen.Ok} code={frozen.Code}");
+        // UX fix: read-only commands RUN while pending; writes freeze.
+        var readWhilePending = Send(new ImperiumRequest { Command = "apps" });
+        Check(readWhilePending.Ok,
+            "confirm: read-only 'apps' runs while pending (UX fix)", $"ok={readWhilePending.Ok} code={readWhilePending.Code}");
+        var snapWhilePending = Send(new ImperiumRequest { Command = "snapshot", Hwnd = hwnd });
+        Check(snapWhilePending.Ok,
+            "confirm: read-only 'snapshot' runs while pending (UX fix)", $"ok={snapWhilePending.Ok} code={snapWhilePending.Code}");
+        // A Safe WRITE while pending is still frozen (pending_active).
+        var writeWhilePending = Send(new ImperiumRequest { Command = "click", Hwnd = hwnd, Name = "StopClickBtn", Role = "Button", Semantic = true });
+        Check(!writeWhilePending.Ok && writeWhilePending.Code == "pending_active",
+            "confirm: Safe write click frozen while pending (still fail-closed)", $"ok={writeWhilePending.Ok} code={writeWhilePending.Code}");
         var busy = Send(new ImperiumRequest { Command = "click", Hwnd = hwnd, Name = "DeleteBtn", Role = "Button" });
         Check(!busy.Ok && busy.Code == "busy" && btn.Count == before,
             "confirm: second Confirm is busy while pending", $"ok={busy.Ok} code={busy.Code} clicks={btn.Count}");
@@ -542,6 +551,35 @@ internal static class Program
         Check(stopResp.Ok && st3.Ok && st3.PendingStatus == "cancelled" && btn.Count == before + 1,
             "confirm: stop while pending cancels it, zero extra clicks",
             $"stopOk={stopResp.Ok} status={st3.PendingStatus} clicks={btn.Count}");
+
+        // --- UX fix: cancel_pending (own only, no physical approval) ---
+        // Owned pending: other agent refused, owner cancels (zero clicks,
+        // gate reopens, approve-after-cancel still refused).
+        var respOwn = Send(new ImperiumRequest
+        {
+            Command = "click", Hwnd = hwnd, Name = "DeleteBtn", Role = "Button", Semantic = true, AgentId = "agent-A"
+        });
+        string pidOwn = respOwn.PendingId ?? string.Empty;
+        int clicksOwnBefore = btn.Count;
+        var otherCancel = Send(new ImperiumRequest { Command = "cancel_pending", PendingId = pidOwn, AgentId = "agent-B" });
+        Check(!otherCancel.Ok && otherCancel.Code == "not_owner" && btn.Count == clicksOwnBefore,
+            "UX cancel: other agent cancel_pending refused (not_owner), zero clicks",
+            $"ok={otherCancel.Ok} code={otherCancel.Code} clicks={btn.Count}");
+        var ownCancel = Send(new ImperiumRequest { Command = "cancel_pending", PendingId = pidOwn, AgentId = "agent-A" });
+        var stOwn = Send(new ImperiumRequest { Command = "pending_status", PendingId = pidOwn });
+        Check(ownCancel.Ok && ownCancel.Code == "cancelled" && stOwn.PendingStatus == "cancelled" && btn.Count == clicksOwnBefore,
+            "UX cancel: owner cancel_pending cancels own pending without physical approval, zero clicks",
+            $"ok={ownCancel.Ok} code={ownCancel.Code} status={stOwn.PendingStatus} clicks={btn.Count}");
+        Thread.Sleep(1100);
+        var approveAfterCancel = _dispatcher.ApproveAndExecuteAsync(pidOwn).GetAwaiter().GetResult();
+        Check(approveAfterCancel != null && !approveAfterCancel.Ok && btn.Count == clicksOwnBefore,
+            "UX cancel: approve after owner-cancel still refused (cancel never approves)",
+            $"code={approveAfterCancel?.Code} clicks={btn.Count}");
+        // Unknown id cancel is an honest refusal, executes nothing.
+        var unknownCancel = Send(new ImperiumRequest { Command = "cancel_pending", PendingId = "pend-does-not-exist-xyz" });
+        Check(!unknownCancel.Ok && unknownCancel.Code == "pending_not_found",
+            "UX cancel: unknown pending_id cancel refused (pending_not_found)",
+            $"ok={unknownCancel.Ok} code={unknownCancel.Code}");
     }
 
     // External review findings 1, 2, 5, 6, 7, 9, 10, 11 at the dispatcher /
@@ -577,11 +615,11 @@ internal static class Program
         }
 
         // --- F2: coordinate click with a declarative safe label still Confirm.
-        var okBtn = _window.AddCounterButton("OKBtn");
+        var okBtn = _window.AddCounterButton("CancelBtn");
         int okBefore = okBtn.Count;
-        var coord = Send(new ImperiumRequest { Command = "click", Hwnd = hwnd, X = 200, Y = 200, Name = "OKBtn", Role = "Button" });
+        var coord = Send(new ImperiumRequest { Command = "click", Hwnd = hwnd, X = 200, Y = 200, Name = "CancelBtn", Role = "Button" });
         Check(!coord.Ok && coord.Code == "confirmation_required" && okBtn.Count == okBefore,
-            "F2: coordinate click + name=OKBtn -> confirmation_required, zero clicks everywhere",
+            "F2: coordinate click + name=CancelBtn -> confirmation_required, zero clicks everywhere",
             $"ok={coord.Ok} code={coord.Code} clicks={okBtn.Count} (before={okBefore})");
         if (!string.IsNullOrWhiteSpace(coord.PendingId))
         {
@@ -589,7 +627,7 @@ internal static class Program
             _overlayForTestHide?.HideConfirmation();
         }
 
-        // --- F5: batch per-step gate. Step 1 (Safe click on OKBtn) runs;
+        // --- F5: batch per-step gate. Step 1 (Safe click on CancelBtn) runs;
         // step 2 targets a stale id (never in cache) -> targeted type with
         // an unverified destination Confirms at the per-step gate, so the
         // batch halts fail-closed BEFORE executing step 2 and step 3 never
@@ -608,7 +646,7 @@ internal static class Program
             Command = "batch", Hwnd = hwnd,
             Steps = new List<ImperiumRequest>
             {
-                new() { Command = "click", Name = "OKBtn", Role = "Button", Semantic = true },
+                new() { Command = "click", Name = "CancelBtn", Role = "Button", Semantic = true },
                 new() { Command = "type", Id = 987654, Text = "should-not-type" },
                 new() { Command = "click", Name = "Step3Btn", Role = "Button", Semantic = true }
             }
@@ -904,6 +942,137 @@ internal static class Program
             $"wait={parsed?.WaitTargetMs} expectName={parsed?.Expect?.Name} gone={parsed?.Expect?.Gone} timeout={parsed?.Expect?.TimeoutMs}");
     }
 
+    // === Adversarial DeepSeek review, findings 1-8 (dispatcher / UIA level,
+    // Windows-desktop only — compile-checked with EnableWindowsTargeting on
+    // Linux CI; the pure classifier/policy halves are covered in
+    // Imperium.Risk.Tests / Imperium.Linux.Tests on every platform). ===
+    private static void RunDeepSeekReviewTests()
+    {
+        _policy.Resume();
+        long hwnd = _window.Hwnd;
+
+        // --- DS-1: targeted paste is judged by the FOCUSED element, not the
+        // declared target. Focus the password box, then paste with a declared
+        // harmless target (Name="Username"): must Confirm, nothing pasted. ---
+        var pwBoxDS = _window.AddTextBox("DsPasswordBox");
+        _window.Invoke(() => { pwBoxDS.Text = "orig"; pwBoxDS.Focus(); });
+        Thread.Sleep(120);
+        var userBoxDS = _window.AddTextBox("DsUserBox");
+        var pasteDS = Send(new ImperiumRequest
+        {
+            Command = "paste", Hwnd = hwnd, Name = "DsUserBox", Text = "SECRET-PASTE-NOT-LANDED"
+        });
+        Check(!pasteDS.Ok && pasteDS.Code == "confirmation_required"
+              && _window.ReadText(pwBoxDS) == "orig" && _window.ReadText(userBoxDS) == "",
+            "DS-1: targeted paste judged by focused password element -> confirmation_required, nothing pasted",
+            $"ok={pasteDS.Ok} code={pasteDS.Code} pwText={_window.ReadText(pwBoxDS)} userText={_window.ReadText(userBoxDS)}");
+        if (!string.IsNullOrWhiteSpace(pasteDS.PendingId))
+        {
+            _dispatcher.PendingStore.TryReject(pasteDS.PendingId, DateTimeOffset.UtcNow, "test_cleanup");
+            _overlayForTestHide?.HideConfirmation();
+        }
+
+        // --- DS-3: by-id click with agent-supplied harmless name/role but a
+        // UIA-resolved DANGEROUS element -> Confirm (only resolved facts
+        // prove safety). Resolve the real id of the Delete button via a
+        // snapshot, then click by id with Name="OK" Role="Button". ---
+        var delBtnDS = _window.AddCounterButton("DsDeleteBtn");
+        int delBeforeDS = delBtnDS.Count;
+        var snapDS = Send(new ImperiumRequest { Command = "snapshot", Hwnd = hwnd, ReturnTree = true });
+        var delId = snapDS.Tree?.FirstOrDefault(n => n.Name == "DsDeleteBtn")?.Id;
+        var ds3 = delId.HasValue
+            ? Send(new ImperiumRequest
+            {
+                Command = "click", Hwnd = hwnd, Id = delId.Value, Name = "OK", Role = "Button", Semantic = true
+            })
+            : null;
+        Check(ds3 != null && !ds3.Ok && ds3.Code == "confirmation_required" && delBtnDS.Count == delBeforeDS,
+            "DS-3: by-id click agent-declared OK but UIA-resolved Delete -> confirmation_required, zero clicks",
+            ds3 == null ? "no snapshot id" : $"ok={ds3.Ok} code={ds3.Code} clicks={delBtnDS.Count} (before={delBeforeDS})");
+        if (ds3 != null && !string.IsNullOrWhiteSpace(ds3.PendingId))
+        {
+            _dispatcher.PendingStore.TryReject(ds3.PendingId, DateTimeOffset.UtcNow, "test_cleanup");
+            _overlayForTestHide?.HideConfirmation();
+        }
+
+        // --- DS-4: OK / Save / Confirm resolved labels are Confirm now. ---
+        var okBtnDS = _window.AddCounterButton("DsOkBtn");
+        int okBeforeDS = okBtnDS.Count;
+        var okDS = Send(new ImperiumRequest
+        {
+            Command = "click", Hwnd = hwnd, Name = "DsOkBtn", Role = "Button", Semantic = true
+        });
+        Check(!okDS.Ok && okDS.Code == "confirmation_required" && okBtnDS.Count == okBeforeDS,
+            "DS-4: click resolved 'DsOkBtn' (OK word) -> confirmation_required, zero clicks",
+            $"ok={okDS.Ok} code={okDS.Code} clicks={okBtnDS.Count} (before={okBeforeDS})");
+        if (!string.IsNullOrWhiteSpace(okDS.PendingId))
+        {
+            _dispatcher.PendingStore.TryReject(okDS.PendingId, DateTimeOffset.UtcNow, "test_cleanup");
+            _overlayForTestHide?.HideConfirmation();
+        }
+        var saveBtnDS = _window.AddCounterButton("DsSaveBtn");
+        int saveBeforeDS = saveBtnDS.Count;
+        var saveDS = Send(new ImperiumRequest
+        {
+            Command = "click", Hwnd = hwnd, Name = "DsSaveBtn", Role = "Button", Semantic = true
+        });
+        Check(!saveDS.Ok && saveDS.Code == "confirmation_required" && saveBtnDS.Count == saveBeforeDS,
+            "DS-4: click resolved 'DsSaveBtn' (Save word) -> confirmation_required, zero clicks",
+            $"ok={saveDS.Ok} code={saveDS.Code} clicks={saveBtnDS.Count} (before={saveBeforeDS})");
+        if (!string.IsNullOrWhiteSpace(saveDS.PendingId))
+        {
+            _dispatcher.PendingStore.TryReject(saveDS.PendingId, DateTimeOffset.UtcNow, "test_cleanup");
+            _overlayForTestHide?.HideConfirmation();
+        }
+
+        // --- DS-5: a FAKE hwnd never validates for policy paths
+        // (focus/window_state/resize): window_not_found, nothing happens. ---
+        var ds5Focus = Send(new ImperiumRequest { Command = "focus", Hwnd = 999999999L });
+        var ds5State = Send(new ImperiumRequest { Command = "window_state", Hwnd = 999999999L, State = "minimize" });
+        var ds5Resize = Send(new ImperiumRequest { Command = "resize", Hwnd = 999999999L, Width = 100, Height = 100 });
+        Check(!ds5Focus.Ok && ds5Focus.Code == "window_not_found"
+              && !ds5State.Ok && ds5State.Code == "window_not_found"
+              && !ds5Resize.Ok && ds5Resize.Code == "window_not_found",
+            "DS-5: fake hwnd focus/window_state/resize -> window_not_found (no policy laundering)",
+            $"focus={ds5Focus.Code} state={ds5State.Code} resize={ds5Resize.Code}");
+
+        // --- DS-8: nested batch baselines bind to step identity. A batch
+        // [apps, batch[click DeleteBtn]] is Confirm at creation (the nested
+        // Delete); approving executes it at the approved identity level —
+        // and a MUTATED sub-step (Delete -> another label) has a different
+        // identity... verified at the pure level in Risk tests; here the
+        // dispatcher level: the approved nested batch still runs its
+        // approved step exactly once. ---
+        var nestedDelDS = _window.AddCounterButton("DsNestedDeleteBtn");
+        int ndBeforeDS = nestedDelDS.Count;
+        var batchDS = Send(new ImperiumRequest
+        {
+            Command = "batch", Hwnd = hwnd,
+            Steps = new List<ImperiumRequest>
+            {
+                new() { Command = "apps" },
+                new()
+                {
+                    Command = "batch",
+                    Steps = new List<ImperiumRequest>
+                    {
+                        new() { Command = "click", Name = "DsNestedDeleteBtn", Role = "Button", Semantic = true }
+                    }
+                }
+            }
+        });
+        bool ds8 = batchDS.Code == "confirmation_required" && nestedDelDS.Count == ndBeforeDS;
+        if (!string.IsNullOrWhiteSpace(batchDS.PendingId))
+        {
+            Thread.Sleep(1100);
+            var execDS = _dispatcher.ApproveAndExecuteAsync(batchDS.PendingId!).GetAwaiter().GetResult();
+            ds8 = ds8 && execDS != null && execDS.Ok && nestedDelDS.Count == ndBeforeDS + 1;
+        }
+        Check(ds8,
+            "DS-8: approved nested batch runs its identity-approved Delete step exactly once (no pending_active, no index confusion)",
+            $"initial={batchDS.Code} clicks={nestedDelDS.Count} (before={ndBeforeDS})");
+    }
+
     // Dynamic Island: hook-level gestures (pure HandleEvent logic with
     // synthetic coords, same pattern as the F6 checks above), the overlay
     // ring/state surface, and idle-cache release. The real WH_MOUSE_LL +
@@ -987,6 +1156,97 @@ internal static class Program
             _overlayForTestHide?.HideConfirmation();
             _policy.Resume();
         }
+    }
+
+    // === UX gate fix (Gmail demo): dialog-safe close at the dispatcher
+    // level (UIA container facts are daemon-filled by EnrichResolvedTargets
+    // via UiaEngine.ContainerContext; a WinForms child Panel with a dialog
+    // class is NOT available in this harness, so the dispatcher-level check
+    // proves the FAIL-CLOSED half: a main-window "Save & close" button with
+    // no dialog ancestor stays confirmation_required with zero clicks.
+    // The Safe half (true dialog ancestor) is covered purely in
+    // Imperium.Risk.Tests with daemon facts, plus the ContainerContext
+    // ancestor walk here on a nested-panel button. Edit chords and the
+    // panel countdown are pure and checked here too. ===
+    private static void RunUxGateFixTests()
+    {
+        _policy.Resume();
+        long hwnd = _window.Hwnd;
+
+        // A button NAMED "Save & close" on the MAIN test window (no dialog
+        // ancestor): must stay Confirm + zero clicks (fail-closed).
+        var saveCloseBtn = _window.AddCounterButton("Save & close");
+        int scBefore = saveCloseBtn.Count;
+        var scResp = Send(new ImperiumRequest
+        {
+            Command = "click", Hwnd = hwnd, Name = "Save & close", Role = "Button", Semantic = true
+        });
+        Check(!scResp.Ok && scResp.Code == "confirmation_required" && saveCloseBtn.Count == scBefore,
+            "UX dialog: main-window 'Save & close' stays confirmation_required, zero clicks (fail-closed)",
+            $"ok={scResp.Ok} code={scResp.Code} clicks={saveCloseBtn.Count} (before={scBefore})");
+        if (!string.IsNullOrWhiteSpace(scResp.PendingId))
+        {
+            _dispatcher.PendingStore.TryReject(scResp.PendingId, DateTimeOffset.UtcNow, "test_cleanup");
+            _overlayForTestHide?.HideConfirmation();
+        }
+
+        // A "Discard" button on the main window: same fail-closed shape.
+        var discardBtn = _window.AddCounterButton("Discard");
+        int dBefore = discardBtn.Count;
+        var dResp = Send(new ImperiumRequest
+        {
+            Command = "click", Hwnd = hwnd, Name = "Discard", Role = "Button", Semantic = true
+        });
+        Check(!dResp.Ok && dResp.Code == "confirmation_required" && discardBtn.Count == dBefore,
+            "UX dialog: main-window 'Discard' stays confirmation_required, zero clicks (fail-closed)",
+            $"ok={dResp.Ok} code={dResp.Code} clicks={discardBtn.Count} (before={dBefore})");
+        if (!string.IsNullOrWhiteSpace(dResp.PendingId))
+        {
+            _dispatcher.PendingStore.TryReject(dResp.PendingId, DateTimeOffset.UtcNow, "test_cleanup");
+            _overlayForTestHide?.HideConfirmation();
+        }
+
+        // Edit chords execute as Safe (no pending created): ctrl+a in a
+        // text box selects all (observable), ctrl+w/ctrl+c/v/x/z pass the
+        // gate without confirmation_required.
+        var chordBox = _window.AddTextBox("UxChordBox");
+        _window.Invoke(() => { chordBox.Text = "hello"; chordBox.Focus(); chordBox.SelectAll(); });
+        foreach (var k in new[] { "ctrl+a", "ctrl+c", "ctrl+v", "ctrl+x", "ctrl+z", "ctrl+w" })
+        {
+            var kr = Send(new ImperiumRequest { Command = "key", Hwnd = hwnd, Keys = k });
+            Check(kr.Ok && kr.Code != "confirmation_required",
+                $"UX keys: '{k}' executes without confirmation (Safe)",
+                $"ok={kr.Ok} code={kr.Code} err={kr.Error}");
+        }
+        // Ctrl+S stays gated (stored pending, nothing saved):
+        var csResp = Send(new ImperiumRequest { Command = "key", Hwnd = hwnd, Keys = "ctrl+s" });
+        Check(!csResp.Ok && csResp.Code == "confirmation_required",
+            "UX keys: ctrl+s still confirmation_required (gated)",
+            $"ok={csResp.Ok} code={csResp.Code}");
+        if (!string.IsNullOrWhiteSpace(csResp.PendingId))
+        {
+            _dispatcher.PendingStore.TryReject(csResp.PendingId, DateTimeOffset.UtcNow, "test_cleanup");
+            _overlayForTestHide?.HideConfirmation();
+        }
+
+        // Panel countdown pure math (render text source):
+        Check(ConfirmCountdown.RemainingSeconds(30000, 0) == 30
+              && ConfirmCountdown.RemainingSeconds(30000, 29999) == 1
+              && ConfirmCountdown.RemainingSeconds(30000, 30000) == 0
+              && ConfirmCountdown.Describe(30).Contains("30")
+              && ConfirmCountdown.ApproveWaitSeconds(1000, 0) == 1
+              && ConfirmCountdown.ApproveWaitSeconds(1000, 1000) == 0,
+            "UX countdown: panel expiry/approve countdown math (ceil seconds)", "");
+
+        // ContainerContext pure half: dialog class-name test (the ancestor
+        // walk itself needs live UIA; class/role matching is pure).
+        Check(UiaEngine.IsDialogClassName("#32770")
+              && UiaEngine.IsDialogClassName("WindowsForms10.DialogWindow.app.0.1a2b3")
+              && !UiaEngine.IsDialogClassName("WindowsForms10.Window.8.app.0.1a2b3")
+              && !UiaEngine.IsDialogClassName(null)
+              && !UiaEngine.IsDialogClassName(""),
+            "UX dialog: UIA dialog class-name detection (pure)", "");
+        _policy.Resume();
     }
 
     private static ImperiumResponse Send(ImperiumRequest req)

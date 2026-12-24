@@ -12,6 +12,13 @@ internal sealed class AtSpiElementData
 {
     public required string BusName { get; init; }
     public required string ObjectPath { get; init; }
+    /// <summary>Name of the application root this element was snapshotted
+    /// under (the depth-0 application element's Name), when known. The
+    /// Linux policy gate judges the element's APPLICATION by this — the
+    /// real process identity from the bus, never an agent-declared field
+    /// and never the raw bus name (which is unique per connection, not a
+    /// process name).</summary>
+    public string? ApplicationName { get; init; }
     public string Name { get; init; } = string.Empty;
     /// <summary>AT-SPI role name as returned by the Accessible.GetRoleName method (out s), e.g. "push button", "password text".</summary>
     public string RoleName { get; init; } = string.Empty;
@@ -159,6 +166,34 @@ internal static class AtSpiMapper
         req.ResolvedAutomationId = string.Empty;
         req.ResolvedIsPassword = IsPassword(el);
         req.ResolvedIsInput = IsInput(el);
+    }
+
+    /// <summary>
+    /// Dialog context for a resolved AT-SPI element (dialog-safe close
+    /// gate, Linux half): true only when the element's own AT-SPI role is
+    /// "dialog" (role enum 16 / role name "dialog") AND it is not the
+    /// application root (Depth &gt; 0) — i.e. a dialog pane BELOW the main
+    /// application window. AT-SPI snapshots here carry no parent chain, so
+    /// the dispatcher passes the full snapshot list and this helper scans
+    /// for a dialog ancestor by tree structure: an element is in-dialog
+    /// when a dialog-role element at a shallower depth encloses it in the
+    /// breadth-first walk order is NOT reliably knowable — therefore the
+    /// fail-closed rule is: only the dialog-role element ITSELF (Depth&gt;0)
+    /// proves InDialog; its children stay unknown (null) and Confirm.
+    /// Windows has the UIA ancestor walk; Linux must not guess.
+    /// Returns (IsInDialog, IsTopLevelWindow, ContainerRole, ContainerName).
+    /// </summary>
+    public static (bool? IsInDialog, bool? IsTopLevelWindow, string? Role, string? Name)
+        ContainerContextFor(AtSpiElementData el)
+    {
+        bool isDialogRole = el.Role == 16
+            || (el.RoleName ?? string.Empty).Trim().Equals("dialog", StringComparison.OrdinalIgnoreCase);
+        if (isDialogRole && el.Depth > 0)
+            return (true, false, ToUiRole(el), el.Name);
+        if (el.Depth == 0)
+            return (false, true, ToUiRole(el), el.Name);
+        // Unknown container: fail-closed (nulls -> Confirm at the gate).
+        return (null, null, null, null);
     }
 
     /// <summary>

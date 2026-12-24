@@ -313,6 +313,7 @@ internal static class McpServer
             max_nodes = Int("Maximum UI nodes offered to the model (default 250)")
         }, ["text"]),
         Tool("imperium_pending_status", "Query a stored Confirm action by pending_id (status lookup only; cannot approve). Omit pending_id for the currently active pending.", new { pending_id = Str("Pending ID returned by a confirmation_required response") }),
+        Tool("imperium_cancel_pending", "Cancel YOUR OWN stored pending by pending_id (abandons the action; executes NOTHING — approve stays physical-only). Requires the pending_id from your confirmation_required reply and, when the pending recorded an agent_id, the same agent_id; another agent's pending returns code=not_owner. Omit pending_id only to cancel the active pending you own.", new { pending_id = Str("Pending ID returned by a confirmation_required response"), agent_id = Str("Your agent_id (must match the one recorded at pending creation; required when the pending has an owner)") }),
         Tool("imperium_stop", "Emergency kill-switch: immediately cancel active actions and release held inputs. NOTE: there is deliberately NO imperium_resume tool — resume is a physical user action via the tray menu only; agent resume requests are Blocked.", new { reason = Str("Optional reason") })
     ];
 

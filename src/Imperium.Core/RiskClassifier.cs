@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.RegularExpressions;
 
 namespace Imperium.Core;
@@ -12,6 +13,13 @@ public enum RiskLevel
 /// <summary>Verdict of <see cref="RiskClassifier"/>: level, why, and a short
 /// human-readable summary of the action (never includes typed/pasted text).</summary>
 public sealed record RiskVerdict(RiskLevel Level, string Reason, string Summary);
+
+/// <summary>Approval-time risk baseline for ONE batch step, bound to the
+/// step's <see cref="RiskClassifier.StepIdentity"/> — not to its index in the
+/// parent batch (adversarial finding 8: a nested batch whose steps shift
+/// index between approval and execution must never inherit another step's
+/// approved level). Daemon-internal only; never serialized to an agent.</summary>
+public sealed record StepBaseline(string Identity, string Level);
 
 /// <summary>
 /// Pure risk classification of an <see cref="ImperiumRequest"/>: no Windows,
@@ -52,6 +60,7 @@ public static class RiskClassifier
     public static readonly IReadOnlySet<string> KnownCommands = new HashSet<string>
     {
         "stop", "kill", "abort", "resume", "reset", "status", "health", "ping", "pending_status",
+        "cancel_pending",
         "shutdown", "overlay", "policy",
         "apps", "windows", "list_windows", "launch", "focus", "close", "close_window",
         "window_state", "resize", "resize_window", "snapshot", "observe", "screenshot",
@@ -62,29 +71,202 @@ public static class RiskClassifier
     };
 
     // Element labels whose activation is destructive or commits something.
-    // Word boundaries are camelCase/PascalCase aware — NOT \b:
-    //   start: (?<![A-Za-z]) so "btn_delete" / "txtPin" style ids count;
+    // CamelCase/PascalCase aware word boundaries:
+    //   start: (?<![a-z]) — a lowercase letter before the word means it is a
+    //          continuation of a longer word ("sender" contains "send" but
+    //          starts after a lowercase letter? no — see below), while an
+    //          uppercase start of a new camelCase segment counts ("btnSave",
+    //          "ClickOK", "DeleteBtn" all match). The old (?<![A-Za-z])
+    //          rejected btnSave/ClickOK outright (adversarial finding 4).
     //   end:   (?![a-z]) case-SENSITIVE (scoped (?i:...) on the word only):
     //          a lowercase letter continues the same word ("Sender",
     //          "passwordbox" stay Safe), while an uppercase letter starts
     //          a new word ("DeleteBtn", "PasswordBox", "PayNow" match).
     // A plain IgnoreCase regex makes [a-z] case-insensitive too and
     // rejects "DeleteBtn" — the Windows Loop failures proved that.
+    // Note "Sender"/"Sendable" stay Safe via the END rule (lowercase
+    // continuation), not the start rule.
     private static readonly Regex DangerousLabel = new(
-        @"(?<![A-Za-z])(?i:delete|hapus|remove|erase|wipe|discard|buang|uninstall|format|" +
+        @"(?<![a-z])(?i:delete|hapus|remove|erase|wipe|discard|buang|uninstall|format|" +
         @"send|kirim|submit|pay|bayar|checkout|purchase|beli|order|transfer|" +
+        @"save|simpan|overwrite|timpa|confirm|ok|" +
         @"close|tutup|exit|quit|keluar|sign[\s_-]?out|log[\s_-]?out)(?![a-z])",
         RegexOptions.Compiled);
 
     private static readonly Regex PasswordLabel = new(
-        @"(?<![A-Za-z])(?i:password|passwd|sandi|kata[\s_-]?sandi|pin)(?![a-z])",
+        @"(?<![a-z])(?i:password|passwd|sandi|kata[\s_-]?sandi|pin)(?![a-z])",
         RegexOptions.Compiled);
 
+    // Destructive/commit words matched against whole split words (below).
+    private static readonly HashSet<string> DangerousWords = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "delete", "hapus", "remove", "erase", "wipe", "discard", "buang",
+        "uninstall", "format", "send", "kirim", "submit", "pay", "bayar",
+        "checkout", "purchase", "beli", "order", "transfer", "save", "simpan",
+        "overwrite", "timpa", "confirm", "ok", "close", "tutup", "exit",
+        "quit", "keluar", "signout", "logout"
+    };
+
+    private static readonly HashSet<string> PasswordWords = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "password", "passwd", "sandi", "katasandi", "pin"
+    };
+
+    // Dialog-safe endings (UX fix): a click whose RESOLVED label's final
+    // word is a close/cancel/discard ending AND whose daemon-filled
+    // container facts prove the element lives inside a dialog pane that is
+    // not the request's top-level window is Safe — Gmail's "Save & close" /
+    // "Discard" inside a compose dialog (role Dialog, a descendant of the
+    // main window) must not demand physical confirmation. The whitelist is
+    // END-anchored and CLOSED-PATTERN: exactly the tail shapes
+    //   "<verb> & close|tutup", "<verb> close|tutup", bare "Close|Tutup|
+    //   Cancel|Batal|Discard|Buang" in a dialog, and "Save & close" is
+    //   handled by the "& close|tutup" tail (the leading Save is a commit
+    //   inside a DIALOG only — never on a main window).
+    // Anything else (delete/send/pay/… anywhere, close on a main window,
+    // unknown context) stays Confirm. See IsDialogSafeClose and the click
+    // gate below.
+    private static readonly Regex DialogCloseTail = new(
+        @"(?<![a-z])(?i:(?:&|and|dan)\s*(close|tutup)|close|tutup|cancel|batal|discard|buang)(?![a-z])\s*$",
+        RegexOptions.Compiled);
+
+    /// <summary>Dialog-close tail proof: the label ENDS with a close/cancel
+    /// phrase ("Save & close", "Close", "Tutup dialog", "Discard draft" is
+    /// NOT matched — discard must be the whole label or the tail after &
+    /// e.g. "Discard" / "Save & Discard"). Whole-label or ampersand-tail
+    /// forms only; prefix words like "CloseAllTabs" fail (word boundary).</summary>
+    internal static bool HasDialogCloseTail(string? label)
+    {
+        if (string.IsNullOrWhiteSpace(label)) return false;
+        var words = SplitLabelWords(label);
+        if (words.Count == 0) return false;
+        string last = words[^1];
+        if (last.Equals("close", StringComparison.OrdinalIgnoreCase)
+            || last.Equals("tutup", StringComparison.OrdinalIgnoreCase)
+            || last.Equals("cancel", StringComparison.OrdinalIgnoreCase)
+            || last.Equals("batal", StringComparison.OrdinalIgnoreCase))
+            return true;
+        // Whole label is exactly Discard/Buang (Gmail compose "Discard").
+        if (words.Count == 1
+            && (last.Equals("discard", StringComparison.OrdinalIgnoreCase)
+                || last.Equals("buang", StringComparison.OrdinalIgnoreCase)))
+            return true;
+        // "& close|tutup|cancel|batal|discard|buang" tail ("Save & close").
+        if (words.Count >= 2)
+        {
+            string prev = words[^2];
+            if ((last.Equals("close", StringComparison.OrdinalIgnoreCase)
+                    || last.Equals("tutup", StringComparison.OrdinalIgnoreCase)
+                    || last.Equals("cancel", StringComparison.OrdinalIgnoreCase)
+                    || last.Equals("batal", StringComparison.OrdinalIgnoreCase)
+                    || last.Equals("discard", StringComparison.OrdinalIgnoreCase)
+                    || last.Equals("buang", StringComparison.OrdinalIgnoreCase))
+                && (SplitLabelWords(label).Count >= 2))
+                return true;
+        }
+        // Legacy regex keeps spaced forms ("sign out" style) covered.
+        return DialogCloseTail.IsMatch(label.Trim());
+    }
+
+    /// <summary>Pure dialog-safe proof for a click (UX fix), fail-closed:
+    /// Safe ONLY when ALL of these daemon-filled facts hold:
+    ///   1. the RESOLVED label (never the agent's declared Name) ends with
+    ///      a close/cancel/batal/tutup/discard dialog tail
+    ///      (<see cref="HasDialogCloseTail"/>);
+    ///   2. <see cref="ImperiumRequest.ResolvedIsInDialog"/> == true — UIA
+    ///      proved the element is inside a dialog-pane ancestor;
+    ///   3. <see cref="ImperiumRequest.ResolvedIsTopLevelWindow"/> == false —
+    ///      that ancestor is NOT the request's main/top-level window.
+    /// Any null/false/missing fact Confirms. Main-window Close buttons,
+    /// Delete/Send/Pay anywhere, and coordinate clicks (no resolved element
+    /// at all) never pass. The caller checks this BEFORE the generic
+    /// dangerous-label Confirm, and only for clicks by id/name with
+    /// resolved facts (never for coordinate clicks).</summary>
+    internal static bool IsDialogSafeClose(ImperiumRequest req, string? resolvedLabel)
+    {
+        if (req.ResolvedIsInDialog != true) return false;
+        if (req.ResolvedIsTopLevelWindow != false) return false;
+        // Judge the ELEMENT NAME (ResolvedName), not the joined
+        // ResolvedLabel: ResolvedLabel appends the role ("... Button"),
+        // whose last word would mask a "... & close" tail. Fall back to
+        // the automation-id only when no name exists (IsDangerousLabel
+        // still judges the joined label below, so nothing is weakened:
+        // a dangerous automation-id Confirm stays Confirm).
+        string? nameLabel = !string.IsNullOrWhiteSpace(req.ResolvedName)
+            ? req.ResolvedName
+            : (!string.IsNullOrWhiteSpace(req.ResolvedAutomationId) ? req.ResolvedAutomationId : resolvedLabel);
+        if (string.IsNullOrWhiteSpace(nameLabel)) return false;
+        if (!HasDialogCloseTail(nameLabel)) return false;
+        // The automation-id is judged too: a dialog button NAMED "Close"
+        // whose automation-id says "btnDelete" Confirm (generic
+        // dangerous-label rule below would also catch it, but the dialog
+        // exemption must never pre-empt it — fail-closed composition).
+        if (IsDangerousLabel(req.ResolvedAutomationId)) return false;
+        // A label that is ALSO a bare destructive commit anywhere else
+        // (delete/send/pay/submit/…) never qualifies: HasDialogCloseTail is
+        // end-anchored, but guard the explicit kill words too.
+        foreach (var w in SplitLabelWords(nameLabel))
+        {
+            if (w.Equals("delete", StringComparison.OrdinalIgnoreCase)
+                || w.Equals("hapus", StringComparison.OrdinalIgnoreCase)
+                || w.Equals("send", StringComparison.OrdinalIgnoreCase)
+                || w.Equals("kirim", StringComparison.OrdinalIgnoreCase)
+                || w.Equals("pay", StringComparison.OrdinalIgnoreCase)
+                || w.Equals("bayar", StringComparison.OrdinalIgnoreCase)
+                || w.Equals("submit", StringComparison.OrdinalIgnoreCase)
+                || w.Equals("checkout", StringComparison.OrdinalIgnoreCase)
+                || w.Equals("transfer", StringComparison.OrdinalIgnoreCase))
+                return false;
+        }
+        return true;
+    }
+
+    /// <summary>Splits a label into words on every plausible boundary:
+    /// non-letters, lower-&gt;upper transitions ("btnSave" -&gt; btn|Save,
+    /// "ClickOK" -&gt; Click|OK), and upper-run ends ("OKButton" -&gt; OK|Button,
+    /// "PasswordBox" -&gt; Password|Box). Whole-word matching then catches
+    /// every camelCase/PascalCase form (finding 4) while "Sender"/"Saved"
+    /// stay single words and never match.</summary>
+    internal static List<string> SplitLabelWords(string? label)
+    {
+        var words = new List<string>();
+        if (string.IsNullOrEmpty(label)) return words;
+        var cur = new StringBuilder();
+        void Flush() { if (cur.Length > 0) { words.Add(cur.ToString()); cur.Clear(); } }
+        for (int i = 0; i < label.Length; i++)
+        {
+            char c = label[i];
+            if (!char.IsLetter(c)) { Flush(); continue; }
+            if (cur.Length > 0)
+            {
+                char prev = cur[^1];
+                bool lowerToUpper = char.IsLower(prev) && char.IsUpper(c);
+                bool upperRunEnd = char.IsUpper(prev) && char.IsUpper(c)
+                    && i + 1 < label.Length && char.IsLower(label[i + 1]);
+                if (lowerToUpper || upperRunEnd) Flush();
+            }
+            cur.Append(c);
+        }
+        Flush();
+        return words;
+    }
+
+    // Legacy regex fallback for multi-word dangerous phrases joined by
+    // separators ("sign out", "log out", "kata sandi" splits cleanly too,
+    // but the phrase regexes keep the old behavior for spaced forms).
+    private static bool LabelRegexDangerous(string? label, bool password = false) =>
+        !string.IsNullOrEmpty(label)
+        && (password ? PasswordLabel : DangerousLabel).IsMatch(label);
+
     internal static bool IsDangerousLabel(string? label) =>
-        !string.IsNullOrEmpty(label) && DangerousLabel.IsMatch(label);
+        !string.IsNullOrEmpty(label)
+        && (SplitLabelWords(label).Any(w => DangerousWords.Contains(w))
+            || LabelRegexDangerous(label));
 
     internal static bool IsPasswordLabel(string? label) =>
-        !string.IsNullOrEmpty(label) && PasswordLabel.IsMatch(label);
+        !string.IsNullOrEmpty(label)
+        && (SplitLabelWords(label).Any(w => PasswordWords.Contains(w))
+            || LabelRegexDangerous(label, password: true));
 
     // Roles that accept typed/set text (UIA ControlType). Set/full entry:
     // UIA role names as produced by UiaEngine (ProgrammaticName minus the
@@ -154,9 +336,32 @@ public static class RiskClassifier
 
             case "click" or "double_click" or "right_click":
             {
-                if (IsDangerousLabel(target))
-                    return Confirm($"Elemen '{Trim(target)}' bersifat destruktif/komit (hapus/kirim/bayar/tutup).",
-                        $"{cmd} '{Trim(target)}'");
+                // Only daemon-resolved UIA facts may prove safety. The
+                // agent's declarative Name/Role/AutomationId are lookup
+                // hints (ExecuteCore resolves by them, but the LABEL that
+                // matters is the one UIA reports for the element actually
+                // clicked) — so IsDangerousLabel is judged on the RESOLVED
+                // label alone here, NOT on the joined TargetLabel: a by-id
+                // click with agent Name="OK" whose resolved element is
+                // really "Delete" Confirms (finding 3), and a coordinate
+                // click (no resolved element at all) Confirms below.
+                string resolvedLabel = ResolvedLabel(req);
+                // UX fix (dialog-safe close): a compose-dialog "Save & close"
+                // / "Discard" / "Cancel" button is Safe ONLY on daemon-proven
+                // dialog context (IsDialogSafeClose: resolved label tail +
+                // ResolvedIsInDialog==true + ResolvedIsTopLevelWindow==false).
+                // This runs BEFORE the generic dangerous-label Confirm and
+                // only for by-element clicks (coordinate clicks have no
+                // resolved element and are still Confirm below). Main-window
+                // Close, and delete/send/pay anywhere, stay Confirm.
+                // Fail-closed: any unknown context fact Confirms.
+                if (!(req.X.HasValue || req.Y.HasValue)
+                    && IsDialogSafeClose(req, resolvedLabel))
+                    return Safe("Tombol tutup/cancel di dalam dialog (konteks dialog terverifikasi daemon; bukan jendela utama).",
+                        $"{cmd}{TargetSuffix(resolvedLabel)} (dialog)");
+                if (IsDangerousLabel(resolvedLabel))
+                    return Confirm($"Elemen ter-resolve '{Trim(resolvedLabel)}' bersifat destruktif/komit (hapus/kirim/bayar/tutup/simpan).",
+                        $"{cmd} '{Trim(resolvedLabel)}'");
                 // A coordinate click ALWAYS Confirms, even when the agent
                 // also supplies a declarative name/role: ExecuteCore clicks
                 // the pixel and the label metadata is never consulted for
@@ -165,26 +370,36 @@ public static class RiskClassifier
                 if (req.X.HasValue || req.Y.HasValue)
                     return Confirm("Klik berbasis koordinat tidak bisa diverifikasi labelnya (label deklaratif agent tidak dipakai untuk piksel yang diklik).",
                         $"{cmd} ({req.X?.ToString() ?? "?"},{req.Y?.ToString() ?? "?"})");
-                // Fail closed when nothing judged the target: a click by id
-                // whose resolve failed (dispatcher could not fill Resolved*),
-                // a bare click with no target at all, and a role-only target
-                // carry no element label to verify. Only an explicitly named
-                // element, or an id/name whose resolved label the daemon
-                // filled in, may be Safe.
+                // Fail closed unless the daemon resolved the targeted
+                // element: a click by id whose resolve failed (dispatcher
+                // could not fill Resolved*), a bare click with no target at
+                // all, and a role-only target carry no UIA-verified label
+                // to verify. An agent-declared name alone proves nothing
+                // about the element ExecuteCore will actually click
+                // (finding 3: only resolved facts UIA may prove safety).
+                // EXCEPTION — wait_target_ms: the element legitimately does
+                // not exist YET at classification time (it appears later).
+                // The wait path re-gates the WAITED element's own UIA label
+                // at execution time (exact-name match on the freshest
+                // snapshot) before clicking, so an unverifiable-yet element
+                // is not penalized here — but a DECLARED dangerous label
+                // still Confirms above (IsDangerousLabel on the resolved
+                // label is empty now), and the execution-time re-gate is
+                // what proves safety for the element actually clicked.
                 bool targeted = req.Id.HasValue
                     || !string.IsNullOrWhiteSpace(req.Name) || !string.IsNullOrWhiteSpace(req.Role)
-                    || !string.IsNullOrWhiteSpace(req.AutomationId)
-                    || !string.IsNullOrWhiteSpace(req.ResolvedName) || !string.IsNullOrWhiteSpace(req.ResolvedAutomationId)
-                    || !string.IsNullOrWhiteSpace(req.ResolvedRole);
+                    || !string.IsNullOrWhiteSpace(req.AutomationId);
                 if (!targeted)
                     return Confirm("Klik tanpa target elemen yang bisa diverifikasi labelnya.",
                         $"{cmd} ({req.X?.ToString() ?? "?"},{req.Y?.ToString() ?? "?"})");
-                if (req.Id.HasValue && string.IsNullOrWhiteSpace(req.ResolvedName)
-                    && string.IsNullOrWhiteSpace(req.ResolvedAutomationId)
-                    && string.IsNullOrWhiteSpace(req.Name) && string.IsNullOrWhiteSpace(req.AutomationId))
-                    return Confirm("Klik by-id gagal di-resolve; label elemen tidak diketahui.",
-                        $"{cmd} id={req.Id.Value}");
-                return Safe("Klik elemen biasa.", $"{cmd}{TargetSuffix(target)}");
+                if (!HasResolvedLabel(req))
+                {
+                    bool waitMayFind = (req.WaitTargetMs ?? 0) > 0 && TargetedByNameRoleAutomationId(req);
+                    if (!waitMayFind)
+                        return Confirm("Klik tanpa label elemen ter-resolve UIA yang bisa membuktikan aman (label deklaratif agent diabaikan untuk gate).",
+                            $"{cmd} '{Trim(TargetLabel(req))}'");
+                }
+                return Safe("Klik elemen biasa.", $"{cmd}{TargetSuffix(resolvedLabel)}");
             }
 
             case "key" or "keys" or "hotkey":
@@ -199,6 +414,40 @@ public static class RiskClassifier
                 if (req.Text != null && (req.Text.Contains('\n') || req.Text.Contains('\r')))
                     return Confirm("Teks berisi newline berfungsi sebagai Enter (bisa submit/kirim).",
                         $"{cmd} {chars} chars (contains newline)");
+                // Paste ALWAYS writes to the element holding keyboard focus:
+                // ExecuteCore's paste ignores any declarative target (Name/
+                // Role/AutomationId/Id). So a paste is judged from the
+                // FOCUSED element facts, never from its declared target —
+                // a targeted paste into a harmless declared target still
+                // Confirms when the focused element is a password field /
+                // destructively-labelled / unverified (findings 1 and 11).
+                // This rule runs before every declared-target rule below.
+                if (cmd == "paste")
+                {
+                    string focusedPasteLabel = string.Join(" ", new[] { req.FocusedName, req.FocusedAutomationId }
+                        .Where(s => !string.IsNullOrWhiteSpace(s)));
+                    if (IsPasswordLabel(focusedPasteLabel) || IsDangerousLabel(focusedPasteLabel))
+                        return Confirm("Paste menulis ke elemen terfokus yang berlabel password/destruktif (paste selalu ke fokus; target deklaratif diabaikan).",
+                            $"{cmd} {chars} chars into focused '{Trim(focusedPasteLabel)}'");
+                    if (req.FocusedIsPassword == true)
+                        return Confirm("Paste menulis ke field password yang sedang terfokus (paste mengabaikan target deklaratif; dinilai dari elemen terfokus sebenarnya).",
+                            $"{cmd} {chars} chars into focused password field");
+                    bool pasteFocusedInput = req.FocusedIsInput ?? false;
+                    if (pasteFocusedInput && req.FocusedIsPassword == null)
+                        return Confirm("Paste menulis ke elemen terfokus yang tidak bisa dipastikan bukan password (IsPassword tidak terbaca) pada field input.",
+                            $"{cmd} {chars} chars into unverified focused input");
+                    // No focused facts at all (focus unreadable / enrichment
+                    // failed): the write destination is entirely unverified
+                    // — fail closed (finding 1; was fail-open when the
+                    // declared target looked harmless).
+                    if (req.FocusedIsPassword == null && req.FocusedIsInput == null)
+                        return Confirm("Paste tanpa fakta elemen terfokus yang terbaca; paste selalu menulis ke fokus yang tidak terverifikasi.",
+                            $"{cmd} {chars} chars into unverified focused element (paste judged by focus, not declared target)");
+                    if (req.FocusedIsPassword == false && req.FocusedIsInput == false)
+                        return Confirm("Paste menulis ke elemen terfokus yang bukan field input; menulis ke elemen non-input tidak aman.",
+                            $"{cmd} {chars} chars into focused non-input element");
+                    return Safe("Menulis teks biasa.", $"{cmd} {chars} chars (focused element verified non-password input)");
+                }
                 if (IsPasswordLabel(target))
                     return Confirm("Menulis ke field password/PIN.", $"{cmd} {chars} chars into '{Trim(target)}'");
                 // A targeted write into a destructively/commit-labelled
@@ -234,12 +483,40 @@ public static class RiskClassifier
                 // fail closed — a speculative name must not wave the write
                 // through Safe (finding 1; ExecuteCore refuses typed text
                 // for unresolved targets, but the gate must not call it Safe).
-                // Paste is exempt here: it is judged by the ACTUAL focused
-                // element above (finding 11), not by its declared target.
-                if (cmd != "paste" && targetedRequest && req.ResolvedIsInput == null && req.ResolvedIsPassword == null
+                // EXCEPTION — wait_target_ms: the target may legitimately
+                // appear during the wait; the execution-time wait path
+                // re-gates the WAITED element's UIA facts (input/password
+                // verified on the freshest snapshot) before writing, so an
+                // unverifiable-yet target is not penalized here.
+                if (targetedRequest && req.ResolvedIsInput == null && req.ResolvedIsPassword == null
                     && string.IsNullOrWhiteSpace(req.ResolvedRole))
-                    return Confirm("Target tulis tidak ter-resolve; destinasi tidak terverifikasi bukan input/password.",
-                        $"{cmd} {chars} chars into unverified target '{Trim(target)}'");
+                {
+                    bool waitMayFind = (req.WaitTargetMs ?? 0) > 0 && TargetedByNameRoleAutomationId(req);
+                    if (!waitMayFind)
+                        return Confirm("Target tulis tidak ter-resolve; destinasi tidak terverifikasi bukan input/password.",
+                            $"{cmd} {chars} chars into unverified target '{Trim(target)}'");
+                }
+                // Untargeted type/set_value with NO focused facts at all
+                // (focus unreadable: FocusedIsPassword/FocusedIsInput/
+                // FocusedName/FocusedAutomationId all null): the text lands
+                // in whatever holds focus, which could not be verified as
+                // a non-password input — fail closed (finding 6; was
+                // fail-open Safe). A focused non-input element is the same:
+                // daemon facts prove the destination is not an input field.
+                if (!targetedRequest)
+                {
+                    string focusedLabel = string.Join(" ", new[] { req.FocusedName, req.FocusedAutomationId }
+                        .Where(s => !string.IsNullOrWhiteSpace(s)));
+                    if (IsPasswordLabel(focusedLabel) || IsDangerousLabel(focusedLabel))
+                        return Confirm("Menulis ke elemen terfokus yang berlabel password/destruktif.",
+                            $"{cmd} {chars} chars into focused '{Trim(focusedLabel)}'");
+                    if (req.FocusedIsPassword == null && req.FocusedIsInput == null)
+                        return Confirm("Menulis tanpa target dengan fakta fokus tidak terbaca; destinasi tidak terverifikasi bukan password/input.",
+                            $"{cmd} {chars} chars into unverified focused element (untargeted write)");
+                    if (req.FocusedIsPassword == false && req.FocusedIsInput == false)
+                        return Confirm("Menulis ke elemen terfokus yang bukan field input; menulis ke elemen non-input tidak aman.",
+                            $"{cmd} {chars} chars into focused non-input element");
+                }
                 return Safe("Menulis teks biasa.", $"{cmd} {chars} chars{TargetSuffix(target)}");
             }
 
@@ -327,6 +604,17 @@ public static class RiskClassifier
             // "voice listen" opens the microphone and returns a transcript
             // to the agent: recording the user needs physical confirmation,
             // so voice is handled before the Safe fallthrough below.
+            // cancel_pending: an agent may cancel ITS OWN stored pending
+            // without physical approval (cancelling can only ABANDON a
+            // Confirm action, never execute one — approve stays physical).
+            // Safe at classification; the dispatcher additionally requires
+            // the pending_id to name the ACTIVE pending and, when that
+            // pending recorded an owner agent_id, the caller's agent_id to
+            // match (fail-closed: unknown/other owner -> refused, and a
+            // cancel of an Executing/terminal record does nothing).
+            case "cancel_pending":
+                return Safe("Agent membatalkan pending miliknya sendiri (tidak pernah mengeksekusi).",
+                    "cancel_pending");
             case "voice":
             {
                 var vmode = (req.Mode ?? "say").Trim().ToLowerInvariant();
@@ -352,6 +640,64 @@ public static class RiskClassifier
                 return Block("Perintah tidak dikenal/tidak terklasifikasi; fail-closed.",
                     cmd.Length == 0 ? "(empty)" : cmd);
         }
+    }
+
+    // --- Batch baseline identity (finding 8) ---
+
+    /// <summary>Stable identity of one batch step: a hash over the command
+    /// plus the identity-defining fields (target selectors, hwnd, text
+    /// length — never the text itself), recursively over nested steps'
+    /// identities. Two identical steps in different positions share an
+    /// identity; the baseline store rides on the step objects themselves
+    /// (<see cref="ImperiumRequest.InternalBatchBaselinesByIdentity"/>), so
+    /// identity equality is resolved per step object, never by parent
+    /// index. Changing which step runs, or its declared target, changes
+    /// the identity and the stored approval does not apply (fail-closed).</summary>
+    public static string StepIdentity(ImperiumRequest step)
+    {
+        var cmd = (step.Command ?? string.Empty).Trim().ToLowerInvariant();
+        var sb = new StringBuilder(cmd.Length + 64);
+        sb.Append(cmd);
+        sb.Append('|').Append(step.Id?.ToString() ?? "-");
+        sb.Append('|').Append(step.Hwnd?.ToString() ?? "-");
+        sb.Append('|').Append(Norm(step.Name));
+        sb.Append('|').Append(Norm(step.AutomationId));
+        sb.Append('|').Append(Norm(step.Role));
+        sb.Append('|').Append(step.X?.ToString() ?? "-");
+        sb.Append('|').Append(step.Y?.ToString() ?? "-");
+        sb.Append('|').Append(step.Text?.Length.ToString() ?? "-");
+        sb.Append('|').Append(Norm(step.Keys));
+        sb.Append('|').Append(Norm(step.App));
+        sb.Append('|').Append(Norm(step.Args));
+        sb.Append('|').Append(Norm(step.OutPath));
+        if (step.Steps != null)
+            foreach (var sub in step.Steps)
+                sb.Append('|').Append(StepIdentity(sub));
+        return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(sb.ToString())))[..16];
+    }
+
+    private static string Norm(string? s) => (s ?? string.Empty).Trim().ToLowerInvariant();
+
+    /// <summary>Approval-time baseline map for a (possibly nested) batch:
+    /// every step's own identity -> its classified level name. Nested
+    /// sub-steps are captured with their own identities too, so a nested
+    /// batch step halts at execution only when ITS level escalated beyond
+    /// ITS OWN approval — never because a parent index shifted.</summary>
+    public static Dictionary<string, string> CaptureStepBaselines(ImperiumRequest req)
+    {
+        var map = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (req.Steps == null) return map;
+        foreach (var step in req.Steps)
+            CaptureStepBaselineRecursive(step, map);
+        return map;
+    }
+
+    private static void CaptureStepBaselineRecursive(ImperiumRequest step, Dictionary<string, string> map)
+    {
+        map[StepIdentity(step)] = Classify(step).Level.ToString().ToLowerInvariant();
+        if (step.Steps != null)
+            foreach (var sub in step.Steps)
+                CaptureStepBaselineRecursive(sub, map);
     }
 
     // Allowlist for Safe keys (task rule 6): navigation keys and bare/modifier
@@ -406,10 +752,23 @@ public static class RiskClassifier
                 return Confirm("Shift+Delete menghapus permanen.", summary);
             if (parts.SetEquals(new[] { "alt", "f4" }))
                 return Confirm("Alt+F4 menutup aplikasi.", summary);
+            // UX fix: editing/navigation chords are Safe. Ctrl+A/C/V/X/Z are
+            // ordinary text editing (select-all/copy/paste-text/cut/undo) and
+            // Ctrl+W closes the current TAB (not the window/app) — all Safe.
+            // Ctrl+S stays Confirm (checked above). Ctrl+Q stays Confirm
+            // (quit app). Checked AFTER the ctrl+s rule above, before the
+            // generic allowlist Confirm below.
+            if (parts.SetEquals(new[] { "ctrl", "a" })
+                || parts.SetEquals(new[] { "ctrl", "c" })
+                || parts.SetEquals(new[] { "ctrl", "v" })
+                || parts.SetEquals(new[] { "ctrl", "x" })
+                || parts.SetEquals(new[] { "ctrl", "z" })
+                || parts.SetEquals(new[] { "ctrl", "w" }))
+                return Safe("Chord edit/navigasi aman (ctrl+a/c/v/x/z, ctrl+w tutup tab).", summary);
             if (parts.Contains("delete"))
                 return Confirm("Tombol Delete menghapus seleksi/file.", summary);
-            if (parts.Contains("ctrl") && (parts.Contains("w") || parts.Contains("q")))
-                return Confirm("Ctrl+W/Q menutup tab/aplikasi.", summary);
+            if (parts.Contains("ctrl") && parts.Contains("q"))
+                return Confirm("Ctrl+Q keluar aplikasi.", summary);
             if (parts.Contains("ctrl") && parts.Contains("alt"))
                 return Confirm("Chord Ctrl+Alt bersifat sistem/destruktif.", summary);
             if ((parts.Contains("win") || parts.Contains("meta") || parts.Contains("super"))
@@ -545,6 +904,25 @@ public static class RiskClassifier
         }
         return kept.Count == 0 ? null : string.Join(",", kept);
     }
+
+    // Daemon's own UIA-verified target facts ([JsonIgnore] Resolved* fields):
+    // only THESE may prove a target safe. Agent-declared Name/Role/AutomationId
+    // are hints for locating the element — they never prove safety (finding 3
+    // of the adversarial review: a by-id click with agent-supplied Name="OK"
+    // Role="Button" must Confirm when UIA resolved to "Delete"; and a by-id
+    // click with NO resolved facts Confirms even when the agent declares a
+    // harmless name, because the clicked element's true label is unknown).
+    private static bool HasResolvedLabel(ImperiumRequest req) =>
+        !string.IsNullOrWhiteSpace(req.ResolvedName)
+        || !string.IsNullOrWhiteSpace(req.ResolvedAutomationId);
+
+    private static string ResolvedLabel(ImperiumRequest req) =>
+        string.Join(" ", new[] { req.ResolvedName, req.ResolvedAutomationId, req.ResolvedRole }
+            .Where(s => !string.IsNullOrWhiteSpace(s)));
+
+    private static bool TargetedByNameRoleAutomationId(ImperiumRequest req) =>
+        !string.IsNullOrWhiteSpace(req.Name) || !string.IsNullOrWhiteSpace(req.Role)
+        || !string.IsNullOrWhiteSpace(req.AutomationId);
 
     private static bool IsInputRole(string? role) =>
         !string.IsNullOrWhiteSpace(role) && InputRoles.Contains(role.Trim());

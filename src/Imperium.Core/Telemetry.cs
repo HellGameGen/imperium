@@ -135,6 +135,8 @@ public static class TelemetryPolicy
                 if (req.X.HasValue && req.Y.HasValue)
                     return $"{cmd} ({req.X.Value},{req.Y.Value})";
                 return req.Id.HasValue ? $"{cmd} id={req.Id.Value}" : cmd;
+            case "cancel_pending":
+                return "cancel_pending"; // pending_id/agent_id never logged (identifiers)
             case "do":
                 return "do"; // free-text intent: never logged
             case "pick":

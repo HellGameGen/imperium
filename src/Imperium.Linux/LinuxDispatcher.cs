@@ -23,11 +23,24 @@ namespace Imperium.Linux;
 /// password/input facts BEFORE RiskClassifier runs, so a password field or
 /// an unresolvable by-name target Confirms instead of executing blind.
 ///
+/// Policy gate (finding 7): the Linux executor enforces the SAME
+/// <see cref="PolicyConfig"/> as Windows — BlockedApps / RequireApproval /
+/// ClickOnlyApps via the one <see cref="PolicyConfig.EvaluateAppPolicy"/>
+/// evaluator in Core. The target application is the resolved element's
+/// application (real process identity, never an agent-declared App field).
+/// An unknown application fails closed. There is no Linux policy file
+/// writer yet (agent `policy set` stays Blocked) — the constructor takes
+/// the config to enforce (default: PolicyConfig defaults loaded from the
+/// shared policy file when present).
+///
 /// Supported commands (a subset of the shared protocol on purpose):
-/// status/health/ping, pending_status, stop/kill/abort, snapshot/observe,
-/// click, set_value, type (via EditableText when available). Everything else
-/// is answered <c>unsupported_on_linux</c> — never silently ignored, and
-/// unknown commands still Block via the classifier's default arm.
+/// status/health/ping, pending_status, cancel_pending, stop/kill/abort,
+/// snapshot/observe, click, set_value, type (via EditableText when
+/// available). Everything else is answered <c>unsupported_on_linux</c> —
+/// never silently ignored, and unknown commands still Block via the
+/// classifier's default arm. While a pending is active, read-only
+/// commands keep running (shared <see cref="PendingGatePolicy"/>); writes
+/// freeze (fail-closed).
 /// </summary>
 internal sealed class LinuxDispatcher
 {
@@ -35,16 +48,41 @@ internal sealed class LinuxDispatcher
     private readonly PendingConfirmationStore _pending = new();
     private AtSpiClient? _client;
     private readonly object _clientLock = new();
+    private readonly PolicyConfig _policy;
 
     /// <param name="clientFactory">Creates the AT-SPI client lazily (tests
     /// inject a fake-connection factory; production uses the real bus).</param>
-    public LinuxDispatcher(Func<AtSpiClient>? clientFactory = null)
+    /// <param name="policy">Policy to enforce — the SAME PolicyConfig
+    /// evaluator as Windows (finding 7). Null loads the shared defaults
+    /// (the Linux executor has no policy-file writer; production shares
+    /// policy.json under the Imperium data dir when it exists).</param>
+    public LinuxDispatcher(Func<AtSpiClient>? clientFactory = null, PolicyConfig? policy = null)
     {
         _clientFactory = clientFactory ?? (() => AtSpiClient.Connect());
+        _policy = policy ?? LoadDefaultPolicy();
+    }
+
+    /// <summary>Defaults for the policy the Linux executor enforces: the
+    /// shared policy.json when present (same file Windows reads), else the
+    /// built-in defaults. Never throws.</summary>
+    private static PolicyConfig LoadDefaultPolicy()
+    {
+        try
+        {
+            var path = ImperiumDefaults.PolicyFile;
+            if (File.Exists(path))
+                return System.Text.Json.JsonSerializer.Deserialize<PolicyConfig>(
+                    File.ReadAllText(path), ImperiumDefaults.JsonOptions) ?? new PolicyConfig();
+        }
+        catch { }
+        return new PolicyConfig();
     }
 
     /// <summary>Exposed for tests (gate state inspection).</summary>
     internal PendingConfirmationStore PendingStore => _pending;
+
+    /// <summary>Policy in force (tests/diagnostics).</summary>
+    internal PolicyConfig Policy => _policy;
 
     public ImperiumResponse Dispatch(ImperiumRequest req)
     {
@@ -52,9 +90,16 @@ internal sealed class LinuxDispatcher
         var now = DateTimeOffset.UtcNow;
 
         // pending_status is Safe and lookup-only (same as Windows): answer
-        // before the freeze gate so it always passes while a pending is active.
+        // before the pending gate so it always passes while a pending is active.
         if (cmd == "pending_status")
             return HandlePendingStatus(req, now);
+
+        // cancel_pending (own pending only — shared UX fix): abandons a
+        // Confirm action, never executes one; ownership enforced in the
+        // store. Linux has no physical approve channel, so this is the
+        // only way out besides expiry/stop.
+        if (cmd == "cancel_pending")
+            return HandleCancelPending(req, now);
 
         // Resolve target facts BEFORE classification (fail-closed).
         EnrichResolvedTargets(req);
@@ -91,7 +136,8 @@ internal sealed class LinuxDispatcher
                 Ok = false,
                 Code = "pending_active",
                 Error = $"Frozen: konfirmasi pending ({active?.Summary}) harus diselesaikan user dulu. " +
-                        "Hanya stop dan query pending_status yang diizinkan.",
+                        "Perintah baca-saja tetap jalan; tulis lain ditolak busy. " +
+                        "Batalkan pending milik sendiri dengan cancel_pending, atau stop.",
                 Message = active?.Summary,
                 Data = new Dictionary<string, object?>
                 {
@@ -161,11 +207,56 @@ internal sealed class LinuxDispatcher
             };
         }
 
+        // Safe: re-enrich + RE-CLASSIFY immediately before execution — the
+        // Linux analog of the Windows under-lock gate (finding 2). Facts
+        // (element labels, password-ness) can change between the first
+        // classification and the action; an escalation refuses fail-closed
+        // instead of executing on stale facts.
+        EnrichResolvedTargets(req);
+        var reVerdict = RiskClassifier.Classify(req);
+        if (reVerdict.Level > verdict.Level)
+        {
+            return new ImperiumResponse
+            {
+                Ok = false,
+                Code = reVerdict.Level == RiskLevel.Block ? "blocked" : "confirmation_required",
+                Error = $"Re-classification before execution escalated: {reVerdict.Summary}. {reVerdict.Reason} " +
+                        "Fakta target berubah sejak klasifikasi awal (TOCTOU); aksi tidak dijalankan (fail-closed).",
+                Message = reVerdict.Summary,
+                Data = new Dictionary<string, object?>
+                {
+                    ["risk_level"] = reVerdict.Level.ToString().ToLowerInvariant(),
+                    ["risk_reason"] = reVerdict.Reason,
+                    ["action_summary"] = reVerdict.Summary,
+                    ["reclassified_before_execute"] = true,
+                    ["platform"] = "linux",
+                    ["requires"] = reVerdict.Level == RiskLevel.Block ? "never_for_agent" : "physical_confirmation"
+                }
+            };
+        }
+
+        // Safe: policy gate (finding 7) BEFORE any action: the SAME
+        // PolicyConfig evaluator as Windows, judged on the resolved
+        // element's application (real identity from the AT-SPI bus, never
+        // the agent-declared App field). Unknown application fails closed.
+        // Read-only commands (snapshot/status/...) skip it — Windows does
+        // the same (CheckApp is only called on state-changing paths).
+        bool policyChecked = cmd is "click" or "double_click" or "right_click"
+            or "type" or "paste" or "set_value" or "key" or "keys" or "hotkey" or "drag";
+        AtSpiElementData? policyTarget = null;
+        if (policyChecked)
+        {
+            var policyResult = CheckPolicyFor(req, isTextOrKeyInput: cmd is "type" or "paste" or "set_value" or "key" or "keys" or "hotkey");
+            policyTarget = policyResult.Target;
+            if (!policyResult.Allowed)
+                return Error("policy_blocked", policyResult.Reason ?? "Aksi diblokir policy.");
+        }
+
         // Safe: execute. A missing desktop must surface as an honest JSON
         // error, never as an escaping exception.
         try
         {
-            return ExecuteSafe(req, cmd);
+            return ExecuteSafe(req, cmd, policyTarget);
         }
         catch (AtSpiClient.AtSpiException ex)
         {
@@ -181,7 +272,46 @@ internal sealed class LinuxDispatcher
         }
     }
 
-    private ImperiumResponse ExecuteSafe(ImperiumRequest req, string cmd)
+    /// <summary>Policy check on the resolved target's application (finding
+    /// 7): the process name comes from the AT-SPI bus (the application's
+    /// root name / bus name), NEVER from the agent's declared App field.
+    /// Returns the target too so ExecuteSafe acts on the SAME element the
+    /// policy judged (no second, looser lookup).</summary>
+    private (bool Allowed, string? Reason, AtSpiElementData? Target) CheckPolicyFor(ImperiumRequest req, bool isTextOrKeyInput)
+    {
+        AtSpiElementData? target = null;
+        string? proc = null;
+        try
+        {
+            target = ResolveTarget(req);
+            proc = target != null ? ApplicationNameFor(target) : null;
+        }
+        catch { proc = null; }
+        var (allowed, reason) = _policy.EvaluateAppPolicy(proc, isTextOrKeyInput, stopped: false);
+        return (allowed, reason, target);
+    }
+
+    /// <summary>The application identity of a resolved element: the name
+    /// of the application root it was snapshotted under (read from the bus
+    /// at depth 0 — the real process identity, e.g. "gedit"), falling back
+    /// to the bus name's application segment when the root name is empty.
+    /// NEVER derived from request fields (agent-declared App is ignored,
+    /// exactly like Windows' real-process rule). Null when the application
+    /// cannot be identified — CheckApp then fail-closes.</summary>
+    private static string? ApplicationNameFor(AtSpiElementData el)
+    {
+        if (!string.IsNullOrWhiteSpace(el.ApplicationName)) return el.ApplicationName;
+        // Bus name fallback: AT-SPI bus names look like ":1.42" (unique per
+        // connection) or a well-known name like "org.gnome.gedit". Only a
+        // stable well-known name is a usable policy identity; a unique
+        // ":1.x" name matches nothing in BlockedApps by accident — and
+        // returning it would wrongly ALLOW unknown apps, so decline.
+        if (!string.IsNullOrWhiteSpace(el.BusName) && !el.BusName.StartsWith(":"))
+            return el.BusName;
+        return null;
+    }
+
+    private ImperiumResponse ExecuteSafe(ImperiumRequest req, string cmd, AtSpiElementData? preResolved = null)
     {
         switch (cmd)
         {
@@ -224,7 +354,7 @@ internal sealed class LinuxDispatcher
 
             case "click":
             {
-                var target = ResolveTarget(req);
+                var target = preResolved ?? ResolveTarget(req);
                 if (target == null)
                     return Error("target_not_found", "Elemen target tidak ditemukan di snapshot AT-SPI; klik dibatalkan.");
                 var click = SemanticClick(target);
@@ -252,7 +382,7 @@ internal sealed class LinuxDispatcher
             {
                 if (req.Text == null)
                     return Error("missing_text", "Specify 'text'.");
-                var target = ResolveTarget(req);
+                var target = preResolved ?? ResolveTarget(req);
                 if (target == null)
                     return Error("target_not_found", "Elemen target tidak ditemukan di snapshot AT-SPI; tidak ada teks yang ditulis.");
                 if (!target.HasEditableTextInterface)
@@ -297,7 +427,17 @@ internal sealed class LinuxDispatcher
         {
             var target = ResolveTarget(req);
             if (target != null)
+            {
                 AtSpiMapper.FillResolvedFacts(req, target);
+                // Dialog-safe close context (daemon-filled, fail-closed):
+                // AT-SPI carries no parent chain here, so only a dialog-role
+                // element below the app root proves context; else null.
+                var (isinDialog, isTop, cRole, cName) = AtSpiMapper.ContainerContextFor(target);
+                req.ResolvedIsInDialog = isinDialog;
+                req.ResolvedIsTopLevelWindow = isTop;
+                req.ResolvedContainerRole = cRole;
+                req.ResolvedContainerName = cName;
+            }
         }
         catch
         {
@@ -491,6 +631,76 @@ internal sealed class LinuxDispatcher
             ApproveReadyInMs = approveInMs,
             ExpiresInMs = expiresInMs,
             Data = data
+        };
+    }
+
+    /// <summary>Agent-cancel of its OWN pending (shared with Windows):
+    /// store-enforced ownership; never executes anything.</summary>
+    private ImperiumResponse HandleCancelPending(ImperiumRequest req, DateTimeOffset now)
+    {
+        if (string.IsNullOrWhiteSpace(req.PendingId))
+        {
+            var active = _pending.Active(now);
+            if (active == null)
+                return new ImperiumResponse
+                {
+                    Ok = false,
+                    Code = "pending_not_found",
+                    Error = "No active confirmation pending to cancel."
+                };
+            if (!_pending.TryCancelOwn(active.Id, req.AgentId, now, out var rec, out var fail))
+                return CancelPendingFailure(req, active, fail);
+            return CancelPendingSuccess(rec!);
+        }
+        if (!_pending.TryCancelOwn(req.PendingId, req.AgentId, now, out var record, out var failure))
+            return CancelPendingFailure(req, record, failure);
+        return CancelPendingSuccess(record!);
+    }
+
+    private static ImperiumResponse CancelPendingSuccess(PendingConfirmation rec) => new()
+    {
+        Ok = true,
+        Code = "cancelled",
+        Message = $"Pending '{rec.Summary}' dibatalkan oleh pemiliknya (tidak pernah dieksekusi).",
+        PendingId = rec.Id,
+        PendingStatus = rec.StatusName,
+        Data = new Dictionary<string, object?>
+        {
+            ["pending_id"] = rec.Id,
+            ["pending_status"] = rec.StatusName,
+            ["resolution_reason"] = rec.ResolutionReason,
+            ["action_summary"] = rec.Summary,
+            ["platform"] = "linux"
+        }
+    };
+
+    private static ImperiumResponse CancelPendingFailure(ImperiumRequest req, PendingConfirmation? rec, string? failure)
+    {
+        string code = failure switch
+        {
+            "pending_not_found" => "pending_not_found",
+            "not_owner" => "not_owner",
+            _ => "not_pending"
+        };
+        string err = code switch
+        {
+            "pending_not_found" => $"Konfirmasi '{req.PendingId}' tidak ditemukan atau sudah kedaluwarsa.",
+            "not_owner" => "Pending ini milik agent lain (agent_id tidak cocok); cancel ditolak.",
+            _ => "Pending tidak lagi aktif; cancel ditolak, tidak ada yang dijalankan."
+        };
+        return new ImperiumResponse
+        {
+            Ok = false,
+            Code = code,
+            Error = err,
+            PendingId = rec?.Id ?? req.PendingId,
+            PendingStatus = rec?.StatusName,
+            Data = new Dictionary<string, object?>
+            {
+                ["pending_id"] = rec?.Id ?? req.PendingId,
+                ["pending_status"] = rec?.StatusName,
+                ["platform"] = "linux"
+            }
         };
     }
 

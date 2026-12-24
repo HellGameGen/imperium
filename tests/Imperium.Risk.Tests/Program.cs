@@ -46,10 +46,15 @@ internal static class Program
             Expect(RiskLevel.Confirm, new() { Command = "click", Name = label, Role = "Button" }, $"click '{label}' confirm");
         Expect(RiskLevel.Confirm, new() { Command = "click", Id = 7, ResolvedName = "Delete", ResolvedRole = "Button" },
             "click by id with resolved 'Delete' confirm");
-        Expect(RiskLevel.Safe, new() { Command = "click", Name = "Sender", Role = "ListItem" }, "click 'Sender' safe (word boundary)");
-        Expect(RiskLevel.Safe, new() { Command = "click", Name = "OK", Role = "Button" }, "click OK safe");
+        Expect(RiskLevel.Confirm, new() { Command = "click", Name = "Sender", Role = "ListItem" },
+            "click 'Sender' confirm (declarative label proves nothing; no resolved facts)");
+        Expect(RiskLevel.Confirm, new() { Command = "click", Name = "OK", Role = "Button" },
+            "click OK confirm (declarative only; finding 3 + OK dangerous)");
+        Expect(RiskLevel.Safe, new() { Command = "click", Name = "CancelBtn", Role = "Button", ResolvedName = "CancelBtn", ResolvedRole = "Button" },
+            "click resolved 'CancelBtn' safe (resolved facts prove safety)");
         Expect(RiskLevel.Confirm, new() { Command = "click", X = 100, Y = 200 }, "click coordinates without label confirm");
-        Expect(RiskLevel.Safe, new() { Command = "right_click", Name = "File", Role = "ListItem" }, "right_click safe");
+        Expect(RiskLevel.Confirm, new() { Command = "right_click", Name = "File", Role = "ListItem" },
+            "right_click confirm (declarative label proves nothing without resolved facts)");
 
         // No request field can self-approve a Confirm verdict.
         Expect(RiskLevel.Confirm,
@@ -60,10 +65,12 @@ internal static class Program
         Expect(RiskLevel.Confirm, new() { Command = "key", Keys = "alt+f4" }, "alt+f4 confirm");
         Expect(RiskLevel.Confirm, new() { Command = "key", Keys = "delete" }, "delete key confirm");
         Expect(RiskLevel.Confirm, new() { Command = "key", Keys = "shift+delete" }, "shift+delete confirm");
-        Expect(RiskLevel.Confirm, new() { Command = "key", Keys = "ctrl+w" }, "ctrl+w confirm");
+        // UX fix: editing chords + Ctrl+W (close TAB, not window) are Safe;
+        // Ctrl+S/Alt+F4/Delete stays Confirm below.
+        Expect(RiskLevel.Safe, new() { Command = "key", Keys = "ctrl+w" }, "ctrl+w safe (close tab, UX fix)");
         Expect(RiskLevel.Confirm, new() { Command = "key", Keys = "w:500,alt+f4:100" }, "timed burst containing alt+f4 confirm");
-        // Allowlist inversion: only navigation/modifier keys are Safe.
-        Expect(RiskLevel.Confirm, new() { Command = "key", Keys = "ctrl+c" }, "ctrl+c confirm (outside allowlist)");
+        // Allowlist inversion: only navigation/modifier keys + edit chords are Safe.
+        Expect(RiskLevel.Safe, new() { Command = "key", Keys = "ctrl+c" }, "ctrl+c safe (copy, UX fix)");
         Expect(RiskLevel.Confirm, new() { Command = "key", Keys = "enter" }, "enter confirm (focused-button activator)");
         Expect(RiskLevel.Confirm, new() { Command = "key", Keys = "backspace" }, "backspace confirm (outside allowlist)");
         Expect(RiskLevel.Confirm, new() { Command = "key", Keys = "alt+tab" }, "alt+tab confirm (outside allowlist)");
@@ -74,7 +81,8 @@ internal static class Program
         Expect(RiskLevel.Confirm, new() { Command = "set_value", Id = 3, ResolvedName = "PIN", Text = "1234" }, "set_value PIN confirm");
         Expect(RiskLevel.Confirm, new() { Command = "type", Name = "Search", Text = "halo" },
             "type into declarative 'Search' (unresolved) confirm (flipped: agent label proves nothing)");
-        Expect(RiskLevel.Safe, new() { Command = "type", Text = "halo" }, "type untargeted safe (focus unknown, not an unverified input)");
+        Expect(RiskLevel.Confirm, new() { Command = "type", Text = "halo" },
+            "type untargeted confirm (focus facts unreadable -> default Confirm; finding 6)");
 
         // Summary must never leak typed text.
         var pw = RiskClassifier.Classify(new ImperiumRequest { Command = "type", Name = "Password", Text = "hunter2" });
@@ -116,10 +124,10 @@ internal static class Program
             "right_click by id, unresolved confirm");
         Expect(RiskLevel.Confirm, new() { Command = "click" },
             "bare click without any target confirm");
-        Expect(RiskLevel.Safe, new() { Command = "click", Id = 9, ResolvedName = "OK", ResolvedRole = "Button" },
-            "click by id resolved to safe label safe");
-        Expect(RiskLevel.Safe, new() { Command = "click", Id = 9, ResolvedAutomationId = "btn_ok", ResolvedRole = "Button" },
-            "click by id resolved automation_id safe");
+        Expect(RiskLevel.Confirm, new() { Command = "click", Id = 9, ResolvedName = "OK", ResolvedRole = "Button" },
+            "click by id resolved to 'OK' confirm (OK is a dangerous label; finding 4)");
+        Expect(RiskLevel.Confirm, new() { Command = "click", Id = 9, ResolvedAutomationId = "btn_ok", ResolvedRole = "Button" },
+            "click by id resolved automation_id 'btn_ok' confirm (OK word boundary; finding 4)");
         Expect(RiskLevel.Confirm, new() { Command = "click", Id = 9, ResolvedRole = "Button" },
             "click by id resolved role-only (no name/automation_id) confirm");
         Expect(RiskLevel.Confirm, new()
@@ -155,8 +163,8 @@ internal static class Program
             "untargeted type into verified non-password focused input safe");
         Expect(RiskLevel.Safe, new() { Command = "type", Text = "x", FocusedIsPassword = null, FocusedIsInput = false },
             "untargeted type, focus known non-input safe");
-        Expect(RiskLevel.Safe, new() { Command = "type", Text = "x" },
-            "untargeted type, focus unknown safe (not an unverified input)");
+        Expect(RiskLevel.Confirm, new() { Command = "type", Text = "x" },
+            "untargeted type, focus facts unreadable confirm (finding 6; fail-closed)");
         // Resolved role fallback: no ResolvedIsInput flag, but a resolved
         // input role with unreadable IsPassword still fails closed.
         Expect(RiskLevel.Confirm, new() { Command = "type", Id = 5, ResolvedRole = "Edit", ResolvedIsPassword = null, Name = "Username", Text = "x" },
@@ -178,7 +186,7 @@ internal static class Program
         Expect(RiskLevel.Safe, new()
         {
             Command = "batch",
-            Steps = new() { new() { Command = "apps" }, new() { Command = "click", Name = "OK" } }
+            Steps = new() { new() { Command = "apps" }, new() { Command = "click", Id = 9, ResolvedName = "CancelBtn", ResolvedRole = "Button" } }
         }, "batch of safe steps safe");
         Expect(RiskLevel.Confirm, new()
         {
@@ -239,7 +247,7 @@ internal static class Program
             "right_click coordinates without label confirm");
         Expect(RiskLevel.Confirm, new() { Command = "click", X = 100, Y = 200, Name = "OK", Role = "Button" },
             "click coordinates with safe label confirm (flipped: declarative agent label must not wave a pixel click through)");
-        Expect(RiskLevel.Safe, new() { Command = "click", Id = 9, ResolvedName = "OK", ResolvedRole = "Button" },
+        Expect(RiskLevel.Safe, new() { Command = "click", Id = 9, ResolvedName = "CancelBtn", ResolvedRole = "Button" },
             "click by id with resolved safe label safe");
 
         // --- Rule 4: enter/ctrl+enter/space + newline text = Confirm ---
@@ -251,7 +259,8 @@ internal static class Program
         Expect(RiskLevel.Confirm, new() { Command = "type", Text = "hello\r\nworld" }, "type with CRLF confirm");
         Expect(RiskLevel.Confirm, new() { Command = "paste", Text = "line1\nline2" }, "paste with newline confirm");
         Expect(RiskLevel.Confirm, new() { Command = "set_value", Name = "Notes", Text = "a\nb" }, "set_value with newline confirm");
-        Expect(RiskLevel.Safe, new() { Command = "type", Text = "no newline here" }, "type without newline safe");
+        Expect(RiskLevel.Confirm, new() { Command = "type", Text = "no newline here" },
+            "type without newline confirm (focus facts unreadable; finding 6)");
 
         // --- Rule 5: ctrl+s and shift+delete = Confirm ---
         Expect(RiskLevel.Confirm, new() { Command = "key", Keys = "ctrl+s" }, "ctrl+s confirm");
@@ -277,8 +286,14 @@ internal static class Program
         Expect(RiskLevel.Safe, new() { Command = "key", Keys = "tab:100,up:100" }, "timed burst of allowlist keys safe");
         Expect(RiskLevel.Confirm, new() { Command = "key", Keys = "a" }, "plain letter confirm (outside allowlist)");
         Expect(RiskLevel.Confirm, new() { Command = "key", Keys = "f1" }, "f1 confirm (outside allowlist)");
-        Expect(RiskLevel.Confirm, new() { Command = "key", Keys = "ctrl+v" }, "ctrl+v confirm (outside allowlist)");
-        Expect(RiskLevel.Confirm, new() { Command = "key", Keys = "ctrl+z" }, "ctrl+z confirm (outside allowlist)");
+        Expect(RiskLevel.Safe, new() { Command = "key", Keys = "ctrl+v" }, "ctrl+v safe (paste text, UX fix)");
+        Expect(RiskLevel.Safe, new() { Command = "key", Keys = "ctrl+z" }, "ctrl+z safe (undo, UX fix)");
+        Expect(RiskLevel.Safe, new() { Command = "key", Keys = "ctrl+a" }, "ctrl+a safe (select all, UX fix)");
+        Expect(RiskLevel.Safe, new() { Command = "key", Keys = "ctrl+x" }, "ctrl+x safe (cut, UX fix)");
+        Expect(RiskLevel.Confirm, new() { Command = "key", Keys = "ctrl+q" }, "ctrl+q confirm (quit app stays gated)");
+        Expect(RiskLevel.Safe, new() { Command = "key", Keys = "control+w" }, "control+w normalized safe (close tab)");
+        Expect(RiskLevel.Safe, new() { Command = "key", Keys = "none+ctrl+a" }, "none+ctrl+a safe == ctrl+a (UX fix + none strip)");
+        Expect(RiskLevel.Confirm, new() { Command = "key", Keys = "none+ctrl+s" }, "none+ctrl+s confirm == ctrl+s (still gated)");
 
         // --- Tier-1 local model (pick): gate cannot be bypassed by the model ---
         // 'pick' itself is Confirm like 'do' (free-text instruction); the
@@ -293,7 +308,9 @@ internal static class Program
             "pick gate: picked destructive label still confirm");
         Expect(RiskLevel.Confirm, new() { Command = "click", Id = 3, ResolvedName = "Send", ResolvedRole = "Button" },
             "pick gate: picked commit label still confirm");
-        Expect(RiskLevel.Safe, new() { Command = "click", Id = 3, ResolvedName = "Save", ResolvedRole = "Button" },
+        Expect(RiskLevel.Confirm, new() { Command = "click", Id = 3, ResolvedName = "Save", ResolvedRole = "Button" },
+            "pick gate: picked 'Save' confirm (Save is a dangerous label; finding 4)");
+        Expect(RiskLevel.Safe, new() { Command = "click", Id = 3, ResolvedName = "CancelBtn", ResolvedRole = "Button" },
             "pick gate: picked harmless label safe");
         Expect(RiskLevel.Confirm, new()
         {
@@ -599,6 +616,7 @@ internal static class Program
         var registered = new HashSet<string>
         {
             "stop", "kill", "abort", "resume", "reset", "status", "health", "ping", "pending_status",
+            "cancel_pending",
             "shutdown", "overlay", "policy",
             "apps", "windows", "list_windows", "launch", "focus", "close", "close_window",
             "window_state", "resize", "resize_window", "snapshot", "observe", "screenshot",
@@ -758,9 +776,35 @@ internal static class Program
                 null, null, t0, out var rec, out _, () => "pend-gate");
             Check(rec != null && rec.Id == "pend-gate", "pending gate: setup created", $"id={rec?.Id}");
             Check(store.EvaluateGate("click", RiskLevel.Safe, t0.AddSeconds(2)) == PendingGateDecision.RejectFrozen,
-                "pending gate: Safe action frozen while pending", "");
-            Check(store.EvaluateGate("apps", RiskLevel.Safe, t0.AddSeconds(2)) == PendingGateDecision.RejectFrozen,
-                "pending gate: even read-only Safe frozen while pending", "");
+                "pending gate: write Safe action frozen while pending", "");
+            // UX fix: READ-ONLY commands keep running during the pending
+            // window (observe-only) instead of freezing for the full TTL.
+            foreach (var ro in new[] { "apps", "status", "health", "snapshot", "screenshot", "diff", "ocr", "wait_text", "move", "scroll", "list_windows", "observe" })
+                Check(store.EvaluateGate(ro, RiskLevel.Safe, t0.AddSeconds(2)) == PendingGateDecision.Allow,
+                    $"pending gate: read-only '{ro}' allowed while pending (UX fix)", "");
+            Check(store.EvaluateGate("type", RiskLevel.Safe, t0.AddSeconds(2)) == PendingGateDecision.RejectFrozen,
+                "pending gate: write 'type' frozen while pending (Safe verdict)", "");
+            Check(store.EvaluateGate("overlay", RiskLevel.Safe, t0.AddSeconds(2)) == PendingGateDecision.RejectFrozen,
+                "pending gate: overlay frozen while pending (confirmation surface agent-steer)", "");
+            Check(store.EvaluateGate("window_state", RiskLevel.Safe, t0.AddSeconds(2)) == PendingGateDecision.RejectFrozen
+                  && store.EvaluateGate("focus", RiskLevel.Safe, t0.AddSeconds(2)) == PendingGateDecision.RejectFrozen
+                  && store.EvaluateGate("resize", RiskLevel.Safe, t0.AddSeconds(2)) == PendingGateDecision.RejectFrozen,
+                "pending gate: window mutations (window_state/focus/resize) frozen while pending (not reads)", "");
+            Check(store.EvaluateGate("key", RiskLevel.Safe, t0.AddSeconds(2)) == PendingGateDecision.RejectFrozen,
+                "pending gate: key frozen while pending (Safe verdict write)", "");
+            Check(store.EvaluateGate("launch", RiskLevel.Confirm, t0.AddSeconds(2)) == PendingGateDecision.RejectBusy,
+                "pending gate: write Confirm busy while pending (UX fix)", "");
+            Check(store.EvaluateGate("cancel_pending", RiskLevel.Safe, t0.AddSeconds(2)) == PendingGateDecision.Allow,
+                "pending gate: cancel_pending allowed while pending (own-cancel)", "");
+            Check(PendingGatePolicy.IsReadOnlyDuringPending("snapshot")
+                  && PendingGatePolicy.IsWriteDuringPending("click")
+                  && !PendingGatePolicy.IsReadOnlyDuringPending("click")
+                  && PendingGatePolicy.IsWriteDuringPending("unknown_xyz")
+                  && PendingGatePolicy.IsWriteDuringPending("")
+                  && PendingGatePolicy.IsWriteDuringPending(null)
+                  && !PendingGatePolicy.IsWriteDuringPending("stop")
+                  && !PendingGatePolicy.IsWriteDuringPending("cancel_pending"),
+                "pending gate policy: read-only allowlist, unknown/empty fail-closed write", "");
             Check(store.EvaluateGate("click", RiskLevel.Confirm, t0.AddSeconds(2)) == PendingGateDecision.RejectBusy,
                 "pending gate: Confirm action busy while pending", "");
             Check(store.EvaluateGate("shutdown", RiskLevel.Block, t0.AddSeconds(2)) == PendingGateDecision.RejectBlocked,
@@ -1125,10 +1169,10 @@ internal static class Program
             "loop: type into 'PasswordBox' (camelCase) confirm");
         // Word continuations stay Safe: lowercase after the word means the
         // word is a prefix of a longer ordinary word ("Sender", "Sendable").
-        Expect(RiskLevel.Safe, new() { Command = "click", Name = "Sender", Role = "ListItem" },
-            "loop: click 'Sender' still safe (word boundary)");
-        Expect(RiskLevel.Safe, new() { Command = "click", Name = "Sendable", Role = "Button" },
-            "loop: click 'Sendable' safe (lowercase continuation)");
+        Expect(RiskLevel.Safe, new() { Command = "click", Name = "Sender", Role = "ListItem", ResolvedName = "Sender", ResolvedRole = "ListItem" },
+            "loop: click 'Sender' still safe (word boundary, resolved facts)");
+        Expect(RiskLevel.Safe, new() { Command = "click", Name = "Sendable", Role = "Button", ResolvedName = "Sendable", ResolvedRole = "Button" },
+            "loop: click 'Sendable' safe (lowercase continuation, resolved facts)");
         // F5 focus-shift: the focused element is merely NAMED like a
         // password field (IsPassword=false, plain TextBox) — an untargeted
         // write into it must Confirm from the focused label alone.
@@ -1304,8 +1348,321 @@ internal static class Program
                 "autostart: HKCU Run value name/key", AutostartPolicy.RunKeyPath);
         }
 
+        RunDeepSeekReviewTests();
+
         Console.WriteLine($"TESTS: {_passed} passed, {_failed} failed");
         return _failed == 0 ? 0 : 1;
+    }
+
+    private static void RunDeepSeekReviewTests()
+    {
+        // --- DS-1: targeted paste judged by the FOCUSED element ---
+        Expect(RiskLevel.Confirm, new() { Command = "paste", Name = "Username", Text = "x", FocusedIsPassword = true },
+            "DS-1: targeted paste (declared Username) into focused password field confirm");
+        Expect(RiskLevel.Confirm, new() { Command = "paste", Name = "Username", Text = "x",
+                FocusedIsPassword = true, ResolvedIsPassword = false, ResolvedIsInput = true, ResolvedName = "Username", ResolvedRole = "Edit" },
+            "DS-1: targeted paste confirm even when declared target resolves harmless (focus wins)");
+        Expect(RiskLevel.Confirm, new() { Command = "paste", Name = "Username", Text = "x",
+                FocusedIsPassword = null, FocusedIsInput = null, FocusedName = "PasswordBox" },
+            "DS-1: targeted paste into focused 'PasswordBox' label confirm (focus label judged)");
+        Expect(RiskLevel.Confirm, new() { Command = "paste", Name = "Username", Text = "x" },
+            "DS-1: targeted paste with NO focused facts confirm (destination unverified)");
+        Expect(RiskLevel.Confirm, new() { Command = "paste", Id = 5, ResolvedIsPassword = true, Text = "x" },
+            "DS-1: paste by id into password target confirm (label/input rules agree)");
+        Expect(RiskLevel.Safe, new() { Command = "paste", Name = "Username", Text = "x", FocusedIsPassword = false, FocusedIsInput = true },
+            "DS-1: targeted paste with verified non-password FOCUS safe");
+        Expect(RiskLevel.Confirm, new() { Command = "paste", Name = "Search", Text = "x", FocusedIsPassword = false, FocusedIsInput = false },
+            "DS-1: targeted paste into focused non-input confirm");
+
+        // --- DS-3: only resolved UIA facts prove safety for clicks ---
+        Expect(RiskLevel.Confirm, new() { Command = "click", Id = 9, Name = "OK", Role = "Button", ResolvedName = "Delete", ResolvedRole = "Button" },
+            "DS-3: by-id click agent-declared OK, UIA-resolved Delete -> confirm");
+        Expect(RiskLevel.Confirm, new() { Command = "click", Id = 9, Name = "CancelBtn", Role = "Button", ResolvedName = "Delete", ResolvedRole = "Button" },
+            "DS-3: by-id click agent-declared Cancel, UIA-resolved Delete -> confirm (agent label ignored)");
+        Expect(RiskLevel.Confirm, new() { Command = "click", Id = 9, Name = "CancelBtn", Role = "Button" },
+            "DS-3: by-id click with NO resolved facts confirm (declared label proves nothing)");
+        Expect(RiskLevel.Safe, new() { Command = "click", Id = 9, Name = "Delete", Role = "Button", ResolvedName = "CancelBtn", ResolvedRole = "Button" },
+            "DS-3: by-id click agent-declared Delete, UIA-resolved CancelBtn safe (resolved proof wins)");
+        Expect(RiskLevel.Confirm, new() { Command = "click", Name = "OK", Role = "Button" },
+            "DS-3: named click without resolved facts confirm");
+        Expect(RiskLevel.Safe, new() { Command = "click", Name = "Anything", Role = "Button", ResolvedName = "CancelBtn", ResolvedRole = "Button" },
+            "DS-3: named click with resolved safe facts safe");
+        // wait_target_ms: the element does not exist yet at classification
+        // time; the waiter exact-matches + re-gates at execution (dispatcher).
+        Expect(RiskLevel.Safe, new() { Command = "click", Name = "LateBtn", Role = "Button", WaitTargetMs = 5000 },
+            "DS-3: wait_target click (not-yet-existing element) safe at classify; execution re-gates the waited element");
+        Expect(RiskLevel.Safe, new() { Command = "type", Name = "LateInput", Role = "Edit", Text = "x", WaitTargetMs = 5000 },
+            "DS-3: wait_target type safe at classify; execution re-gates waited input");
+        Expect(RiskLevel.Confirm, new() { Command = "click", Name = "LateBtn", Role = "Button", WaitTargetMs = 5000,
+                ResolvedName = "Delete", ResolvedRole = "Button" },
+            "DS-3: wait_target click with resolved dangerous label still confirm");
+        Expect(RiskLevel.Confirm, new() { Command = "click", Name = "LateBtn", Role = "Button" },
+            "DS-3: same click WITHOUT wait_target_ms confirm (no shortcut)");
+
+        // --- DS-4: DangerousLabel additions + camelCase forms ---
+        foreach (var label in new[] { "Save", "Overwrite", "Confirm", "OK", "Simpan", "Timpa" })
+            Expect(RiskLevel.Confirm, new() { Command = "click", Id = 3, ResolvedName = label, ResolvedRole = "Button" },
+                $"DS-4: resolved '{label}' confirm");
+        foreach (var label in new[] { "btnSave", "SaveChanges", "ClickOK", "OKButton", "btnSimpan", "TimpaSemua", "confirmBtn" })
+            Expect(RiskLevel.Confirm, new() { Command = "click", Id = 3, Name = label, Role = "Button", ResolvedName = label, ResolvedRole = "Button" },
+                $"DS-4: resolved camelCase '{label}' confirm");
+        foreach (var label in new[] { "Savepoint", "Okay", "Confirming", "Saved", "Passwords" })
+            Expect(RiskLevel.Safe, new() { Command = "click", Id = 3, ResolvedName = label, ResolvedRole = "Button" },
+                $"DS-4: resolved '{label}' safe (lowercase continuation is a longer word)");
+        Expect(RiskLevel.Safe, new() { Command = "click", Id = 3, ResolvedName = "CancelBtn", ResolvedRole = "Button" },
+            "DS-4: resolved 'CancelBtn' still safe");
+
+        // --- DS-6: untargeted type with unreadable focus facts = Confirm ---
+        Expect(RiskLevel.Confirm, new() { Command = "type", Text = "x" },
+            "DS-6: untargeted type, focus facts all null -> confirm");
+        Expect(RiskLevel.Confirm, new() { Command = "paste", Text = "x" },
+            "DS-6: untargeted paste, focus facts all null -> confirm");
+        Expect(RiskLevel.Confirm, new() { Command = "type", Text = "x",
+                FocusedIsPassword = null, FocusedIsInput = null, FocusedName = "SearchBox" },
+            "DS-6: untargeted type, focus facts unreadable (name only) -> confirm");
+        Expect(RiskLevel.Confirm, new() { Command = "type", Text = "x",
+                FocusedIsPassword = false, FocusedIsInput = false },
+            "DS-6: untargeted type into focused non-input -> confirm");
+        Expect(RiskLevel.Safe, new() { Command = "type", Text = "x",
+                FocusedIsPassword = false, FocusedIsInput = true },
+            "DS-6: untargeted type into verified non-password input still safe");
+        Expect(RiskLevel.Safe, new() { Command = "type", Text = "x",
+                FocusedIsPassword = false, FocusedIsInput = true, FocusedName = "SearchBox" },
+            "DS-6: untargeted type into verified input 'SearchBox' still safe");
+
+        // --- DS-8: nested batch baselines bind to step IDENTITY ---
+        var nested = new ImperiumRequest
+        {
+            Command = "batch",
+            Steps = new()
+            {
+                new() { Command = "click", Id = 1, ResolvedName = "CancelBtn", ResolvedRole = "Button" },
+                new()
+                {
+                    Command = "batch",
+                    Steps = new()
+                    {
+                        new() { Command = "click", Id = 2, ResolvedName = "Delete", ResolvedRole = "Button" },
+                        new() { Command = "click", Id = 3, ResolvedName = "CancelBtn", ResolvedRole = "Button" }
+                    }
+                }
+            }
+        };
+        var baselines = RiskClassifier.CaptureStepBaselines(nested);
+        var nestedParent = nested.Steps![1];
+        var delStep = nestedParent.Steps![0];
+        var safeStep = nestedParent.Steps![1];
+        string delId = RiskClassifier.StepIdentity(delStep);
+        string safeId = RiskClassifier.StepIdentity(safeStep);
+        string? delLevel = null, safeLevel = null;
+        bool baselinesOk = baselines.TryGetValue(delId, out delLevel) && delLevel == "confirm"
+              && baselines.TryGetValue(safeId, out safeLevel) && safeLevel == "safe"
+              && RiskClassifier.StepIdentity(nested.Steps[0]) != delId;
+        Check(baselinesOk,
+            "DS-8: baselines keyed by step identity (nested Delete=confirm, nested Cancel=safe)",
+            $"del={delLevel} safe={safeLevel} keys={baselines.Count}");
+        Check(RiskClassifier.StepIdentity(new ImperiumRequest { Command = "click", Id = 3, ResolvedName = "CancelBtn" })
+              == RiskClassifier.StepIdentity(new ImperiumRequest { Command = "click", Id = 3, ResolvedName = "CancelBtn" }),
+            "DS-8: identical steps get identical identities (position-independent)", "");
+        Check(RiskClassifier.StepIdentity(new ImperiumRequest { Command = "click", Id = 3 })
+              != RiskClassifier.StepIdentity(new ImperiumRequest { Command = "click", Id = 4 }),
+            "DS-8: different selectors -> different identities", "");
+        Check(RiskClassifier.StepIdentity(new ImperiumRequest { Command = "click", Name = "Delete", Role = "Button" })
+              != RiskClassifier.StepIdentity(new ImperiumRequest { Command = "click", Name = "CancelBtn", Role = "Button" }),
+            "DS-8: different labels -> different identities", "");
+        // Identity does not leak typed text (length only).
+        string typeIdA = RiskClassifier.StepIdentity(new ImperiumRequest { Command = "type", Name = "Q", Text = "hunter2-secret" });
+        Check(!typeIdA.Contains("hunter2") && typeIdA.Length <= 64,
+            "DS-8: step identity hashes text length only (no text leak)", typeIdA);
+
+        // --- DS-7 (pure half): the one shared policy evaluator ---
+        {
+            var pol = new PolicyConfig
+            {
+                BlockedApps = new() { "evilapp" },
+                ClickOnlyApps = new() { "browser" },
+                RequireApproval = true,
+                AllowedApps = new() { "notepad" }
+            };
+            Check(!pol.EvaluateAppPolicy("evilapp", isTextOrKeyInput: false, stopped: false).Allowed,
+                "DS-7: BlockedApps refuse (shared evaluator)", "");
+            Check(pol.EvaluateAppPolicy("notepad", isTextOrKeyInput: true, stopped: false).Allowed,
+                "DS-7: approved app allowed for text (shared evaluator)", "");
+            Check(!pol.EvaluateAppPolicy("chrome", isTextOrKeyInput: false, stopped: false).Allowed,
+                "DS-7: unapproved app refused under RequireApproval", "");
+            Check(!pol.EvaluateAppPolicy(null, isTextOrKeyInput: false, stopped: false).Allowed
+                  && !pol.EvaluateAppPolicy("", isTextOrKeyInput: true, stopped: false).Allowed,
+                "DS-7: unknown process fail-closed (shared evaluator)", "");
+            Check(!pol.EvaluateAppPolicy("notepad", isTextOrKeyInput: true, stopped: true).Allowed,
+                "DS-7: stopped refuses everything (shared evaluator)", "");
+            var clone = PolicyConfig.ClonePolicy(pol);
+            clone.BlockedApps.Add("other");
+            Check(!pol.BlockedApps.Contains("other") && clone.BlockedApps.Count == pol.BlockedApps.Count + 1,
+                "DS-7: ClonePolicy deep-copies lists (no aliasing)", "");
+        }
+
+        // --- DS-5 (pure half): policy at a point is decided by the point's
+        // process — the evaluator has no declared-app override knob. ---
+        {
+            var pol = new PolicyConfig { BlockedApps = new() { "blockedapp" } };
+            // Whatever window owns the point decides; a calm declared App
+            // field on the request must never enter evaluation (dispatcher
+            // passes TargetProcessNameAtPoint only — Loop/Linux tests).
+            Check(!pol.EvaluateAppPolicy("blockedapp", isTextOrKeyInput: false, stopped: false).Allowed
+                  && pol.EvaluateAppPolicy("otherapp", isTextOrKeyInput: false, stopped: false).Allowed,
+                "DS-5: point-process verdict depends only on the real process", "");
+        }
+
+        // === UX gate fix (Gmail demo 7.5 min): dialog-safe close, edit
+        // chords, read-only-during-pending, own-cancel, panel countdown ===
+
+        // --- 1) Dialog-safe close: proven dialog context only ---
+        // Gmail compose "Save & close" / "Discard" inside a Dialog pane
+        // (NOT the main window) is Safe; the same labels on a main window,
+        // with unknown context, or via coordinates stay Confirm. Delete/
+        // Send/Pay stay Confirm everywhere. close_window/Alt+F4 stay Confirm.
+        ImperiumRequest DialogClick(string resolved, bool? inDialog, bool? isTop, long? x = null, long? y = null) =>
+            new() { Command = "click", Id = 3, ResolvedName = resolved, ResolvedRole = "Button",
+                    ResolvedIsInDialog = inDialog, ResolvedIsTopLevelWindow = isTop,
+                    X = x == null ? null : (int)x, Y = y == null ? null : (int)y };
+        foreach (var dlgLabel in new[] { "Save & close", "Save & Close", "Close", "Tutup", "Cancel", "Batal", "Discard", "Buang", "Save & Tutup" })
+            Expect(RiskLevel.Safe, DialogClick(dlgLabel, inDialog: true, isTop: false),
+                $"UX dialog: '{dlgLabel}' in dialog (not top) safe");
+        // Unknown context (nulls) fails closed for the DANGEROUS close
+        // words (Close/Tutup/Discard/Save&close). "Cancel"/"Batal" are not
+        // dangerous words, so a resolved Cancel is Safe on any window
+        // (pre-existing behaviour: resolved CancelBtn safe) — the dialog
+        // exemption matters exactly where the label would otherwise Confirm.
+        foreach (var dlgLabel in new[] { "Save & close", "Close", "Discard", "Tutup" })
+        {
+            Expect(RiskLevel.Confirm, DialogClick(dlgLabel, inDialog: null, isTop: null),
+                $"UX dialog: '{dlgLabel}' unknown context confirm (fail-closed)");
+            Expect(RiskLevel.Confirm, DialogClick(dlgLabel, inDialog: true, isTop: true),
+                $"UX dialog: '{dlgLabel}' in TOP window confirm (main-window close)");
+            Expect(RiskLevel.Confirm, DialogClick(dlgLabel, inDialog: false, isTop: false),
+                $"UX dialog: '{dlgLabel}' not-in-dialog confirm (fail-closed)");
+            Expect(RiskLevel.Confirm, DialogClick(dlgLabel, inDialog: true, isTop: null),
+                $"UX dialog: '{dlgLabel}' dialog but top unknown confirm (fail-closed)");
+        }
+        Expect(RiskLevel.Safe, DialogClick("Cancel", inDialog: null, isTop: null),
+            "UX dialog: resolved 'Cancel' safe even without dialog context (not a dangerous word)");
+        // Agent-DECLARED dialog facts never prove safety (JsonIgnore only):
+        Expect(RiskLevel.Confirm, new() { Command = "click", Id = 3, Name = "Save & close", Role = "Button",
+                ResolvedName = "Save & close", ResolvedRole = "Button" },
+            "UX dialog: declared-only Save & close without daemon container facts confirm");
+        Expect(RiskLevel.Confirm, DialogClick("Tutup dialog", inDialog: true, isTop: false),
+            "UX dialog: 'Tutup dialog' confirm (tail is 'dialog', not a close word — fail-closed)");
+        // Coordinate clicks never qualify (no resolved element):
+        Expect(RiskLevel.Confirm, new() { Command = "click", X = 100, Y = 200,
+                ResolvedName = "Save & close", ResolvedIsInDialog = true, ResolvedIsTopLevelWindow = false },
+            "UX dialog: coordinate click never dialog-safe (pixel unverifiable) confirm");
+        // Destructive/commit words stay Confirm even in a dialog:
+        foreach (var kill in new[] { "Delete", "Send", "Pay", "Kirim", "Bayar", "Submit", "Hapus", "Save" })
+            Expect(RiskLevel.Confirm, DialogClick(kill, inDialog: true, isTop: false),
+                $"UX dialog: '{kill}' in dialog still confirm (kill words never qualify)");
+        Expect(RiskLevel.Confirm, DialogClick("Delete & close", inDialog: true, isTop: false),
+            "UX dialog: 'Delete & close' still confirm (delete word present)");
+        Expect(RiskLevel.Confirm, DialogClick("Send & close", inDialog: true, isTop: false),
+            "UX dialog: 'Send & close' still confirm (send word present)");
+        Expect(RiskLevel.Confirm, new() { Command = "click", Id = 3, ResolvedName = "Close", ResolvedRole = "Button",
+                ResolvedAutomationId = "btnDelete", ResolvedIsInDialog = true, ResolvedIsTopLevelWindow = false },
+            "UX dialog: 'Close' with dangerous automation-id confirm (automation-id judged too)");
+        // Window-level close + Alt+F4 stay Confirm:
+        Expect(RiskLevel.Confirm, new() { Command = "close_window", App = "chrome" }, "UX: close_window still confirm");
+        Expect(RiskLevel.Confirm, new() { Command = "key", Keys = "alt+f4" }, "UX: alt+f4 still confirm");
+        // Batch of a dialog-safe step is Safe overall:
+        Expect(RiskLevel.Safe, new() { Command = "batch", Steps = new() {
+                new() { Command = "click", Id = 3, ResolvedName = "Save & close", ResolvedRole = "Button",
+                        ResolvedIsInDialog = true, ResolvedIsTopLevelWindow = false },
+                new() { Command = "apps" } } },
+            "UX dialog: batch with dialog-safe step safe");
+
+        // --- 2) Edit chords: ctrl+a/c/v/x/z/w Safe; ctrl+s/q still Confirm ---
+        foreach (var k in new[] { "ctrl+a", "ctrl+c", "ctrl+v", "ctrl+x", "ctrl+z", "ctrl+w" })
+            Expect(RiskLevel.Safe, new() { Command = "key", Keys = k }, $"UX keys: '{k}' safe");
+        foreach (var k in new[] { "ctrl+s", "ctrl+q", "alt+f4", "delete", "shift+delete", "ctrl+alt+f12" })
+            Expect(RiskLevel.Confirm, new() { Command = "key", Keys = k }, $"UX keys: '{k}' still confirm");
+        Expect(RiskLevel.Confirm, new() { Command = "key", Keys = "ctrl+shift+z" },
+            "UX keys: ctrl+shift+z confirm (only exact ctrl+a/c/v/x/z/w chips are Safe)");
+
+        // --- 4) cancel_pending: Safe classify; store enforces own/active ---
+        Expect(RiskLevel.Safe, new() { Command = "cancel_pending", PendingId = "x", AgentId = "agent-A" },
+            "UX cancel: cancel_pending classifies Safe (abandon only)");
+        Expect(RiskLevel.Safe, new() { Command = "cancel_pending" },
+            "UX cancel: cancel_pending without id Safe at classify (store decides)");
+        {
+            var t0ux = new DateTimeOffset(2026, 12, 24, 0, 0, 0, TimeSpan.Zero);
+            var store = new PendingConfirmationStore();
+            var ownerReq = new ImperiumRequest { Command = "click", Id = 1, ResolvedName = "Delete", ResolvedRole = "Button", AgentId = "agent-A" };
+            store.TryCreate(ownerReq, "click 'Delete'", "destructive", RiskLevel.Confirm,
+                null, null, t0ux, out var ownRec, out _, () => "pend-own");
+            Check(ownRec != null && ownRec.OwnerAgentId == "agent-A",
+                "UX cancel: owner stamped from request AgentId at creation", $"owner={ownRec?.OwnerAgentId}");
+            // Other agent / no agent id: refused, still Pending.
+            bool other = store.TryCancelOwn("pend-own", "agent-B", t0ux.AddSeconds(2), out var otherRec, out var otherCode);
+            Check(!other && otherCode == "not_owner" && otherRec != null && otherRec.Status == PendingStatus.Pending
+                  && store.Active(t0ux.AddSeconds(2)) != null,
+                "UX cancel: other agent refused (not_owner), still active", $"code={otherCode}");
+            bool anon = store.TryCancelOwn("pend-own", null, t0ux.AddSeconds(2), out _, out var anonCode);
+            Check(!anon && anonCode == "not_owner", "UX cancel: missing agent_id refused when owner recorded", $"code={anonCode}");
+            // Owner cancels (no physical approval needed): Cancelled + slot frees, never Executing/Completed.
+            bool own = store.TryCancelOwn("pend-own", "agent-A", t0ux.AddSeconds(3), out var ownCancelled, out var ownCode);
+            Check(own && ownCode == null && ownCancelled != null && ownCancelled.Status == PendingStatus.Cancelled
+                  && ownCancelled.ResolutionReason == "cancelled_by_owner"
+                  && store.Active(t0ux.AddSeconds(3)) == null
+                  && store.EvaluateGate("apps", RiskLevel.Safe, t0ux.AddSeconds(3)) == PendingGateDecision.Allow,
+                "UX cancel: owner cancels own pending, gate reopens, nothing executed",
+                $"ok={own} code={ownCode} status={ownCancelled?.Status}");
+            bool again = store.TryCancelOwn("pend-own", "agent-A", t0ux.AddSeconds(4), out _, out var againCode);
+            Check(!again && againCode == "not_pending", "UX cancel: second cancel refused (already resolved)", $"code={againCode}");
+            // Unknown id + Executing record are refused too.
+            bool unknown = store.TryCancelOwn("nope", "agent-A", t0ux.AddSeconds(5), out _, out var unkCode);
+            Check(!unknown && unkCode == "pending_not_found", "UX cancel: unknown id refused", $"code={unkCode}");
+            var store2 = new PendingConfirmationStore();
+            store2.TryCreate(ownerReq, "click 'Delete'", "destructive", RiskLevel.Confirm,
+                null, null, t0ux, out _, out _, () => "pend-exec2");
+            store2.TryApprove("pend-exec2", t0ux.AddSeconds(2), out _, out _);
+            bool execCancel = store2.TryCancelOwn("pend-exec2", "agent-A", t0ux.AddSeconds(3), out _, out var execCode);
+            Check(!execCancel && execCode == "not_pending"
+                  && store2.Get("pend-exec2", t0ux.AddSeconds(3))?.Status == PendingStatus.Executing,
+                "UX cancel: Executing (approved) refuses agent-cancel (physical approve already happened)",
+                $"code={execCode}");
+            // Legacy pending without owner: exact active id still cancels.
+            var store3 = new PendingConfirmationStore();
+            store3.TryCreate(new ImperiumRequest { Command = "click", Name = "Delete", Role = "Button" },
+                "click 'Delete'", "destructive", RiskLevel.Confirm,
+                null, null, t0ux, out var legacyRec, out _, () => "pend-legacy");
+            Check(legacyRec != null && legacyRec.OwnerAgentId == null,
+                "UX cancel: legacy pending records no owner", $"owner={legacyRec?.OwnerAgentId ?? "(null)"}");
+            bool legacy = store3.TryCancelOwn("pend-legacy", null, t0ux.AddSeconds(2), out var legacyCancelled, out _);
+            Check(legacy && legacyCancelled != null && legacyCancelled.Status == PendingStatus.Cancelled,
+                "UX cancel: ownerless legacy pending cancellable by exact active id", $"status={legacyCancelled?.Status}");
+            // Cancel never approves: TryApprove after cancel must fail.
+            bool approveAfterCancel = store3.TryApprove("pend-legacy", t0ux.AddSeconds(3), out _, out var acCode);
+            Check(!approveAfterCancel && acCode == "not_pending",
+                "UX cancel: cancelled pending can never be approved/executed", $"code={acCode}");
+        }
+
+        // --- 5) Panel countdown (pure): ceil seconds, visible expiry ---
+        Check(ConfirmCountdown.RemainingSeconds(30000, 0) == 30
+              && ConfirmCountdown.RemainingSeconds(30000, 1000) == 29
+              && ConfirmCountdown.RemainingSeconds(30000, 29001) == 1
+              && ConfirmCountdown.RemainingSeconds(30000, 30000) == 0
+              && ConfirmCountdown.RemainingSeconds(30000, 31000) == 0,
+            "UX countdown: expiry seconds ceil (30..1..0)", "");
+        Check(ConfirmCountdown.ApproveWaitSeconds(1000, 0) == 1
+              && ConfirmCountdown.ApproveWaitSeconds(1000, 1) == 1
+              && ConfirmCountdown.ApproveWaitSeconds(1000, 1000) == 0
+              && ConfirmCountdown.ApproveWaitSeconds(1000, 2000) == 0,
+            "UX countdown: approve lockout seconds ceil (1..0)", "");
+        Check(ConfirmCountdown.Describe(30) == "Berakhir dalam 30 detik — tanpa klik = ditolak."
+              && ConfirmCountdown.Describe(1) == "Berakhir dalam 1 detik — tanpa klik = ditolak."
+              && ConfirmCountdown.Describe(0).StartsWith("Kedaluarsa", StringComparison.Ordinal),
+            "UX countdown: panel line names the expiry countdown", ConfirmCountdown.Describe(30));
+        Check(IslandText.Describe(new ImperiumRequest { Command = "cancel_pending" }) == "Cancelling confirmation",
+            "UX cancel: island describes cancel_pending", "");
+        Check(TelemetryPolicy.SafeSummary(new ImperiumRequest { Command = "cancel_pending", PendingId = "secret-id", AgentId = "agent-secret" }) == "cancel_pending",
+            "UX cancel: telemetry never logs pending/agent ids", "");
     }
 
     private static void Expect(RiskLevel level, ImperiumRequest req, string name)

@@ -35,13 +35,23 @@ the request as a pending action and replies:
   the currently active pending). Statuses: `pending`, `executing`,
   `completed`, `rejected`, `expired`, `cancelled`. This is a lookup only —
   it cannot approve anything.
-- While a pending is active, every other agent command (even read-only
-  ones) is frozen: Safe commands return `pending_active`, new Confirm
-  commands return `busy`. Only `stop` and `pending_status` pass. Wait for
-  the user, or call `stop` if you must cancel.
+- While a pending is active, **read-only commands keep running**
+  (`snapshot`/`observe`/`screenshot`/`diff`/`apps`/`status`/`pending_status`/
+  waits/`move`/`scroll`): keep observing instead of freezing for the full
+  30 s. **Writes** are refused: a new Confirm verdict returns `busy`, other
+  writes return `pending_active`. `stop` always passes.
+- **Cancel your own pending without waiting**: `imperium_cancel_pending`
+  (`pending_id`; add your `agent_id` when you set one at creation) abandons
+  YOUR pending — it executes NOTHING (approve stays physical-only). Another
+  agent's pending returns `code=not_owner`; an already-resolved id returns
+  `not_pending`. Prefer this over `stop` when only the one pending must go.
 - A request carrying `out_path` always needs confirmation (it writes a
   file), as do coordinate clicks, destructive labels (Delete/Send/Pay/...),
-  password fields, `launch`, `close`, `drag`, `do`, and voice `listen`.
+  password fields, `launch`, `close`/`close_window`, `drag`, `do`, and voice
+  `listen`. Dialog-internal close/cancel buttons (`Save & close`, `Discard`,
+  `Cancel` inside a compose dialog — daemon-proven dialog context) and the
+  editing chords `ctrl+a/c/v/x/z/w` are Safe; `ctrl+s` and `alt+f4` stay
+  gated.
 - **Resume is physical-only.** There is deliberately **no**
   `imperium_resume` tool/command for agents: the agent channel is
   indistinguishable from an agent, so resume/reset are **Blocked**. After
@@ -115,6 +125,7 @@ $imp = 'C:\path\to\imperium\dist\imperium.exe'
 & $imp snapshot --app Notepad --som --image --out snap.jpg
 & $imp batch --hwnd 12345 --steps '[{"command":"set_value","id":3,"text":"Hello"}]'
 & $imp pending_status --pending-id <id>
+& $imp cancel_pending --pending-id <id> [--agent-id A]
 ```
 
 ## Direct HTTP / WebSocket (for custom harnesses)

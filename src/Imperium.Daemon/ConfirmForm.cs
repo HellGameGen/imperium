@@ -102,7 +102,7 @@ internal sealed class ConfirmForm : Form
 
         long tick = nowMs;
         bool approveReady = tick >= panel.ApproveAtMs;
-        int remainSec = (int)Math.Max(0, (panel.ExpiresAtMs - tick + 999) / 1000);
+        int remainSec = ConfirmCountdown.RemainingSeconds(panel.ExpiresAtMs, tick);
 
         float localApproveX = approveRect.X - rect.X;
         float localRejectX = rejectRect.X - rect.X;
@@ -129,11 +129,14 @@ internal sealed class ConfirmForm : Form
             IslandForm.FillRoundedRect(g, rf, localRejectX, by, ButtonWidth, ButtonHeight, 8);
             IslandForm.DrawRoundedRect(g, rb, localRejectX, by, ButtonWidth, ButtonHeight, 8);
         }
+        // Expiry countdown (visible, per-second): the panel is repainted
+        // every tick while shown, so this counts down live. The approve
+        // lockout countdown rides the button label until ready.
         using var btnFont = new Font("Segoe UI", 9.5f, FontStyle.Bold);
-        string approveLabel = approveReady ? "Approve" : $"Approve ({Math.Max(0, (panel.ApproveAtMs - tick + 999) / 1000)}s)";
+        string approveLabel = approveReady ? "Approve" : $"Approve ({ConfirmCountdown.ApproveWaitSeconds(panel.ApproveAtMs, tick)}s)";
         g.DrawString(approveLabel, btnFont, fg, localApproveX + 12, by + 8);
         g.DrawString("Reject", btnFont, fg, localRejectX + 12, by + 8);
-        g.DrawString($"Berakhir dalam {remainSec} detik — tanpa klik = ditolak.", bodyFont, dim, 16, by + 6);
+        g.DrawString(ConfirmCountdown.Describe(remainSec), bodyFont, dim, 16, by + 6);
         return bmp;
     }
 

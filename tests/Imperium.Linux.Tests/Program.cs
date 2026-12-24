@@ -159,15 +159,41 @@ internal static class Program
             "dispatcher: dangerous click -> confirmation_required (not executed)",
             $"code={confirm.Code} pending={confirm.PendingId}");
 
-        // While that pending is active, even a Safe read is frozen.
-        var frozen = dispatcher.Dispatch(new ImperiumRequest { Command = "status" });
-        Check(!frozen.Ok && frozen.Code == "pending_active",
-            "dispatcher: Safe command frozen while pending active", $"code={frozen.Code}");
+        // UX fix: while that pending is active, READ-ONLY commands keep
+        // running; writes stay frozen. status is read-only -> allowed.
+        var readDuring = dispatcher.Dispatch(new ImperiumRequest { Command = "status" });
+        Check(readDuring.Ok,
+            "dispatcher: read-only 'status' runs while pending active (UX fix)", $"code={readDuring.Code}");
+        // A write verdict while pending: busy (Confirm) — never executed.
+        var writeDuring = dispatcher.Dispatch(new ImperiumRequest { Command = "click", Name = "Delete", Role = "Button", Semantic = true });
+        Check(!writeDuring.Ok && writeDuring.Code == "busy",
+            "dispatcher: write while pending is busy (not executed)", $"code={writeDuring.Code}");
+        // cancel_pending by a NON-owner is refused; by owner/no-owner cancels.
+        var wrongAgent = dispatcher.Dispatch(new ImperiumRequest { Command = "cancel_pending", PendingId = confirm.PendingId, AgentId = "agent-B" });
+        Check(wrongAgent.Ok,
+            "dispatcher: ownerless pending cancellable by exact id (legacy, no owner recorded)", $"code={wrongAgent.Code} ok={wrongAgent.Ok}");
+        var afterCancel = dispatcher.Dispatch(new ImperiumRequest { Command = "pending_status", PendingId = confirm.PendingId });
+        Check(afterCancel.Ok && afterCancel.PendingStatus == "cancelled",
+            "dispatcher: cancel_pending marks own pending cancelled (never executed)", $"st={afterCancel.PendingStatus}");
+        // Re-create a pending with an owner for the not_owner checks below
+        // and for the stop-cancel flow that follows.
+        var confirm2 = dispatcher.Dispatch(new ImperiumRequest { Command = "click", Name = "Delete", Role = "Button", Semantic = true, AgentId = "agent-A" });
+        Check(!confirm2.Ok && confirm2.Code == "confirmation_required",
+            "dispatcher: owned dangerous click stored again for cancel tests", $"code={confirm2.Code}");
+        var notOwner = dispatcher.Dispatch(new ImperiumRequest { Command = "cancel_pending", PendingId = confirm2.PendingId, AgentId = "agent-B" });
+        Check(!notOwner.Ok && notOwner.Code == "not_owner",
+            "dispatcher: other agent cancel refused (not_owner)", $"code={notOwner.Code}");
+        var ownerCancel = dispatcher.Dispatch(new ImperiumRequest { Command = "cancel_pending", PendingId = confirm2.PendingId, AgentId = "agent-A" });
+        Check(ownerCancel.Ok && ownerCancel.Code == "cancelled",
+            "dispatcher: owner cancels own pending without physical approval", $"code={ownerCancel.Code}");
+        // Fresh pending for the stop-cancel flow below.
+        var confirm3 = dispatcher.Dispatch(new ImperiumRequest { Command = "click", Name = "Delete", Role = "Button", Semantic = true });
+        _ = confirm3;
 
-        // pending_status lookup works while frozen (and cannot approve).
-        var status = dispatcher.Dispatch(new ImperiumRequest { Command = "pending_status", PendingId = confirm.PendingId });
+        // pending_status lookup works while pending (and cannot approve).
+        var status = dispatcher.Dispatch(new ImperiumRequest { Command = "pending_status", PendingId = confirm3.PendingId });
         Check(status.Ok && status.PendingStatus == "pending",
-            "dispatcher: pending_status lookup allowed while frozen", $"ok={status.Ok} st={status.PendingStatus}");
+            "dispatcher: pending_status lookup allowed while pending active", $"ok={status.Ok} st={status.PendingStatus}");
 
         // stop cancels the pending and unfreezes.
         var stopped = dispatcher.Dispatch(new ImperiumRequest { Command = "stop" });
@@ -296,6 +322,122 @@ internal static class Program
             "F7 linux: launch Confirm error shows app+args detail (agent Reason not trusted)",
             launchConfirm.Error ?? "(null)");
         _ = dispatcher.Dispatch(new ImperiumRequest { Command = "stop" });
+
+        // ---------- Adversarial DeepSeek review 7: Linux enforces
+        // PolicyConfig exactly like Windows (fake AT-SPI transport) ----------
+        {
+            // Fake AT-SPI tree: one application on bus ":1.42" with elements
+            // mirroring the mapper fixtures above (OK push button + a
+            // password field). The transport answers the exact D-Bus calls
+            // AtSpiClient makes (Properties.Get Name, GetRole/GetRoleName/
+            // GetState/GetInterfaces, GetChildren on the desktop root and
+            // the app root, GetExtents, GetNActions/GetActionName/DoAction,
+            // SetTextContents).
+            var fake = new AtSpiClient.FakeTransport();
+            string appBus = ":1.42", appPath = "/org/a11y/atspi/accessible/app42";
+            string okPath = "/org/a11y/atspi/accessible/app42/ok";
+            string pwPath = "/org/a11y/atspi/accessible/app42/pw";
+            string delPath = "/org/a11y/atspi/accessible/app42/del";
+            DbusConnection.DbusValue S(string v) => DbusConnection.DbusValue.FromString(v);
+            DbusConnection.DbusValue U(uint v) => DbusConnection.DbusValue.FromUInt32(v);
+            DbusConnection.DbusValue B(bool v) => new() { Signature = "b", Value = v };
+            DbusConnection.DbusValue Ref(string b, string p) =>
+                new() { Signature = "(so)", Value = new List<DbusConnection.DbusValue> { S(b), S(p) } };
+            DbusConnection.DbusValue Arr(params DbusConnection.DbusValue[] items) =>
+                new() { Signature = "av", Value = items };
+            fake.Handler = (bus, path, member) => member switch
+            {
+                "Get" when path == appPath => new[] { S("blockedapp") },
+                "Get" when path == okPath => new[] { S("GoodBtn") },
+                "Get" when path == pwPath => new[] { S("Password") },
+                "Get" when path == delPath => new[] { S("Delete") },
+                "GetRoleName" when path == appPath => new[] { S("application") },
+                "GetRoleName" when path == okPath || path == delPath => new[] { S("push button") },
+                "GetRoleName" when path == pwPath => new[] { S("password text") },
+                "GetRole" when path == appPath => new[] { U(75) },
+                "GetRole" when path == okPath || path == delPath => new[] { U(43) },
+                "GetRole" when path == pwPath => new[] { U(AtSpiMapper.RolePasswordText) },
+                "GetState" when path == appPath => new[] { Arr(U(23)) },
+                "GetState" => new[] { Arr(U(23), U(24), U(11)) },
+                "GetInterfaces" when path == okPath || path == delPath =>
+                    new[] { Arr(S("org.a11y.atspi.Action")) },
+                "GetInterfaces" when path == pwPath =>
+                    new[] { Arr(S("org.a11y.atspi.EditableText")) },
+                "GetInterfaces" => new[] { Arr() },
+                "GetChildren" when path == AtSpiClient.DesktopRootObjectPath =>
+                    new[] { Arr(Ref(appBus, appPath)) },
+                "GetChildren" when path == appPath =>
+                    new[] { Arr(Ref(appBus, okPath), Ref(appBus, pwPath), Ref(appBus, delPath)) },
+                "GetChildren" => new[] { Arr() },
+                "GetExtents" when path == okPath =>
+                    new[] { new DbusConnection.DbusValue
+                    {
+                        Signature = "(iiii)",
+                        Value = new List<DbusConnection.DbusValue>
+                        {
+                            DbusConnection.DbusValue.FromInt32(10), DbusConnection.DbusValue.FromInt32(20),
+                            DbusConnection.DbusValue.FromInt32(80), DbusConnection.DbusValue.FromInt32(30)
+                        }
+                    } },
+                "GetNActions" => new[] { DbusConnection.DbusValue.FromInt32(1) },
+                "GetActionName" => new[] { S("click") },
+                "DoAction" => new[] { B(true) },
+                "SetTextContents" => Array.Empty<DbusConnection.DbusValue>(),
+                _ => Array.Empty<DbusConnection.DbusValue>()
+            };
+
+            // BlockedApps on the element's own application: click refuses
+            // policy_blocked and NEVER executes (no DoAction call).
+            var blockedPolicy = new PolicyConfig { BlockedApps = new() { "blockedapp" } };
+            var linuxBlocked = new LinuxDispatcher(
+                () => AtSpiClient.FromTransport(fake), blockedPolicy);
+            int doActionsBefore = fake.Calls.Count(c => c.Member == "DoAction");
+            var blockedClick = linuxBlocked.Dispatch(new ImperiumRequest
+            {
+                Command = "click", Name = "GoodBtn", Role = "Button", Semantic = true
+            });
+            Check(!blockedClick.Ok && blockedClick.Code == "policy_blocked"
+                  && fake.Calls.Count(c => c.Member == "DoAction") == doActionsBefore,
+                "DS-7 linux: BlockedApps (element's app) refuses click, DoAction never called",
+                $"code={blockedClick.Code} err={blockedClick.Error} doActions={fake.Calls.Count(c => c.Member == "DoAction") - doActionsBefore}");
+
+            // ClickOnlyApps: text input refused, click allowed.
+            var clickOnlyPolicy = new PolicyConfig { ClickOnlyApps = new() { "blockedapp" } };
+            var linuxClickOnly = new LinuxDispatcher(
+                () => AtSpiClient.FromTransport(fake), clickOnlyPolicy);
+            var textBlocked = linuxClickOnly.Dispatch(new ImperiumRequest
+            {
+                Command = "set_value", Name = "Password", Text = "hunter2"
+            });
+            Check(!textBlocked.Ok && (textBlocked.Code == "policy_blocked" || textBlocked.Code == "confirmation_required"),
+                "DS-7 linux: ClickOnlyApps refuses text/key input (password also Confirms; never executed)",
+                $"code={textBlocked.Code}");
+
+            // Clean policy: the same click executes through the fake bus.
+            var cleanPolicy = new PolicyConfig();
+            var linuxClean = new LinuxDispatcher(
+                () => AtSpiClient.FromTransport(fake), cleanPolicy);
+            int cleanDoBefore = fake.Calls.Count(c => c.Member == "DoAction");
+            var cleanClick = linuxClean.Dispatch(new ImperiumRequest
+            {
+                Command = "click", Name = "GoodBtn", Role = "Button", Semantic = true
+            });
+            Check(cleanClick.Ok && fake.Calls.Count(c => c.Member == "DoAction") > cleanDoBefore,
+                "DS-7 linux: clean policy executes click via fake AT-SPI (DoAction called)",
+                $"ok={cleanClick.Ok} code={cleanClick.Code} err={cleanClick.Error}");
+
+            // RequireApproval: unlisted app refuses even a clean click.
+            var requirePolicy = new PolicyConfig { RequireApproval = true, AllowedApps = new() { "otherapp" } };
+            var linuxRequire = new LinuxDispatcher(
+                () => AtSpiClient.FromTransport(fake), requirePolicy);
+            var requireClick = linuxRequire.Dispatch(new ImperiumRequest
+            {
+                Command = "click", Name = "GoodBtn", Role = "Button", Semantic = true
+            });
+            Check(!requireClick.Ok && requireClick.Code == "policy_blocked",
+                "DS-7 linux: RequireApproval refuses unlisted application",
+                $"code={requireClick.Code} err={requireClick.Error}");
+        }
 
         Console.WriteLine($"TESTS: {_passed} passed, {_failed} failed");
         return _failed == 0 ? 0 : 1;

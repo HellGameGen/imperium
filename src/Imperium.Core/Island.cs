@@ -144,6 +144,8 @@ public static class IslandText
                 return "Updating policy";
             case "pending_status":
                 return "Checking confirmation";
+            case "cancel_pending":
+                return "Cancelling confirmation";
             case "status" or "health" or "ping":
                 return "Checking status";
             case "shutdown":
@@ -477,4 +479,42 @@ public static class AutostartPolicy
 
     public static bool IsEnabled(string? currentValue) =>
         !string.IsNullOrWhiteSpace(currentValue);
+}
+
+/// <summary>
+/// Pure confirmation-panel countdown math (UX fix: expiry must be
+/// VISIBLE). All times are caller-supplied millisecond ticks (daemon:
+/// Environment.TickCount64; tests: fixed values), so the panel text is
+/// deterministic and unit-testable on Linux:
+///   RemainingSeconds — ceil of the remaining TTL (30 at show, 1 in the
+///                      last second, 0 at/after expiry);
+///   ApproveWaitSeconds — ceil of the remaining 1 s lockout (1 at show,
+///                      0 once approve is enabled);
+///   Describe — the exact panel line ("Berakhir dalam N detik …").
+/// </summary>
+public static class ConfirmCountdown
+{
+    /// <summary>Whole seconds remaining until expiry, rounded UP so the
+    /// panel never shows 0 while time still remains (0 only at expiry).</summary>
+    public static int RemainingSeconds(long expiresAtMs, long nowMs)
+    {
+        long ms = expiresAtMs - nowMs;
+        if (ms <= 0) return 0;
+        return (int)((ms + 999) / 1000);
+    }
+
+    /// <summary>Seconds until Approve unlocks (1 s lockout), rounded UP
+    /// (0 once ready).</summary>
+    public static int ApproveWaitSeconds(long approveAtMs, long nowMs)
+    {
+        long ms = approveAtMs - nowMs;
+        if (ms <= 0) return 0;
+        return (int)((ms + 999) / 1000);
+    }
+
+    /// <summary>Panel line for the expiry countdown.</summary>
+    public static string Describe(int remainingSeconds) =>
+        remainingSeconds <= 0
+            ? "Kedaluarsa — tanpa klik = ditolak."
+            : $"Berakhir dalam {remainingSeconds} detik — tanpa klik = ditolak.";
 }

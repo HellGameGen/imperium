@@ -568,6 +568,132 @@ internal sealed class UiaEngine
         catch { return string.Empty; }
     }
 
+    /// <summary>True when an element's UIA class name is a dialog class
+    /// (Win32 "#32770", WinForms/WPF dialog hosts, Chrome/Electron compose
+    /// dialogs surface as Window/Dialog panes). Pure string test.</summary>
+    internal static bool IsDialogClassName(string? className)
+    {
+        if (string.IsNullOrWhiteSpace(className)) return false;
+        var c = className.Trim();
+        return c.Equals("#32770", StringComparison.OrdinalIgnoreCase)
+            || c.Contains("Dialog", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>Daemon-filled container context for ONE resolved element
+    /// (dialog-safe close gate): walks the ancestor chain and reports
+    ///   IsInDialog        — an ancestor (strictly above the element, or
+    ///                       the element itself when it IS a dialog pane)
+    ///                       is a UIA Window/Dialog whose role is Dialog or
+    ///                       whose class name is a dialog class, OR a
+    ///                       pane/group named like a dialog container;
+    ///   IsTopLevelWindow  — the NEAREST window ancestor is the request's
+    ///                       top-level window (the element is a direct
+    ///                       descendant of the main window with NO dialog
+    ///                       pane between it and the top), true; a dialog
+    ///                       ancestor was found BELOW the top, false;
+    ///                       null when no window ancestor could be read.
+    ///   ContainerRole/Name— nearest dialog-or-window ancestor's role+name.
+    /// Fail-closed: any read failure leaves the booleans null (unknown),
+    /// and the classifier then Confirms. Bounded walk (64 ancestors,
+    /// try/catch per step) so a deep/broken tree cannot hang dispatch.
+    /// <paramref name="topHwnd"/> is the request's target window handle
+    /// (null when unknown — then IsTopLevelWindow stays null unless a
+    /// dialog ancestor proves the element is below the top).</summary>
+    internal static (bool? IsInDialog, bool? IsTopLevelWindow, string? Role, string? Name)
+        ContainerContext(AutomationElement el, long? topHwnd)
+    {
+        try
+        {
+            bool? isInDialog = null;
+            bool? isTop = null;
+            string? cRole = null, cName = null;
+            AutomationElement? cur = el;
+            for (int depth = 0; depth < 64 && cur != null; depth++)
+            {
+                string? role = null, name = null, cls = null;
+                nint native = nint.Zero;
+                try { role = RoleOf(cur); } catch { }
+                try { name = NameOf(cur); } catch { }
+                try { cls = cur.GetCurrentPropertyValue(AutomationElement.ClassNameProperty) as string; } catch { }
+                try
+                {
+                    var h = cur.GetCurrentPropertyValue(AutomationElement.NativeWindowHandleProperty);
+                    if (h is int hv) native = new nint(hv);
+                }
+                catch { }
+
+                bool isDialog = string.Equals(role, "Dialog", StringComparison.OrdinalIgnoreCase)
+                    || IsDialogClassName(cls);
+                bool isWindow = string.Equals(role, "Window", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(role, "Dialog", StringComparison.OrdinalIgnoreCase)
+                    || IsDialogClassName(cls);
+
+                if (isDialog && isInDialog == null)
+                {
+                    isInDialog = true;
+                    cRole = role;
+                    cName = name;
+                    // A dialog ancestor that is NOT the request's top
+                    // window proves the element is below the main window.
+                    if (topHwnd.HasValue && topHwnd.Value != 0 && native != nint.Zero
+                        && native.ToInt64() != topHwnd.Value)
+                        isTop = false;
+                    else if (topHwnd == null || topHwnd.Value == 0)
+                        isTop = false; // dialog pane exists below an unknown top: still a dialog context
+                }
+                if (isWindow && isTop == null)
+                {
+                    // Nearest window ancestor reached without passing a
+                    // dialog: the element belongs to that window. It is
+                    // the top-level window iff it is the request's target
+                    // (or no dialog was found at all above the element).
+                    if (isInDialog == true)
+                    {
+                        isTop = false;
+                    }
+                    else if (topHwnd.HasValue && topHwnd.Value != 0 && native != nint.Zero)
+                    {
+                        isTop = native.ToInt64() == topHwnd.Value;
+                    }
+                    else if (isInDialog == null)
+                    {
+                        // No dialog ancestor and no known top: unknown.
+                        isTop = null;
+                    }
+                    if (isTop != null)
+                    {
+                        cRole ??= role;
+                        cName ??= name;
+                        break;
+                    }
+                    // Keep walking: a higher dialog pane may still exist
+                    // (window inside window), bounded by the loop cap.
+                    if (isInDialog == null && topHwnd == null)
+                    {
+                        // Cannot decide top-ness without a top handle and
+                        // no dialog found yet: keep looking for a dialog;
+                        // if none exists the result stays dialog=false/top=null
+                        // (fail-closed Confirm) which is the safe outcome.
+                    }
+                }
+                try { cur = TreeWalker.RawViewWalker.GetParent(cur); }
+                catch { break; }
+            }
+            if (isInDialog == null) isInDialog = false;
+            // If we never proved top-ness, leave it null: the classifier
+            // requires IsTopLevelWindow==false PLUS IsInDialog==true, so a
+            // dialog element with unknown top still fails closed UNLESS a
+            // dialog ancestor was found (isInDialog) — in that case the
+            // dialog branch above already set isTop=false when the dialog
+            // native handle differs from the top or the top is unknown.
+            return (isInDialog, isTop, cRole, cName);
+        }
+        catch
+        {
+            return (null, null, null, null);
+        }
+    }
+
     private static string Truncate(string s, int max) =>
         s.Length <= max ? s : s[..max] + "...";
 }

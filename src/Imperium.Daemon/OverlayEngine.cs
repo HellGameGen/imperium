@@ -340,6 +340,18 @@ internal sealed class OverlayEngine : IDisposable
 
     public bool HasConfirmation { get { lock (_stateLock) return _confirmPanel != null; } }
 
+    /// <summary>Seconds until the confirmation panel expires (countdown
+    /// shown on the panel; -1 when no panel). Pure read of panel state —
+    /// the render pass formats it; exposed for tests/diagnostics.</summary>
+    public int ConfirmRemainingSeconds(long nowMs)
+    {
+        lock (_stateLock)
+        {
+            if (_confirmPanel == null) return -1;
+            return ConfirmCountdown.RemainingSeconds(_confirmPanel.ExpiresAtMs, nowMs);
+        }
+    }
+
     /// <summary>Live confirmation button rects for the WH_MOUSE_LL hook.</summary>
     public (RectInfo? Approve, RectInfo? Reject) ConfirmationButtons()
     {
@@ -517,13 +529,33 @@ internal sealed class OverlayEngine : IDisposable
 
     // ------------------------------------------------------------ UI thread tick
 
+    /// <summary>Wakes the UI thread AND renders one frame immediately.
+    /// BUGFIX (panel never rendered in screenshots): WakeUi used to only
+    /// set _dirty via BeginInvoke — when the island was idle the WinForms
+    /// timer was STOPPED (TickAndRender stops it whenever nothing
+    /// animates), so nothing ever called TickAndRender again and the
+    /// confirmation frame was never painted. ShowConfirmation (and every
+    /// other state change) now marshals a direct TickAndRender call on
+    /// the UI thread, which also (re)starts the timer via
+    /// SetTimerRunning because a confirm panel sets needsTimer. The
+    /// countdown text needs periodic repaints, so the timer keeps
+    /// running while a panel is up (16 ms tick; idle cost unchanged).</summary>
     private void WakeUi()
     {
         try
         {
             if (_form == null || _form.IsDisposed || !_form.IsHandleCreated || _disposed) return;
             if (_form.InvokeRequired)
-                _form.BeginInvoke(() => { _dirty = true; });
+                _form.BeginInvoke(() =>
+                {
+                    _dirty = true;
+                    TickAndRender();
+                });
+            else
+            {
+                _dirty = true;
+                TickAndRender();
+            }
         }
         catch { }
     }
@@ -630,6 +662,11 @@ internal sealed class OverlayEngine : IDisposable
         catch { }
 
         // Confirmation frame (separate window), with fresh button rects.
+        // Show BEFORE PresentLayeredBitmap: UpdateLayeredWindow on a
+        // never-shown (invisible) layered window has no visible surface —
+        // the panel stayed invisible in screenshots even when rendered.
+        // Bounds are pinned to the panel rect (bottom-center) here, on the
+        // UI thread, so Show() lands at the right place on every frame.
         if (confirm != null && _confirmForm != null && !_confirmForm.IsDisposed)
         {
             try
@@ -641,8 +678,14 @@ internal sealed class OverlayEngine : IDisposable
                     _confirmApproveRect = approve;
                     _confirmRejectRect = reject;
                 }
+                if (!_confirmForm.Visible)
+                {
+                    var pr = _confirmForm.PanelRect();
+                    _confirmForm.Location = new System.Drawing.Point(pr.X, pr.Y);
+                    _confirmForm.Size = new System.Drawing.Size(pr.Width, pr.Height);
+                    _confirmForm.Show();
+                }
                 if (cbmp != null) _confirmForm.PresentLayeredBitmap(cbmp);
-                if (!_confirmForm.Visible) _confirmForm.Show();
             }
             catch { }
         }

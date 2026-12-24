@@ -20,14 +20,63 @@ namespace Imperium.Linux;
 /// </summary>
 internal sealed class AtSpiClient : IDisposable
 {
-    private readonly DbusConnection _a11y;
     private readonly TimeSpan _timeout;
+
+    /// <summary>Test seam: a fake transport (see <see cref="FakeTransport"/>)
+    /// stands in for the D-Bus connection, so the dispatcher's policy and
+    /// gate paths run on fake data without a desktop. Null in production.</summary>
+    internal interface ITransport
+    {
+        DbusConnection.DbusValue[] Invoke(string bus, string path, string iface, string member, DbusConnection.DbusValue[] args, string signature, TimeSpan timeout);
+        void Dispose();
+    }
+
+    /// <summary>Records calls and answers from per-member handlers; used by
+    /// tests to stand up a fake AT-SPI tree (applications + elements).</summary>
+    internal sealed class FakeTransport : ITransport
+    {
+        public List<(string Bus, string Path, string Member)> Calls { get; } = new();
+        public Func<string, string, string, DbusConnection.DbusValue[]>? Handler { get; set; }
+
+        public DbusConnection.DbusValue[] Invoke(string bus, string path, string iface, string member, DbusConnection.DbusValue[] args, string signature, TimeSpan timeout)
+        {
+            Calls.Add((bus, path, member));
+            return Handler?.Invoke(bus, path, member) ?? Array.Empty<DbusConnection.DbusValue>();
+        }
+
+        public void Dispose() { }
+    }
+
+    private readonly ITransport _transport;
+
+    private AtSpiClient(ITransport transport, TimeSpan timeout)
+    {
+        _transport = transport;
+        _timeout = timeout;
+    }
 
     private AtSpiClient(DbusConnection a11y, TimeSpan timeout)
     {
-        _a11y = a11y;
+        _transport = new DbusTransportAdapter(a11y);
         _timeout = timeout;
     }
+
+    private sealed class DbusTransportAdapter : ITransport
+    {
+        private readonly DbusConnection _conn;
+        public DbusTransportAdapter(DbusConnection conn) => _conn = conn;
+        public DbusConnection.DbusValue[] Invoke(string bus, string path, string iface, string member, DbusConnection.DbusValue[] args, string signature, TimeSpan timeout) =>
+            _conn.Call(bus, path, iface, member, args, signature, timeout).ToArray();
+        public void Dispose() => _conn.Dispose();
+    }
+
+    /// <summary>Builds a client over a fake transport (tests only).</summary>
+    internal static AtSpiClient FromTransport(ITransport transport) =>
+        new(transport, TimeSpan.FromSeconds(5));
+
+    /// <summary>Calls made through a fake transport (tests only; empty in production).</summary>
+    internal IReadOnlyList<(string Bus, string Path, string Member)> RecordedCalls =>
+        _transport is FakeTransport ft ? ft.Calls : Array.Empty<(string, string, string)>();
 
     public sealed class AtSpiException : Exception
     {
@@ -72,7 +121,7 @@ internal sealed class AtSpiClient : IDisposable
         }
     }
 
-    public void Dispose() => _a11y.Dispose();
+    public void Dispose() => _transport.Dispose();
 
     private static string? DiscoverViaSessionBus(TimeSpan timeout)
     {
@@ -151,6 +200,7 @@ internal sealed class AtSpiClient : IDisposable
         var visited = new HashSet<string>(StringComparer.Ordinal);
         var queue = new Queue<(string Bus, string Path, int Depth)>();
         queue.Enqueue((busName, objectPath, 0));
+        string? rootAppName = null;
 
         while (queue.Count > 0 && elements.Count < maxNodes)
         {
@@ -160,6 +210,14 @@ internal sealed class AtSpiClient : IDisposable
 
             var el = ReadElement(bus, path, depth);
             if (el == null) continue;
+            // Every element carries its APPLICATION identity (the depth-0
+            // root's Name) so the policy gate judges the real owning app —
+            // depth-0 is at most the first element read; stamp it onto all
+            // later elements of this tree.
+            if (elements.Count == 0 && depth == 0 && !string.IsNullOrWhiteSpace(el.Name))
+                rootAppName = el.Name;
+            if (rootAppName != null && el.ApplicationName == null)
+                el = StampApplication(el, rootAppName);
             elements.Add(el);
 
             if (depth < maxDepth && elements.Count < maxNodes)
@@ -170,6 +228,23 @@ internal sealed class AtSpiClient : IDisposable
         }
         return elements;
     }
+
+    private static AtSpiElementData StampApplication(AtSpiElementData el, string appName) =>
+        new()
+        {
+            BusName = el.BusName,
+            ObjectPath = el.ObjectPath,
+            ApplicationName = appName,
+            Name = el.Name,
+            RoleName = el.RoleName,
+            Role = el.Role,
+            States = el.States,
+            Bounds = el.Bounds,
+            ActionNames = el.ActionNames,
+            HasActionInterface = el.HasActionInterface,
+            HasEditableTextInterface = el.HasEditableTextInterface,
+            Depth = el.Depth
+        };
 
     private AtSpiElementData? ReadElement(string bus, string path, int depth)
     {
@@ -191,10 +266,10 @@ internal sealed class AtSpiClient : IDisposable
             try
             {
                 // Component.GetExtents(coordType i) -> (i x, i y, i width, i height); 0 = screen.
-                var ext = _a11y.Call(bus, path, "org.a11y.atspi.Component", "GetExtents",
+                var ext = _transport.Invoke(bus, path, "org.a11y.atspi.Component", "GetExtents",
                     args: new[] { DbusConnection.DbusValue.FromUInt32(0) }, signature: "u", timeout: _timeout);
                 // GetExtents returns ONE struct (iiii), not four values.
-                var rect = ext.Count >= 1 ? ext[0].AsStruct() : null;
+                var rect = ext.Length >= 1 ? ext[0].AsStruct() : null;
                 if (rect != null && rect.Count >= 4)
                     bounds = new RectInfo
                     {
@@ -222,6 +297,7 @@ internal sealed class AtSpiClient : IDisposable
             {
                 BusName = bus,
                 ObjectPath = path,
+                ApplicationName = depth == 0 ? name.Trim() : null,
                 Name = name.Trim(),
                 RoleName = roleName,
                 Role = role,
@@ -262,17 +338,17 @@ internal sealed class AtSpiClient : IDisposable
     /// <summary>AT-SPI Action.DoAction(index) on an element (semantic click).</summary>
     public bool DoAction(string bus, string path, int index)
     {
-        var result = _a11y.Call(bus, path, "org.a11y.atspi.Action", "DoAction",
+        var result = _transport.Invoke(bus, path, "org.a11y.atspi.Action", "DoAction",
             args: new[] { DbusConnection.DbusValue.FromInt32(index) }, signature: "i", timeout: _timeout);
         // DoAction returns boolean; an empty reply is treated as success
         // (some toolkits return nothing on success).
-        return result.Count == 0 || (result[0].Value is bool b && b);
+        return result.Length == 0 || (result[0].Value is bool b && b);
     }
 
     /// <summary>EditableText.SetTextContents(text) — replaces the element's text.</summary>
     public void SetTextContents(string bus, string path, string text)
     {
-        _ = _a11y.Call(bus, path, "org.a11y.atspi.EditableText", "SetTextContents",
+        _ = _transport.Invoke(bus, path, "org.a11y.atspi.EditableText", "SetTextContents",
             args: new[]
             {
                 DbusConnection.DbusValue.FromString(text)
@@ -281,32 +357,32 @@ internal sealed class AtSpiClient : IDisposable
 
     private string? CallString(string bus, string path, string iface, string member, params DbusConnection.DbusValue[] args)
     {
-        var result = _a11y.Call(bus, path, iface, member,
+        var result = _transport.Invoke(bus, path, iface, member,
             args: args.Length == 0 ? Array.Empty<DbusConnection.DbusValue>() : args,
             signature: SignatureOf(args), timeout: _timeout);
-        return result.Count == 0 ? null : result[0].AsString();
+        return result.Length == 0 ? null : result[0].AsString();
     }
 
     private int CallInt32(string bus, string path, string iface, string member)
     {
-        var result = _a11y.Call(bus, path, iface, member,
+        var result = _transport.Invoke(bus, path, iface, member,
             args: Array.Empty<DbusConnection.DbusValue>(), signature: string.Empty, timeout: _timeout);
-        return result.Count == 0 ? 0 : result[0].AsInt32();
+        return result.Length == 0 ? 0 : result[0].AsInt32();
     }
 
     private uint CallUInt32(string bus, string path, string iface, string member)
     {
-        var result = _a11y.Call(bus, path, iface, member,
+        var result = _transport.Invoke(bus, path, iface, member,
             args: Array.Empty<DbusConnection.DbusValue>(), signature: string.Empty, timeout: _timeout);
-        return result.Count == 0 ? 0 : result[0].AsUInt32();
+        return result.Length == 0 ? 0 : result[0].AsUInt32();
     }
 
     private IReadOnlyList<string> CallStringArray(string bus, string path, string iface, string member)
     {
-        var result = _a11y.Call(bus, path, iface, member,
+        var result = _transport.Invoke(bus, path, iface, member,
             args: Array.Empty<DbusConnection.DbusValue>(), signature: string.Empty, timeout: _timeout);
         var names = new List<string>();
-        if (result.Count == 0) return names;
+        if (result.Length == 0) return names;
         var arr = result[0].AsArray();
         if (arr == null) return names;
         foreach (var v in arr)
@@ -319,10 +395,10 @@ internal sealed class AtSpiClient : IDisposable
 
     private IReadOnlyList<uint> CallUInt32Array(string bus, string path, string iface, string member)
     {
-        var result = _a11y.Call(bus, path, iface, member,
+        var result = _transport.Invoke(bus, path, iface, member,
             args: Array.Empty<DbusConnection.DbusValue>(), signature: string.Empty, timeout: _timeout);
         var values = new List<uint>();
-        if (result.Count == 0) return values;
+        if (result.Length == 0) return values;
         var arr = result[0].AsArray();
         if (arr == null) return values;
         foreach (var v in arr) values.Add(v.AsUInt32());
@@ -333,21 +409,21 @@ internal sealed class AtSpiClient : IDisposable
     /// a struct (bus-name string, object-path string).</summary>
     private IReadOnlyList<DbusConnection.DbusValue>? CallReferenceArray(string bus, string path, string iface, string member)
     {
-        var result = _a11y.Call(bus, path, iface, member,
+        var result = _transport.Invoke(bus, path, iface, member,
             args: Array.Empty<DbusConnection.DbusValue>(), signature: string.Empty, timeout: _timeout);
-        return result.Count == 0 ? null : result[0].AsArray();
+        return result.Length == 0 ? null : result[0].AsArray();
     }
 
     /// <summary>org.freedesktop.DBus.Properties.Get(interface, property) -> variant value.</summary>
     private DbusConnection.DbusValue? GetProperty(string bus, string path, string iface, string property)
     {
-        var result = _a11y.Call(bus, path, "org.freedesktop.DBus.Properties", "Get",
+        var result = _transport.Invoke(bus, path, "org.freedesktop.DBus.Properties", "Get",
             args: new[]
             {
                 DbusConnection.DbusValue.FromString(iface),
                 DbusConnection.DbusValue.FromString(property)
             }, signature: "ss", timeout: _timeout);
-        if (result.Count == 0) return null;
+        if (result.Length == 0) return null;
         // Properties.Get returns a VARIANT: ReadValue("v") has already
         // unwrapped one level (the contained value IS result[0]).
         return result[0];

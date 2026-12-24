@@ -59,29 +59,9 @@ internal sealed class PolicyGuard
     {
         PolicyConfig p;
         lock (_lock) p = _policy;
-
-        if (_stopped)
-            return (false, "Stopped by kill-switch (call resume to continue).");
-
-        // Fail closed on an unknown target process (finding 10): an agent
-        // must not dodge BlockedApps/ClickOnlyApps by omitting hwnd/app and
-        // letting the dispatcher fall back to a placeholder like "desktop".
-        // Callers pass the REAL process of the target window / focused
-        // element; null/empty here means "could not determine" -> refuse
-        // text/key input (and treat clicks the same) rather than guess.
-        if (string.IsNullOrWhiteSpace(processName))
-            return (false, "Target process could not be determined (no hwnd/app/focused element); refusing to act blind (fail-closed policy).");
-
-        if (p.BlockedApps.Any(b => !string.IsNullOrWhiteSpace(b) && processName.Contains(b.Trim(), StringComparison.OrdinalIgnoreCase)))
-            return (false, $"App '{processName}' is blocked by Imperium policy.");
-
-        if (p.RequireApproval && !p.AllowedApps.Any(a => !string.IsNullOrWhiteSpace(a) && processName.Contains(a.Trim(), StringComparison.OrdinalIgnoreCase)))
-            return (false, $"App '{processName}' is not approved yet. Call policy approve first.");
-
-        if (isTextOrKeyInput && p.ClickOnlyApps.Any(c => !string.IsNullOrWhiteSpace(c) && processName.Contains(c.Trim(), StringComparison.OrdinalIgnoreCase)))
-            return (false, $"App '{processName}' is click-only under Imperium policy.");
-
-        return (true, null);
+        // ONE evaluator, shared with the Linux executor via Core (finding 7):
+        // PolicyConfig.EvaluateAppPolicy is the single implementation.
+        return p.EvaluateAppPolicy(processName, isTextOrKeyInput, _stopped);
     }
 
     /// <summary>
@@ -91,20 +71,10 @@ internal sealed class PolicyGuard
     /// text/key input only; RequireApproval refuses unlisted apps.
     /// Matching is a case-insensitive substring, same as production.
     /// </summary>
-    public static (bool Allowed, string? Reason) EvaluateAppPolicy(PolicyConfig p, string? processName, bool isTextOrKeyInput, bool stopped)
-    {
-        if (stopped)
-            return (false, "Stopped by kill-switch (call resume to continue).");
-        if (string.IsNullOrWhiteSpace(processName))
-            return (false, "Target process could not be determined (no hwnd/app/focused element); refusing to act blind (fail-closed policy).");
-        if (p.BlockedApps.Any(b => !string.IsNullOrWhiteSpace(b) && processName.Contains(b.Trim(), StringComparison.OrdinalIgnoreCase)))
-            return (false, $"App '{processName}' is blocked by Imperium policy.");
-        if (p.RequireApproval && !p.AllowedApps.Any(a => !string.IsNullOrWhiteSpace(a) && processName.Contains(a.Trim(), StringComparison.OrdinalIgnoreCase)))
-            return (false, $"App '{processName}' is not approved yet. Call policy approve first.");
-        if (isTextOrKeyInput && p.ClickOnlyApps.Any(c => !string.IsNullOrWhiteSpace(c) && processName.Contains(c.Trim(), StringComparison.OrdinalIgnoreCase)))
-            return (false, $"App '{processName}' is click-only under Imperium policy.");
-        return (true, null);
-    }
+    public static (bool Allowed, string? Reason) EvaluateAppPolicy(PolicyConfig p, string? processName, bool isTextOrKeyInput, bool stopped) =>
+        // Delegates to the one Core evaluator (finding 7) so Windows and
+        // Linux can never drift; kept for existing test call sites.
+        p.EvaluateAppPolicy(processName, isTextOrKeyInput, stopped);
 
     public CancellationToken BeginAction(string label)
     {

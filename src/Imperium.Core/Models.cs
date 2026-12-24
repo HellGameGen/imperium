@@ -52,6 +52,44 @@ public sealed class PolicyConfig
     public bool ExcludeOverlayFromCapture { get; set; } = true;
     public int MaxBatchSteps { get; set; } = 64;
     public int DefaultJpegQuality { get; set; } = 78;
+
+    /// <summary>Manual copy (PolicyConfig has no Clone): every field, so a
+    /// stored pending's policy snapshot can never alias the live one.</summary>
+    internal static PolicyConfig ClonePolicy(PolicyConfig p) => new()
+    {
+        RequireApproval = p.RequireApproval,
+        AllowedApps = new List<string>(p.AllowedApps),
+        BlockedApps = new List<string>(p.BlockedApps),
+        ClickOnlyApps = new List<string>(p.ClickOnlyApps),
+        AllowKillSwitchEsc = p.AllowKillSwitchEsc,
+        OverlayEnabled = p.OverlayEnabled,
+        OverlayGhostCursor = p.OverlayGhostCursor,
+        OverlayWindowGlow = p.OverlayWindowGlow,
+        OverlayShowSom = p.OverlayShowSom,
+        OverlayHudVisible = p.OverlayHudVisible,
+        ExcludeOverlayFromCapture = p.ExcludeOverlayFromCapture,
+        MaxBatchSteps = p.MaxBatchSteps,
+        DefaultJpegQuality = p.DefaultJpegQuality
+    };
+
+    /// <summary>App-list policy verdict: fail-closed on an unknown/empty
+    /// target process; BlockedApps always refuse; RequireApproval refuses
+    /// unlisted apps; ClickOnlyApps refuse text/key input only. Matching is
+    /// case-insensitive substring, same as production PolicyGuard.</summary>
+    public (bool Allowed, string? Reason) EvaluateAppPolicy(string? processName, bool isTextOrKeyInput, bool stopped)
+    {
+        if (stopped)
+            return (false, "Stopped by kill-switch (call resume to continue).");
+        if (string.IsNullOrWhiteSpace(processName))
+            return (false, "Target process could not be determined (no hwnd/app/focused element); refusing to act blind (fail-closed policy).");
+        if (BlockedApps.Any(b => !string.IsNullOrWhiteSpace(b) && processName.Contains(b.Trim(), StringComparison.OrdinalIgnoreCase)))
+            return (false, $"App '{processName}' is blocked by Imperium policy.");
+        if (RequireApproval && !AllowedApps.Any(a => !string.IsNullOrWhiteSpace(a) && processName.Contains(a.Trim(), StringComparison.OrdinalIgnoreCase)))
+            return (false, $"App '{processName}' is not approved yet. Call policy approve first.");
+        if (isTextOrKeyInput && ClickOnlyApps.Any(c => !string.IsNullOrWhiteSpace(c) && processName.Contains(c.Trim(), StringComparison.OrdinalIgnoreCase)))
+            return (false, $"App '{processName}' is click-only under Imperium policy.");
+        return (true, null);
+    }
 }
 
 public sealed class WindowInfo
@@ -200,7 +238,8 @@ public sealed class ImperiumRequest
     public List<OverlayItem>? Items { get; set; }
     public List<ImperiumRequest>? Steps { get; set; }
     public PolicyConfig? Policy { get; set; }
-    public string? PendingId { get; set; } // Query a stored Confirm action's status (command "pending_status"). Lookup only; never approves.
+    public string? PendingId { get; set; } // Query a stored Confirm action's status (command "pending_status"). Lookup only; never approves. Also the target of "cancel_pending" (own pending only; never approves).
+    public string? AgentId { get; set; } // Cooperative owner identity stamped onto a stored pending at creation ("agent-A"). "cancel_pending" may only cancel a pending whose owner matches (fail-closed when an owner is recorded). All local clients share one session token, so this is ownership bookkeeping between cooperating agents, NOT an authentication boundary — approve stays physical-only regardless.
     public int? WaitTargetMs { get; set; } // Poll locally until a name/role/automation_id target is actionable, then act on it.
     public ExpectSpec? Expect { get; set; } // Post-action local verification; failure returns code=expect_failed.
 
@@ -208,12 +247,14 @@ public sealed class ImperiumRequest
     // pending re-enters DispatchAsync for execution. Agents cannot set it
     // (JsonIgnore: never deserialized from the wire).
     [JsonIgnore] public string? PendingExecutionMarker { get; set; }
-    // Daemon-internal per-step baseline risk levels (named levels) captured
-    // when a batch pending was created, injected onto the stored clone at
-    // approved execution so the per-step gate only halts steps whose risk
-    // ESCALATED since approval (focus/target drift), never the steps the
-    // user already approved. JsonIgnore: never deserialized from the wire.
-    [JsonIgnore] public List<string>? InternalBatchBaseline { get; set; }
+    // Daemon-internal per-step baseline risk levels (step identity -> named
+    // level) captured when a batch pending was created, injected onto the
+    // stored clone at approved execution so the per-step gate only halts
+    // steps whose risk ESCALATED since approval (focus/target drift),
+    // never the steps the user already approved. Bound to each nested
+    // step's OWN identity (adversarial finding 8) — never to a parent
+    // batch index. JsonIgnore: never deserialized from the wire.
+    [JsonIgnore] public Dictionary<string, string>? InternalBatchBaselinesByIdentity { get; set; }
     // Filled by the daemon from its UIA cache before risk classification when
     // the agent targeted an element by id only. JsonIgnore: an agent must not
     // be able to spoof a harmless label for a dangerous element.
@@ -252,6 +293,28 @@ public sealed class ImperiumRequest
     [JsonIgnore] public int? PickBindingId { get; set; }
     [JsonIgnore] public string? PickBindingRole { get; set; }
     [JsonIgnore] public string? PickBindingName { get; set; }
+    // Daemon-filled container context for the target element (JsonIgnore:
+    // never agent-supplied, so it cannot spoof safety). Worker threads set:
+    //   ResolvedIsInDialog      = the resolved element sits inside a
+    //                             dialog-pane ancestor (UIA Window with
+    //                             IsDialog, or the UIA dialog class name)
+    //                             that is NOT the request's top-level target
+    //                             window (null = unknown / not resolved).
+    //   ResolvedIsTopLevelWindow= the resolved element (or its nearest
+    //                             window ancestor) IS the request's
+    //                             top-level target window itself (true) or is
+    //                             demonstrably a different window (false).
+    //   ResolvedContainerRole/Name — the nearest dialog/window ancestor's
+    //                             role+name, for the fail-closed proof and
+    //                             diagnostics; null role = no dialog proof.
+    // RiskClassifier only treats a close/cancel/batal/tutup/discarded
+    // ending label as Safe when ResolvedIsInDialog == true AND
+    // ResolvedIsTopLevelWindow == false (see RiskClassifier). Any null/false
+    // combination fails closed to Confirm.
+    [JsonIgnore] public bool? ResolvedIsInDialog { get; set; }
+    [JsonIgnore] public bool? ResolvedIsTopLevelWindow { get; set; }
+    [JsonIgnore] public string? ResolvedContainerRole { get; set; }
+    [JsonIgnore] public string? ResolvedContainerName { get; set; }
 }
 
 public sealed class ExpectSpec

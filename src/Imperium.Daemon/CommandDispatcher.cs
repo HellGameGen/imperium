@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text.Json;
 using Imperium.Core;
 
 namespace Imperium.Daemon;
@@ -170,7 +171,19 @@ internal sealed class CommandDispatcher
             return Done(HandlePendingStatus(req, now));
         }
 
-        // Freeze gate (pure store decision; stop passes inside the store).
+        // cancel_pending (own pending only, no physical approval — UX fix):
+        // cancelling ABANDONS an action, never executes one. Ownership is
+        // enforced in the store (TryCancelOwn): the pending_id must name
+        // the ACTIVE pending and, when the pending recorded an
+        // agent_id, the caller's agent_id must match. Approve stays
+        // physical-only — there is no agent approve path here.
+        if (cmd == "cancel_pending")
+        {
+            return Done(HandleCancelPending(req, now));
+        }
+
+        // Pending gate (pure store decision; stop/pending_status/
+        // cancel_pending/read-only pass inside the store — writes freeze).
         // The approved-pending re-entry is exempt via the marker branch
         // above; EvaluateGate itself only ever sees agent requests here.
         var gate = _pending.EvaluateGate(cmd, verdict.Level, now);
@@ -203,7 +216,8 @@ internal sealed class CommandDispatcher
                 Ok = false,
                 Code = "pending_active",
                 Error = $"Frozen: konfirmasi pending ({active?.Summary}) harus diselesaikan user dulu. " +
-                        "Hanya stop dan query pending_status yang diizinkan.",
+                        "Perintah baca-saja (snapshot/status/apps/pending_status) tetap jalan; tulis lain ditolak busy. " +
+                        "Batalkan pending milik sendiri dengan cancel_pending, atau stop.",
                 Message = active?.Summary,
                 Data = new Dictionary<string, object?>
                 {
@@ -226,15 +240,16 @@ internal sealed class CommandDispatcher
             // Store the request verbatim as a pending; never execute here.
             // The daemon executes it once after physical approval only.
             var (targetHwnd, fingerprint) = CaptureTargetIdentity(req);
-            // Capture per-step baseline risk NOW (finding 5/9): at approved
-            // execution the batch gate allows steps at exactly these levels
-            // and halts only steps whose live risk ESCALATED beyond them.
-            req.InternalBatchBaseline = CaptureBatchBaselines(req);
+            // Capture per-step baseline risk NOW (finding 5/9), bound to
+            // step identities (finding 8): at approved execution the batch
+            // gate allows steps at exactly their approved levels and halts
+            // only steps whose live risk ESCALATED beyond them.
+            var baselines = StampBatchBaselines(req);
             if (_pending.TryCreate(req, verdict.Summary, verdict.Reason, verdict.Level,
                     targetHwnd, fingerprint, now, out var created, out var blocking))
             {
-                if (created != null && req.InternalBatchBaseline != null)
-                    created.BatchStepBaselines = req.InternalBatchBaseline.ToArray();
+                if (created != null)
+                    created.BatchStepBaselines = baselines;
                 ShowPendingOverlay(created!);
                 return Done(new ImperiumResponse
                 {
@@ -427,6 +442,40 @@ internal sealed class CommandDispatcher
         var executeStartMs = MsSince(sw);
         try
         {
+            // Finding 2 (TOCTOU): the verdict above was computed BEFORE the
+            // lock, on facts that can change while this request waits for
+            // the lock (a concurrent action can move focus, swap windows,
+            // rename elements). Re-enrich + RE-CLASSIFY inside the lock,
+            // immediately before execution, and refuse when the fresh
+            // verdict escalated beyond what was approved/allowed outside:
+            // a Safe-at-gate action that is Confirm/Block now must NOT run
+            // (fail-closed — re-submit it as a new request so the user
+            // approves the fresh facts). Approved pendings carry the
+            // internal marker and are exempt (the user approved them; the
+            // batch per-step gate + target-fingerprint re-verification
+            // guard those paths).
+            if (req.PendingExecutionMarker != "imperium-daemon-approved")
+            {
+                var reVerdict = ReclassifyUnderLock(req, cmd);
+                if (reVerdict != null)
+                    return Done(new ImperiumResponse
+                    {
+                        Ok = false,
+                        Code = reVerdict.Level == RiskLevel.Block ? "blocked" : "confirmation_required",
+                        Error = $"Re-classification under lock escalated: {reVerdict.Summary}. {reVerdict.Reason} " +
+                                "Fakta target/fokus berubah sejak klasifikasi awal (TOCTOU); aksi tidak dijalankan (fail-closed). " +
+                                "Kirim ulang request sebagai request baru untuk konfirmasi user atas fakta terbaru.",
+                        Message = reVerdict.Summary,
+                        Data = new Dictionary<string, object?>
+                        {
+                            ["risk_level"] = reVerdict.Level.ToString().ToLowerInvariant(),
+                            ["risk_reason"] = reVerdict.Reason,
+                            ["action_summary"] = reVerdict.Summary,
+                            ["reclassified_under_lock"] = true,
+                            ["requires"] = reVerdict.Level == RiskLevel.Block ? "never_for_agent" : "physical_confirmation"
+                        }
+                    }, executeMs: RoundMs(MsSince(sw) - executeStartMs));
+            }
             var resp = ExecuteCore(req, cmd);
             return Done(resp, executeMs: RoundMs(MsSince(sw) - executeStartMs));
         }
@@ -521,8 +570,11 @@ internal sealed class CommandDispatcher
 
             case "focus":
             {
+                if (!IsWindowValid(req.Hwnd, req.App)) return Error("window_not_found", "Window not found.");
                 var win = ResolveWindow(req.Hwnd, req.App);
                 if (win == null) return Error("window_not_found", "Window not found.");
+                var focusCheck = _policy.CheckApp(win.Process, isTextOrKeyInput: false);
+                if (!focusCheck.Allowed) return Error("policy_blocked", focusCheck.Reason!);
                 bool focused = WindowManager.FocusWindow(win.Hwnd);
                 _overlay.SetTargetWindow(win.Bounds);
                 return new ImperiumResponse { Ok = focused, Window = WindowManager.GetWindowInfo(win.Hwnd), Message = focused ? "Focused." : "Focus attempt sent." };
@@ -540,8 +592,11 @@ internal sealed class CommandDispatcher
 
             case "window_state":
             {
+                if (!IsWindowValid(req.Hwnd, req.App)) return Error("window_not_found", "Window not found.");
                 var win = ResolveWindow(req.Hwnd, req.App);
                 if (win == null) return Error("window_not_found", "Window not found.");
+                var stateCheck = _policy.CheckApp(win.Process, isTextOrKeyInput: false);
+                if (!stateCheck.Allowed) return Error("policy_blocked", stateCheck.Reason!);
                 bool ok = WindowManager.SetWindowState(win.Hwnd, req.State ?? "restore");
                 Thread.Sleep(60);
                 var updated = WindowManager.GetWindowInfo(win.Hwnd);
@@ -551,8 +606,11 @@ internal sealed class CommandDispatcher
 
             case "resize" or "resize_window":
             {
+                if (!IsWindowValid(req.Hwnd, req.App)) return Error("window_not_found", "Window not found.");
                 var win = ResolveWindow(req.Hwnd, req.App);
                 if (win == null) return Error("window_not_found", "Window not found.");
+                var resizeCheck = _policy.CheckApp(win.Process, isTextOrKeyInput: false);
+                if (!resizeCheck.Allowed) return Error("policy_blocked", resizeCheck.Reason!);
                 if (!req.Width.HasValue || !req.Height.HasValue)
                     return Error("missing_size", "Specify width and height.");
                 bool ok = WindowManager.ResizeClient(win.Hwnd, req.Width.Value, req.Height.Value);
@@ -704,6 +762,13 @@ internal sealed class CommandDispatcher
 
                     if (req.X.HasValue && req.Y.HasValue)
                     {
+                        // Policy at the CLICK POINT (finding 5): a coordinate
+                        // click's real target is whatever window is under
+                        // the pixel, so an agent-declared app/hwnd must not
+                        // dodge BlockedApps. Unknown process at the point
+                        // fails closed via CheckApp(null).
+                        var pointCheck = _policy.CheckApp(TargetProcessNameAtPoint(req.X.Value, req.Y.Value), isTextOrKeyInput: false);
+                        if (!pointCheck.Allowed) return Error("policy_blocked", pointCheck.Reason!);
                         tx = req.X.Value;
                         ty = req.Y.Value;
                     }
@@ -721,6 +786,13 @@ internal sealed class CommandDispatcher
                                 return Error("ambiguous_target", "More than one actionable element matches the wait target; refusing to click.");
                             if (outcome != TargetWaiter.WaitOutcome.Found || waited == null)
                                 return Error("target_not_found", $"Target element did not become actionable within {waitTargetMs} ms.");
+                            // Execution-time re-gate (DS-3 exception path):
+                            // the waited element's OWN UIA label must prove
+                            // safety before it is clicked — the classification
+                            // shortcut for wait_target_ms only applies when
+                            // the element was not yet resolvable.
+                            var waitedVerify = VerifyWaitedElementSafe(waited, "click", win.Hwnd);
+                            if (waitedVerify != null) return waitedVerify;
                             entry = waited;
                         }
                         else
@@ -730,6 +802,12 @@ internal sealed class CommandDispatcher
                         }
                         targetNode = entry.Node;
                         ct.ThrowIfCancellationRequested();
+                        // Policy on the resolved ELEMENT's own process
+                        // (finding 5): an agent-supplied hwnd/app that does
+                        // not match the element under the click must not
+                        // dodge BlockedApps — the element's process decides.
+                        var elementCheck = _policy.CheckApp(GetElementProcessName(entry), isTextOrKeyInput: false);
+                        if (!elementCheck.Allowed) return Error("policy_blocked", elementCheck.Reason!);
 
                         // Tier-1 pick binding: a model-picked click may only
                         // run while a FRESH snapshot still shows the bound id
@@ -774,7 +852,7 @@ internal sealed class CommandDispatcher
             case "move":
             {
                 if (!req.X.HasValue || !req.Y.HasValue) return Error("missing_coords", "Specify x and y.");
-                var check = _policy.CheckApp(TargetProcessName(req, null), isTextOrKeyInput: false);
+                var check = _policy.CheckApp(TargetProcessNameAtPoint(req.X.Value, req.Y.Value), isTextOrKeyInput: false);
                 if (!check.Allowed) return Error("policy_blocked", check.Reason!);
                 _overlay.MoveGhostCursor(req.X.Value, req.Y.Value, ripple: false);
                 InputEngine.Move(req.X.Value, req.Y.Value, animate: req.Animate ?? false);
@@ -816,11 +894,16 @@ internal sealed class CommandDispatcher
 
             case "scroll":
             {
-                var check = _policy.CheckApp(TargetProcessName(req, null), isTextOrKeyInput: false);
-                if (!check.Allowed) return Error("policy_blocked", check.Reason!);
+                // Policy judged on the process AT THE SCROLL POINT (finding
+                // 5): the wheel lands on whatever window is under (tx,ty),
+                // so that window's process — never a declared hwnd/app and
+                // never the focused window — decides BlockedApps. Unknown
+                // process at the point fails closed via CheckApp(null).
                 var (cx, cy) = InputEngine.GetCursorPos();
                 int tx = req.X ?? cx;
                 int ty = req.Y ?? cy;
+                var check = _policy.CheckApp(TargetProcessNameAtPoint(tx, ty), isTextOrKeyInput: false);
+                if (!check.Allowed) return Error("policy_blocked", check.Reason!);
                 _overlay.MoveGhostCursor(tx, ty);
                 InputEngine.Scroll(tx, ty, req.Delta ?? -3, req.DeltaX ?? 0);
                 return new ImperiumResponse { Ok = true, Message = $"Scrolled at ({tx},{ty})." };
@@ -879,6 +962,10 @@ internal sealed class CommandDispatcher
                                 return Error("ambiguous_target", "More than one actionable element matches the wait target; refusing to type.");
                             if (outcome != TargetWaiter.WaitOutcome.Found || waited == null)
                                 return Error("target_not_found", $"Target element did not become actionable within {waitTargetMs} ms; nothing typed.");
+                            // Execution-time re-gate: the waited element must
+                            // be a verified non-password input before typing.
+                            var waitedVerify = VerifyWaitedElementSafe(waited, "type");
+                            if (waitedVerify != null) return waitedVerify;
                             entry = waited;
                         }
                         else
@@ -949,6 +1036,9 @@ internal sealed class CommandDispatcher
                             return Error("ambiguous_target", "More than one actionable element matches the wait target; refusing to set a value.");
                         if (outcome != TargetWaiter.WaitOutcome.Found || waited == null)
                             return Error("target_not_found", $"Target element did not become actionable within {waitTargetMs} ms.");
+                        // Execution-time re-gate: verified non-password input.
+                        var waitedVerify = VerifyWaitedElementSafe(waited, "set_value");
+                        if (waitedVerify != null) return waitedVerify;
                         entry = waited;
                     }
                     else
@@ -1100,18 +1190,12 @@ internal sealed class CommandDispatcher
                         step.Hwnd ??= req.Hwnd;
                         step.App ??= req.App;
                         step.FrameToken ??= req.FrameToken;
-                        // Propagate the creation-time baseline for THIS step
-                        // index so nested batches compare against approval.
-                        if (req.InternalBatchBaseline != null && stepIndex < req.InternalBatchBaseline.Count
-                            && step.InternalBatchBaseline == null)
-                        {
-                            // Nested sub-batch: flatten to a single baseline
-                            // entry list is the parent's; the sub-batch's own
-                            // steps capture their baselines when it runs via
-                            // its own GateStepAtExecution recursion. Here we
-                            // only ensure the sub-step index maps correctly.
-                            step.InternalBatchBaseline = req.InternalBatchBaseline;
-                        }
+                        // Finding 8: the creation-time baselines bind to each
+                        // step's IDENTITY (stamped onto the stored clone and
+                        // re-stamped on the approved re-entry) — never to
+                        // this loop's index. Nothing is propagated by index
+                        // here; GateStepAtExecution resolves approval by
+                        // the step's own identity.
                         // Approved-batch exemption (finding 9): the stored
                         // batch re-enters ExecuteCore with the marker ON THE
                         // BATCH REQUEST only. Every step runs through
@@ -1279,6 +1363,34 @@ internal sealed class CommandDispatcher
         }
     }
 
+    /// <summary>Re-enrich targets and re-classify a request under the action
+    /// lock, immediately before execution (finding 2). Returns the fresh
+    /// verdict when execution must be refused (it escalated beyond the
+    /// pre-lock verdict); null when the fresh verdict permits execution —
+    /// same level, or a step back down to Safe (facts improved; nothing to
+    /// refuse). The pre-lock verdict is recomputed from the ORIGINAL
+    /// supplied facts first (enrichment is idempotent — the same cache
+    /// read now — so comparing fresh-vs-prelock directly would always be
+    /// equal and the escalate check meaningless).</summary>
+    private RiskVerdict? ReclassifyUnderLock(ImperiumRequest req, string cmd)
+    {
+        try
+        {
+            var original = RiskClassifier.Classify(req);
+            EnrichResolvedTargets(req, inheritedHwnd: null, inheritedFrameToken: null);
+            var fresh = RiskClassifier.Classify(req);
+            if (fresh.Level <= original.Level) return null;
+            return fresh;
+        }
+        catch
+        {
+            // Re-classification must never break dispatch; a failure here
+            // leaves the pre-lock verdict standing (the action lock itself
+            // removed the concurrent-mutation window it guards).
+            return null;
+        }
+    }
+
     // Execution-time per-step gate for batch steps (finding 5): re-resolve
     // the step's live target/focus facts and re-classify the step right
     // before it runs. Returns a non-Safe verdict when the step must NOT
@@ -1305,14 +1417,42 @@ internal sealed class CommandDispatcher
                 "Target tulis step tidak ter-resolve (stale/tidak ditemukan); tidak ada teks yang ditulis.",
                 $"{stepCmd} target_not_found");
         var verdict = RiskClassifier.Classify(step);
-        var baseline = step.InternalBatchBaseline;
-        if (baseline != null && stepIndex >= 0 && stepIndex < baseline.Count)
+        // Finding 8: the approved baseline is bound to THIS step object's
+        // identity, never to its index in the parent batch. A nested batch
+        // step re-gates against its own identity; an identity with no
+        // baseline (step changed since approval, or a Safe batch that was
+        // never stored as a pending) falls back to the fail-closed rule:
+        // only Safe runs.
+        var baselines = step.InternalBatchBaselinesByIdentity;
+        if (baselines != null && baselines.Count > 0)
         {
-            var approvedLevel = ParseLevel(baseline[stepIndex]);
-            if (verdict.Level <= approvedLevel) return null;
-            return verdict;
+            var identity = RiskClassifier.StepIdentity(step);
+            if (baselines.TryGetValue(identity, out var approvedName))
+            {
+                var approvedLevel = ParseLevel(approvedName);
+                if (verdict.Level <= approvedLevel) return null;
+                return verdict;
+            }
+            return verdict.Level == RiskLevel.Safe ? null : verdict;
         }
         return verdict.Level == RiskLevel.Safe ? null : verdict;
+    }
+
+    /// <summary>Stamps the approval-time baseline map onto every step of a
+    /// (possibly nested) batch request (finding 8), so each step carries
+    /// ITS OWN approved level by identity through execution — no parent
+    /// index is involved anywhere.</summary>
+    private static void StampStepIdentities(ImperiumRequest req, IReadOnlyDictionary<string, string> baselines)
+    {
+        if (req.Steps == null) return;
+        var map = baselines is Dictionary<string, string> d
+            ? d
+            : baselines.ToDictionary(kv => kv.Key, kv => kv.Value, StringComparer.Ordinal);
+        foreach (var step in req.Steps)
+        {
+            step.InternalBatchBaselinesByIdentity = map;
+            StampStepIdentities(step, baselines);
+        }
     }
 
     private static RiskLevel ParseLevel(string? name) => (name ?? string.Empty).Trim().ToLowerInvariant() switch
@@ -1355,16 +1495,16 @@ internal sealed class CommandDispatcher
         try { _capture.ReleaseRetainedFrame(); } catch { }
     }
 
-    // Captures named per-step risk levels for a (possibly nested) batch at
-    // pending-creation time. Nested batch steps flatten to the sub-batch's
-    // own worst level (their steps re-gate when the sub-batch executes).
-    private static List<string> CaptureBatchBaselines(ImperiumRequest req)
+    // Captured at pending-creation time (findings 5/9, identity per finding
+    // 8): identity -> named level for every (nested) step. At approved
+    // execution a step runs at exactly its approved level and halts only
+    // when its live risk escalated beyond it — bound to the step identity,
+    // never to a parent index.
+    private static Dictionary<string, string> StampBatchBaselines(ImperiumRequest req)
     {
-        var levels = new List<string>();
-        if (req.Steps == null) return levels;
-        foreach (var step in req.Steps)
-            levels.Add(RiskClassifier.Classify(step).Level.ToString().ToLowerInvariant());
-        return levels;
+        var baselines = RiskClassifier.CaptureStepBaselines(req);
+        StampStepIdentities(req, baselines);
+        return baselines;
     }
 
     // Fills Focused* from the currently focused element (untargeted
@@ -1393,18 +1533,22 @@ internal sealed class CommandDispatcher
     }
 
     // The REAL process a request will act on (finding 10): an explicit
-    // hwnd/app window wins; otherwise the window owning the target element
-    // by id/name (ExecuteCore resolves the same way); otherwise the
-    // foreground/focused window's process; coordinate clicks/moves judge
-    // the foreground window at the point. Returns null (fail-closed in
-    // PolicyGuard.CheckApp) when no process can be determined — an agent
-    // omitting hwnd/app must never dodge BlockedApps/ClickOnlyApps.
+    // VALID hwnd/app window wins; otherwise the window owning the target
+    // element by id/name (ExecuteCore resolves the same way); otherwise
+    // the foreground/focused window's process; coordinate clicks/moves
+    // judge the foreground window at the point. Returns null (fail-closed
+    // in PolicyGuard.CheckApp) when no process can be determined — an
+    // agent omitting hwnd/app must never dodge BlockedApps/ClickOnlyApps.
+    // A FAKE hwnd (finding 5: GetWindowInfo returns null for one) is never
+    // trusted as a process source: ProcessOfHwnd returns null and the
+    // fallthroughs below decide — an invalid hwnd cannot launder a
+    // blocked app's process into a cleared one.
     private string? TargetProcessName(ImperiumRequest req, WindowInfo? win)
     {
         if (win != null && !string.IsNullOrWhiteSpace(win.Process)) return win.Process;
         try
         {
-            if (req.Hwnd.HasValue && req.Hwnd.Value != 0)
+            if (req.Hwnd.HasValue && req.Hwnd.Value != 0 && IsWindowValid(req.Hwnd, req.App))
             {
                 var p = ProcessOfHwnd(req.Hwnd.Value);
                 if (!string.IsNullOrWhiteSpace(p)) return p;
@@ -1429,7 +1573,7 @@ internal sealed class CommandDispatcher
             }
             if (req.X.HasValue && req.Y.HasValue)
             {
-                var p = ProcessOfPoint(req.X.Value, req.Y.Value);
+                var p = TargetProcessNameAtPoint(req.X.Value, req.Y.Value);
                 if (!string.IsNullOrWhiteSpace(p)) return p;
             }
             var fp = FocusedProcessName();
@@ -1472,6 +1616,42 @@ internal sealed class CommandDispatcher
                 var p = ProcessOfElement(focused);
                 if (!string.IsNullOrWhiteSpace(p)) return p;
             }
+        }
+        catch { }
+        return null;
+    }
+
+    // Window/element/point process helpers (finding 5): policy is judged
+    // on the REAL target — the element actually clicked, or the window
+    // under the exact point — never on agent-declared metadata.
+    // IsWindowValid: an explicit hwnd must be a real top-level window
+    // (GetWindowInfo non-null); a fake hwnd fails every policy path that
+    // routes through it.
+
+    /// <summary>True when the request names a real window: an explicit hwnd
+    /// that resolves to a live top-level window, or an app that matches a
+    /// live window. A fake/stale hwnd is never valid — policy paths that
+    /// trust it would launder BlockedApps (finding 5).</summary>
+    internal static bool IsWindowValid(long? hwnd, string? app) =>
+        (hwnd.HasValue && hwnd.Value != 0 && WindowManager.GetWindowInfo(hwnd.Value) != null)
+        || (!string.IsNullOrWhiteSpace(app) && ResolveWindow(null, app) != null);
+
+    /// <summary>Process of the window under an exact screen point
+    /// (WindowFromPoint), walking up to the top-level owner. Null when no
+    /// window owns the point — CheckApp then fail-closes.</summary>
+    private static string? TargetProcessNameAtPoint(int x, int y) => ProcessOfPoint(x, y);
+
+    /// <summary>Process of a resolved UIA element: the element's own
+    /// ProcessId, falling back to its native window's process. Null when
+    /// neither can be read (fail-closed in CheckApp).</summary>
+    private static string? GetElementProcessName(UiaEngine.CachedEntry entry)
+    {
+        var p = ProcessOfElement(entry.Element);
+        if (!string.IsNullOrWhiteSpace(p)) return p;
+        try
+        {
+            var hObj = entry.Element.GetCurrentPropertyValue(System.Windows.Automation.AutomationElement.NativeWindowHandleProperty);
+            if (hObj is int h && h != 0) return ProcessOfHwnd(h);
         }
         catch { }
         return null;
@@ -1541,6 +1721,20 @@ internal sealed class CommandDispatcher
                             req.ResolvedAutomationId = entry.Node.AutomationId;
                             req.ResolvedIsPassword = entry.Node.IsPassword ?? UiaEngine.ReadIsPassword(entry.Element);
                             req.ResolvedIsInput = IsInputRole(entry.Node.Role);
+                            // Dialog-safe close context (UX fix, daemon-filled
+                            // only): walk the resolved element's ancestors.
+                            // Fail-closed: any failure leaves the facts null
+                            // and the classifier Confirms.
+                            try
+                            {
+                                var (isinDialog, isTop, cRole, cName) =
+                                    UiaEngine.ContainerContext(entry.Element, winHwnd);
+                                req.ResolvedIsInDialog = isinDialog;
+                                req.ResolvedIsTopLevelWindow = isTop;
+                                req.ResolvedContainerRole = cRole;
+                                req.ResolvedContainerName = cName;
+                            }
+                            catch { /* facts stay null: fail-closed Confirm */ }
                         }
                     }
                     else if (cmd is "type" or "set_value"
@@ -1877,6 +2071,86 @@ internal sealed class CommandDispatcher
         };
     }
 
+    /// <summary>Agent-cancel of its OWN pending (UX fix): delegates the
+    /// ownership/state decision to the store (<see cref="PendingConfirmationStore.TryCancelOwn"/>),
+    /// hides the panel on success, and never executes anything. Approve
+    /// stays physical-only — this path cannot approve.</summary>
+    private ImperiumResponse HandleCancelPending(ImperiumRequest req, DateTimeOffset now)
+    {
+        if (string.IsNullOrWhiteSpace(req.PendingId))
+        {
+            // No id: cancel the ACTIVE pending only if the caller proves
+            // ownership against it (store decides). With no active pending
+            // this is an honest pending_not_found.
+            var active = _pending.Active(now);
+            if (active == null)
+                return new ImperiumResponse
+                {
+                    Ok = false,
+                    Code = "pending_not_found",
+                    Error = "No active confirmation pending to cancel."
+                };
+            if (!_pending.TryCancelOwn(active.Id, req.AgentId, now, out var rec, out var fail))
+                return CancelPendingFailure(req, active, fail, rec);
+            _overlay.HideConfirmation();
+            _onEvent?.Invoke("confirmation_cancelled_by_owner");
+            return CancelPendingSuccess(active);
+        }
+        if (!_pending.TryCancelOwn(req.PendingId, req.AgentId, now, out var record, out var failure))
+            return CancelPendingFailure(req, record, failure, record);
+        _overlay.HideConfirmation();
+        _onEvent?.Invoke("confirmation_cancelled_by_owner");
+        return CancelPendingSuccess(record!);
+    }
+
+    private static ImperiumResponse CancelPendingSuccess(PendingConfirmation rec) => new()
+    {
+        Ok = true,
+        Code = "cancelled",
+        Message = $"Pending '{rec.Summary}' dibatalkan oleh pemiliknya (tidak pernah dieksekusi; approve tetap fisik).",
+        PendingId = rec.Id,
+        PendingStatus = rec.StatusName,
+        Data = new Dictionary<string, object?>
+        {
+            ["pending_id"] = rec.Id,
+            ["pending_status"] = rec.StatusName,
+            ["resolution_reason"] = rec.ResolutionReason,
+            ["action_summary"] = rec.Summary
+        }
+    };
+
+    private static ImperiumResponse CancelPendingFailure(ImperiumRequest req,
+        PendingConfirmation? rec, string? failure, PendingConfirmation? record)
+    {
+        // Fail-closed mapping: unknown id, non-active/terminal, or other
+        // owner's pending — nothing is cancelled, nothing executes.
+        string code = failure switch
+        {
+            "pending_not_found" => "pending_not_found",
+            "not_owner" => "not_owner",
+            _ => "not_pending"
+        };
+        string err = code switch
+        {
+            "pending_not_found" => $"Konfirmasi '{req.PendingId}' tidak ditemukan atau sudah kedaluwarsa.",
+            "not_owner" => "Pending ini milik agent lain (agent_id tidak cocok); cancel ditolak. Approve tetap fisik.",
+            _ => "Pending tidak lagi aktif (sudah resolved/expired/executing); cancel ditolak, tidak ada yang dijalankan."
+        };
+        return new ImperiumResponse
+        {
+            Ok = false,
+            Code = code,
+            Error = err,
+            PendingId = rec?.Id ?? req.PendingId,
+            PendingStatus = (rec ?? record)?.StatusName,
+            Data = new Dictionary<string, object?>
+            {
+                ["pending_id"] = (rec ?? record)?.Id ?? req.PendingId,
+                ["pending_status"] = (rec ?? record)?.StatusName
+            }
+        };
+    }
+
     private (long? TargetHwnd, string? Fingerprint) CaptureTargetIdentity(ImperiumRequest req)
     {
         try
@@ -2032,12 +2306,16 @@ internal sealed class CommandDispatcher
             else
             {
                 stored.PendingExecutionMarker = "imperium-daemon-approved";
-                // Re-inject the creation-time per-step baselines so the
-                // batch executor knows exactly which risk levels the user
-                // approved (finding 5/9): steps at baseline run, escalated
-                // steps halt fail-closed.
-                if (rec.BatchStepBaselines != null)
-                    stored.InternalBatchBaseline = new List<string>(rec.BatchStepBaselines);
+                // Re-inject the creation-time per-step baselines (finding
+                // 5/9) BY IDENTITY (finding 8): each stored step already
+                // carries the map (stamped at creation, deep-cloned with
+                // the pending); re-stamp from the record's snapshot so the
+                // executor compares against exactly the approved levels.
+                if (rec.BatchStepBaselines is Dictionary<string, string> map && map.Count > 0)
+                {
+                    stored.InternalBatchBaselinesByIdentity = map;
+                    StampStepIdentities(stored, map);
+                }
                 result = await DispatchAsync(stored, acquireLock: true).ConfigureAwait(false);
                 _overlay.SetStatus("READY", $"Pending executed: {rec.Summary}");
             }
@@ -2100,6 +2378,48 @@ internal sealed class CommandDispatcher
         }
         int timeoutMs = TargetWaiter.ClampExpectTimeoutMs(req.Expect.TimeoutMs);
         return Error("expect_failed", $"Expected condition was not met within {timeoutMs} ms after the action.");
+    }
+
+    /// <summary>Re-gate for a just-waited element (wait_target_ms paths):
+    /// the element's OWN freshest UIA facts must pass the same rules the
+    /// classifier applied at dispatch — dangerous/password labels Confirm,
+    /// writes require a verified non-password input. Returns the refusal
+    /// response, or null when the waited element is provably safe to act
+    /// on. This is what makes the classification-time wait shortcut safe:
+    /// safety is proven here, on the element actually acted upon.</summary>
+    private static ImperiumResponse? VerifyWaitedElementSafe(UiaEngine.CachedEntry waited, string action, long? topHwnd = null)
+    {
+        var probe = new ImperiumRequest
+        {
+            Command = action == "set_value" ? "set_value" : action,
+            Id = waited.Node.Id,
+            ResolvedName = waited.Node.Name,
+            ResolvedAutomationId = waited.Node.AutomationId,
+            ResolvedRole = waited.Node.Role,
+            ResolvedIsPassword = waited.Node.IsPassword ?? UiaEngine.ReadIsPassword(waited.Element),
+            ResolvedIsInput = IsInputRole(waited.Node.Role),
+            Text = action == "click" ? null : string.Empty
+        };
+        // Dialog-safe close re-gate: a waited dialog "Save & close" must
+        // prove the same daemon container context NOW as at classify time.
+        if (action == "click")
+        {
+            try
+            {
+                var (isinDialog, isTop, cRole, cName) =
+                    UiaEngine.ContainerContext(waited.Element, topHwnd);
+                probe.ResolvedIsInDialog = isinDialog;
+                probe.ResolvedIsTopLevelWindow = isTop;
+                probe.ResolvedContainerRole = cRole;
+                probe.ResolvedContainerName = cName;
+            }
+            catch { /* facts stay null: fail-closed */ }
+        }
+        var verdict = RiskClassifier.Classify(probe);
+        if (verdict.Level == RiskLevel.Safe) return null;
+        return Error(verdict.Level == RiskLevel.Block ? "blocked" : "confirmation_required",
+            $"Waited element '{waited.Node.Name}' did not pass re-gate ({verdict.Reason}); nothing acted on. " +
+            "Submit as a new request so the user approves the fresh facts.");
     }
 
     private static bool TargetedByNameRoleAutomationId(ImperiumRequest req) =>

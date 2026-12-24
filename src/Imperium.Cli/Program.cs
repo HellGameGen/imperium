@@ -153,6 +153,7 @@ internal static class Program
                     break;
                 case "frame-token": req.FrameToken = Next(); break;
                 case "pending-id": req.PendingId = Next(); break;
+                case "agent-id": req.AgentId = Next(); break;
                 case "steps-file":
                     var filePath = Next();
                     if (File.Exists(filePath))
@@ -202,6 +203,8 @@ Usage:
   imperium overlay <annotate|highlight|point|caption|som|clear|show|hide|snapshot> ...
   imperium voice <say|listen> [--text "Halo"]
   imperium policy <get|approve|revoke> [--app notepad]
+  imperium pending_status --pending-id <id>          Query a stored confirmation (lookup only)
+  imperium cancel_pending --pending-id <id> [--agent-id A]  Cancel YOUR OWN pending (never executes; approve stays physical)
   imperium stop | resume | shutdown
   imperium raw '<json>'                Send raw ImperiumRequest JSON
 """);
