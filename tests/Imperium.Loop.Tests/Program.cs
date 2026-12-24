@@ -401,6 +401,15 @@ internal static class Program
         Check(!typeResp.Ok && typeResp.Code == "target_not_found" && _window.ReadText(inputBox) == "orig",
             "type: missing specified target returns target_not_found without typing",
             $"ok={typeResp.Ok} code={typeResp.Code} error={typeResp.Error} boxText={_window.ReadText(inputBox)}");
+        // Defensive cleanup: a target_not_found answer must never have
+        // stored a pending (it would freeze every later check). If one
+        // somehow appears, reject it so the failure stays local to this
+        // check instead of cascading pending_active through the suite.
+        if (!string.IsNullOrWhiteSpace(typeResp.PendingId))
+        {
+            _dispatcher.PendingStore.TryReject(typeResp.PendingId, DateTimeOffset.UtcNow, "test_cleanup");
+            _overlayForTestHide?.HideConfirmation();
+        }
 
         // --- set_value with wait + expect via UIA ValuePattern ---
         var setResp = Send(new ImperiumRequest
@@ -773,6 +782,13 @@ internal static class Program
 
         // --- F11: overlay hide must not hide a pending confirmation panel. ---
         {
+            // Start from a clean gate: reject any leftover pending from an
+            // earlier section (a leaked pending would make this click
+            // answer busy instead of confirmation_required, and the panel
+            // would never show). Stop is the physical-equivalent here.
+            _policy.Resume();
+            _dispatcher.PendingStore.CancelActive(DateTimeOffset.UtcNow, "test_cleanup");
+            _overlayForTestHide?.HideConfirmation();
             var panelReq = Send(new ImperiumRequest { Command = "click", Hwnd = hwnd, Name = "DeleteBtn", Role = "Button" });
             bool shown = _overlayForTestHide != null && _overlayForTestHide.HasConfirmation;
             var hideResp = _overlayForTestHide == null ? null : Send(new ImperiumRequest { Command = "overlay", Mode = "hide" });

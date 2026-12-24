@@ -120,6 +120,19 @@ internal sealed class CommandDispatcher
         // except stop and the pending_status query.
         var resolveStartMs = MsSince(sw);
         EnrichResolvedTargets(req, inheritedHwnd: null, inheritedFrameToken: null);
+        // A targeted type/set_value whose target could not be resolved at
+        // all (ResolvedTargetFound == false) can never run: answer
+        // target_not_found HERE, before the risk gate stores a pending.
+        // Asking the user to approve an action that will fail resolution
+        // anyway is wrong — and the leaked pending froze every later
+        // command (pending_active cascade). Paste is exempt: it writes to
+        // the focused element, so a missing declared target does not make
+        // it unrunnable (its real destination is judged by Focused*).
+        if (cmd is "type" or "set_value" && req.ResolvedTargetFound == false)
+        {
+            telem.ResolveMs = RoundMs(MsSince(sw) - resolveStartMs);
+            return Done(Error("target_not_found", "Target element not found; nothing typed."));
+        }
         telem.ResolveMs = RoundMs(MsSince(sw) - resolveStartMs);
         var gateStartMs = MsSince(sw);
         var verdict = RiskClassifier.Classify(req);
@@ -543,17 +556,18 @@ internal sealed class CommandDispatcher
             case "right_click":
             {
                 var win = req.Hwnd.HasValue || !string.IsNullOrEmpty(req.App) ? ResolveWindow(req.Hwnd, req.App) : null;
+                // Expect validation runs BEFORE the policy check: an
+                // unresolvable expect window is expect_window_not_found,
+                // not policy_blocked (policy judges a null process as
+                // unknown and would mask the real expect error).
+                var expectWindow = win ?? ResolveWindow(req.Hwnd, req.App);
+                var expectError = ExpectPrecheckError(req, expectWindow);
+                if (expectError != null) return expectError;
                 // Policy is judged on the REAL target process (window /
                 // element / point), never a "desktop" placeholder: omitting
                 // hwnd/app must not dodge BlockedApps (finding 10).
                 var check = _policy.CheckApp(TargetProcessName(req, win), isTextOrKeyInput: false);
                 if (!check.Allowed) return Error("policy_blocked", check.Reason!);
-
-                // For expect polling on coordinate clicks, fall back to the
-                // foreground window (same fallback ResolveWindow uses).
-                var expectWindow = win ?? ResolveWindow(req.Hwnd, req.App);
-                var expectError = ExpectPrecheckError(req, expectWindow);
-                if (expectError != null) return expectError;
 
                 var ct = _policy.BeginAction(req.Reason ?? cmd);
                 try
@@ -678,12 +692,12 @@ internal sealed class CommandDispatcher
             case "key" or "keys" or "hotkey":
             {
                 var win = req.Hwnd.HasValue || !string.IsNullOrEmpty(req.App) ? ResolveWindow(req.Hwnd, req.App) : null;
-                var check = _policy.CheckApp(TargetProcessName(req, win), isTextOrKeyInput: true);
-                if (!check.Allowed) return Error("policy_blocked", check.Reason!);
-                if (string.IsNullOrWhiteSpace(req.Keys)) return Error("missing_keys", "Specify 'keys'.");
                 var expectWindow = win ?? ResolveWindow(req.Hwnd, req.App);
                 var expectError = ExpectPrecheckError(req, expectWindow);
                 if (expectError != null) return expectError;
+                var check = _policy.CheckApp(TargetProcessName(req, win), isTextOrKeyInput: true);
+                if (!check.Allowed) return Error("policy_blocked", check.Reason!);
+                if (string.IsNullOrWhiteSpace(req.Keys)) return Error("missing_keys", "Specify 'keys'.");
 
                 var ct = _policy.BeginAction($"Key {req.Keys}");
                 try
@@ -702,12 +716,12 @@ internal sealed class CommandDispatcher
             case "type":
             {
                 var win = req.Hwnd.HasValue || !string.IsNullOrEmpty(req.App) ? ResolveWindow(req.Hwnd, req.App) : null;
-                var check = _policy.CheckApp(TargetProcessName(req, win), isTextOrKeyInput: true);
-                if (!check.Allowed) return Error("policy_blocked", check.Reason!);
-                if (req.Text == null) return Error("missing_text", "Specify 'text'.");
                 var expectWindow = win ?? ResolveWindow(req.Hwnd, req.App);
                 var expectError = ExpectPrecheckError(req, expectWindow);
                 if (expectError != null) return expectError;
+                var check = _policy.CheckApp(TargetProcessName(req, win), isTextOrKeyInput: true);
+                if (!check.Allowed) return Error("policy_blocked", check.Reason!);
+                if (req.Text == null) return Error("missing_text", "Specify 'text'.");
 
                 var ct = _policy.BeginAction("Typing");
                 try
@@ -757,12 +771,12 @@ internal sealed class CommandDispatcher
             case "paste":
             {
                 var win = req.Hwnd.HasValue || !string.IsNullOrEmpty(req.App) ? ResolveWindow(req.Hwnd, req.App) : null;
-                var check = _policy.CheckApp(TargetProcessName(req, win), isTextOrKeyInput: true);
-                if (!check.Allowed) return Error("policy_blocked", check.Reason!);
-                if (req.Text == null) return Error("missing_text", "Specify 'text'.");
                 var expectWindow = win ?? ResolveWindow(req.Hwnd, req.App);
                 var expectError = ExpectPrecheckError(req, expectWindow);
                 if (expectError != null) return expectError;
+                var check = _policy.CheckApp(TargetProcessName(req, win), isTextOrKeyInput: true);
+                if (!check.Allowed) return Error("policy_blocked", check.Reason!);
+                if (req.Text == null) return Error("missing_text", "Specify 'text'.");
                 var ct = _policy.BeginAction("Pasting");
                 try
                 {
@@ -961,6 +975,16 @@ internal sealed class CommandDispatcher
                             // only ensure the sub-step index maps correctly.
                             step.InternalBatchBaseline = req.InternalBatchBaseline;
                         }
+                        // Approved-batch exemption (finding 9): the stored
+                        // batch re-enters ExecuteCore with the marker ON THE
+                        // BATCH REQUEST only. Every step runs through
+                        // ExecuteCore's freeze gate, which checks the STEP's
+                        // own marker — without propagating it here the first
+                        // step freezes itself against the still-Executing
+                        // pending (pending_active, nothing runs). Propagate
+                        // to each step before it executes.
+                        if (req.PendingExecutionMarker != null)
+                            step.PendingExecutionMarker = req.PendingExecutionMarker;
 
                         // Per-step execution-time gate (finding 5): re-resolve
                         // the step's LIVE targets/focus and re-classify the
@@ -978,7 +1002,12 @@ internal sealed class CommandDispatcher
                             results.Add(new ImperiumResponse
                             {
                                 Ok = false,
-                                Code = stepVerdict.Level == RiskLevel.Block ? "blocked" : "confirmation_required",
+                                // A dead targeted write halts as
+                                // target_not_found (it can never run);
+                                // escalation halts keep their gate code.
+                                Code = stepVerdict.Summary.Contains("target_not_found", StringComparison.Ordinal)
+                                    ? "target_not_found"
+                                    : stepVerdict.Level == RiskLevel.Block ? "blocked" : "confirmation_required",
                                 Error = $"Batch halted at step {stepIndex + 1}/{req.Steps.Count}: {stepVerdict.Summary} — {stepVerdict.Reason} " +
                                         "Step tidak dijalankan (fail-closed: perubahan fokus/target antar step terdeteksi). " +
                                         "Jalankan step ini sebagai request terpisah agar bisa dikonfirmasi user.",
@@ -1052,6 +1081,16 @@ internal sealed class CommandDispatcher
     private RiskVerdict? GateStepAtExecution(ImperiumRequest step, int stepIndex)
     {
         EnrichResolvedTargets(step, step.Hwnd, step.FrameToken);
+        // Stale/dead targeted write (id never in cache, name gone): the
+        // step CANNOT run, approved or not. Halt as target_not_found
+        // (the batch loop maps this flag to that code) instead of a
+        // confirmation_required the user already approved around — same
+        // rule as the top-level type/set_value early return.
+        var stepCmd = (step.Command ?? string.Empty).Trim().ToLowerInvariant();
+        if ((stepCmd is "type" or "set_value") && step.ResolvedTargetFound == false)
+            return new RiskVerdict(RiskLevel.Confirm,
+                "Target tulis step tidak ter-resolve (stale/tidak ditemukan); tidak ada teks yang ditulis.",
+                $"{stepCmd} target_not_found");
         var verdict = RiskClassifier.Classify(step);
         var baseline = step.InternalBatchBaseline;
         if (baseline != null && stepIndex >= 0 && stepIndex < baseline.Count)
@@ -1093,6 +1132,12 @@ internal sealed class CommandDispatcher
             {
                 req.FocusedIsPassword = UiaEngine.ReadIsPassword(focused);
                 req.FocusedIsInput = IsInputRole(UiaEngine.RoleOf(focused));
+                // The focused element's NAME too: classifying an untargeted
+                // write from IsPassword alone misses a focused box merely
+                // NAMED like a password field (F5: IsPassword=false on a
+                // plain WinForms TextBox named PasswordBox).
+                req.FocusedName = UiaEngine.NameOf(focused);
+                req.FocusedAutomationId = UiaEngine.AutomationIdOf(focused);
             }
         }
         catch
@@ -1233,6 +1278,16 @@ internal sealed class CommandDispatcher
                     if (winHwnd.HasValue)
                     {
                         var entry = _uia.Resolve(winHwnd.Value, req.Id, req.Name, req.Role, req.AutomationId, frameToken);
+                        // Tri-state: this dispatcher now KNOWS whether the
+                        // declared target exists. type/set_value use it to
+                        // fail target_not_found without a pending (below);
+                        // click keeps its fail-closed Confirm path. With a
+                        // wait_target_ms the target may still APPEAR, so a
+                        // miss stays unknown (null) and ExecuteCore's wait
+                        // path decides — never short-circuit a wait.
+                        bool waitMayFind = TargetWaiter.ClampWaitTargetMs(req.WaitTargetMs) > 0
+                            && TargetedByNameRoleAutomationId(req);
+                        req.ResolvedTargetFound = entry != null ? true : (waitMayFind ? null : false);
                         if (entry != null)
                         {
                             req.ResolvedName = entry.Node.Name;
@@ -1241,6 +1296,13 @@ internal sealed class CommandDispatcher
                             req.ResolvedIsPassword = entry.Node.IsPassword ?? UiaEngine.ReadIsPassword(entry.Element);
                             req.ResolvedIsInput = IsInputRole(entry.Node.Role);
                         }
+                    }
+                    else if (cmd is "type" or "set_value"
+                        && TargetWaiter.ClampWaitTargetMs(req.WaitTargetMs) == 0)
+                    {
+                        // No window at all and no wait requested: the
+                        // declared target cannot exist.
+                        req.ResolvedTargetFound = false;
                     }
                 }
                 catch
@@ -1268,6 +1330,8 @@ internal sealed class CommandDispatcher
                     {
                         req.FocusedIsPassword = UiaEngine.ReadIsPassword(focused);
                         req.FocusedIsInput = IsInputRole(UiaEngine.RoleOf(focused));
+                        req.FocusedName = UiaEngine.NameOf(focused);
+                        req.FocusedAutomationId = UiaEngine.AutomationIdOf(focused);
                     }
                 }
                 catch

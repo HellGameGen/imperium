@@ -506,6 +506,19 @@ internal sealed class UiaEngine
         catch { return null; }
     }
 
+    // Live Name/AutomationId reads (focused elements have no cached request).
+    internal static string? NameOf(AutomationElement el)
+    {
+        try { return el.GetCurrentPropertyValue(AutomationElement.NameProperty) as string; }
+        catch { return null; }
+    }
+
+    internal static string? AutomationIdOf(AutomationElement el)
+    {
+        try { return el.GetCurrentPropertyValue(AutomationElement.AutomationIdProperty) as string; }
+        catch { return null; }
+    }
+
     // UIA IsPassword read live from the element (the bool behind
     // ValuePattern.Current.IsPassword, exposed here as the element property
     // AutomationElement.IsPasswordProperty). Null when the property cannot

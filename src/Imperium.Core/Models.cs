@@ -229,6 +229,18 @@ public sealed class ImperiumRequest
     [JsonIgnore] public bool? ResolvedIsInput { get; set; }
     [JsonIgnore] public bool? FocusedIsPassword { get; set; }
     [JsonIgnore] public bool? FocusedIsInput { get; set; }
+    // Name/automation-id of the focused element (daemon-filled): an
+    // untargeted write is judged by its label too, not only IsPassword —
+    // a focused element NAMED like a password field must Confirm even
+    // when its UIA IsPassword reads false (F5 focus-shift hole).
+    [JsonIgnore] public string? FocusedName { get; set; }
+    [JsonIgnore] public string? FocusedAutomationId { get; set; }
+    // Daemon-filled tri-state: null = resolution not attempted,
+    // true = targeted element resolved, false = attempted, not found.
+    // A targeted type/set_value with false fails target_not_found at the
+    // dispatcher WITHOUT storing a pending (the action cannot run, so
+    // there is nothing meaningful to approve).
+    [JsonIgnore] public bool? ResolvedTargetFound { get; set; }
 }
 
 public sealed class ExpectSpec

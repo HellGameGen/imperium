@@ -62,16 +62,29 @@ public static class RiskClassifier
     };
 
     // Element labels whose activation is destructive or commits something.
-    // (?<![A-Za-z]) instead of \b so automation ids like "btn_delete" match.
+    // Word boundaries are camelCase/PascalCase aware — NOT \b:
+    //   start: (?<![A-Za-z]) so "btn_delete" / "txtPin" style ids count;
+    //   end:   (?![a-z]) case-SENSITIVE (scoped (?i:...) on the word only):
+    //          a lowercase letter continues the same word ("Sender",
+    //          "passwordbox" stay Safe), while an uppercase letter starts
+    //          a new word ("DeleteBtn", "PasswordBox", "PayNow" match).
+    // A plain IgnoreCase regex makes [a-z] case-insensitive too and
+    // rejects "DeleteBtn" — the Windows Loop failures proved that.
     private static readonly Regex DangerousLabel = new(
-        @"(?<![A-Za-z])(delete|hapus|remove|erase|wipe|discard|buang|uninstall|format|" +
+        @"(?<![A-Za-z])(?i:delete|hapus|remove|erase|wipe|discard|buang|uninstall|format|" +
         @"send|kirim|submit|pay|bayar|checkout|purchase|beli|order|transfer|" +
-        @"close|tutup|exit|quit|keluar|sign[\s_-]?out|log[\s_-]?out)(?![A-Za-z])",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        @"close|tutup|exit|quit|keluar|sign[\s_-]?out|log[\s_-]?out)(?![a-z])",
+        RegexOptions.Compiled);
 
     private static readonly Regex PasswordLabel = new(
-        @"(?<![A-Za-z])(password|passwd|sandi|kata[\s_-]?sandi|pin)(?![A-Za-z])",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        @"(?<![A-Za-z])(?i:password|passwd|sandi|kata[\s_-]?sandi|pin)(?![a-z])",
+        RegexOptions.Compiled);
+
+    internal static bool IsDangerousLabel(string? label) =>
+        !string.IsNullOrEmpty(label) && DangerousLabel.IsMatch(label);
+
+    internal static bool IsPasswordLabel(string? label) =>
+        !string.IsNullOrEmpty(label) && PasswordLabel.IsMatch(label);
 
     // Roles that accept typed/set text (UIA ControlType). Set/full entry:
     // UIA role names as produced by UiaEngine (ProgrammaticName minus the
@@ -141,7 +154,7 @@ public static class RiskClassifier
 
             case "click" or "double_click" or "right_click":
             {
-                if (DangerousLabel.IsMatch(target))
+                if (IsDangerousLabel(target))
                     return Confirm($"Elemen '{Trim(target)}' bersifat destruktif/komit (hapus/kirim/bayar/tutup).",
                         $"{cmd} '{Trim(target)}'");
                 // A coordinate click ALWAYS Confirms, even when the agent
@@ -186,14 +199,14 @@ public static class RiskClassifier
                 if (req.Text != null && (req.Text.Contains('\n') || req.Text.Contains('\r')))
                     return Confirm("Teks berisi newline berfungsi sebagai Enter (bisa submit/kirim).",
                         $"{cmd} {chars} chars (contains newline)");
-                if (PasswordLabel.IsMatch(target))
+                if (IsPasswordLabel(target))
                     return Confirm("Menulis ke field password/PIN.", $"{cmd} {chars} chars into '{Trim(target)}'");
                 // A targeted write into a destructively/commit-labelled
                 // element (type name=Delete into a Delete button, ...) is
                 // judged by the same label rules as click: typing into it
                 // lands text in / activates semantics of that element, so
                 // never wave it through Safe from an absent password fact.
-                if (DangerousLabel.IsMatch(target))
+                if (IsDangerousLabel(target))
                     return Confirm($"Menulis ke elemen '{Trim(target)}' yang bersifat destruktif/komit (hapus/kirim/bayar/tutup).",
                         $"{cmd} {chars} chars into '{Trim(target)}'");
                 var passwordVerdict = ClassifyPasswordTarget(req, cmd, chars);
@@ -466,6 +479,16 @@ public static class RiskClassifier
             // resolved, so an unverified targeted write never lands text.
             return null; // label rules above already applied
         }
+        // Focused element labelled like a password field (its NAME, e.g.
+        // "PasswordBox"): an untargeted write lands there, so the label
+        // alone Confirms even when UIA IsPassword reads false — a
+        // WinForms TextBox does not set IsPassword unless UseSystemPasswordChar
+        // is on, and a batch click just moved focus onto it (F5).
+        string focusedLabel = string.Join(" ", new[] { req.FocusedName, req.FocusedAutomationId }
+            .Where(s => !string.IsNullOrWhiteSpace(s)));
+        if (IsPasswordLabel(focusedLabel) || IsDangerousLabel(focusedLabel))
+            return Confirm("Menulis ke elemen terfokus yang berlabel password/destruktif.",
+                $"{cmd} {chars} chars into focused '{Trim(focusedLabel)}'");
         if (req.FocusedIsPassword == true)
             return Confirm("Menulis ke field password yang sedang terfokus (UIA IsPassword).",
                 $"{cmd} {chars} chars into focused password field");

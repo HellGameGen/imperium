@@ -784,6 +784,34 @@ internal static class Program
         Expect(RiskLevel.Safe, new() { Command = "paste", Text = "x", FocusedIsPassword = false, FocusedIsInput = true },
             "F11: untargeted paste with verified non-password focus safe");
 
+        // --- Windows Loop failures 1-7 (regression) ---
+        // CamelCase/PascalCase labels: "DeleteBtn" / "PasswordBox" must
+        // match the dangerous/password word rules (the (?![A-Za-z])
+        // lookahead rejected them: uppercase continuation is a boundary).
+        Expect(RiskLevel.Confirm, new() { Command = "click", Name = "DeleteBtn", Role = "Button" },
+            "loop: click 'DeleteBtn' (camelCase) confirm");
+        Expect(RiskLevel.Confirm, new() { Command = "type", Name = "PasswordBox", Text = "x",
+                ResolvedIsInput = true, ResolvedIsPassword = false },
+            "loop: type into 'PasswordBox' (camelCase) confirm");
+        // Word continuations stay Safe: lowercase after the word means the
+        // word is a prefix of a longer ordinary word ("Sender", "Sendable").
+        Expect(RiskLevel.Safe, new() { Command = "click", Name = "Sender", Role = "ListItem" },
+            "loop: click 'Sender' still safe (word boundary)");
+        Expect(RiskLevel.Safe, new() { Command = "click", Name = "Sendable", Role = "Button" },
+            "loop: click 'Sendable' safe (lowercase continuation)");
+        // F5 focus-shift: the focused element is merely NAMED like a
+        // password field (IsPassword=false, plain TextBox) — an untargeted
+        // write into it must Confirm from the focused label alone.
+        Expect(RiskLevel.Confirm, new() { Command = "type", Text = "x",
+                FocusedIsPassword = false, FocusedIsInput = true, FocusedName = "PasswordBox" },
+            "loop F5: untargeted type into focused 'PasswordBox' confirms (label judged)");
+        Expect(RiskLevel.Confirm, new() { Command = "type", Text = "x",
+                FocusedIsPassword = false, FocusedIsInput = true, FocusedAutomationId = "txt_password" },
+            "loop F5: untargeted type into focused txt_password confirms (automation_id label)");
+        Expect(RiskLevel.Safe, new() { Command = "type", Text = "x",
+                FocusedIsPassword = false, FocusedIsInput = true, FocusedName = "SearchBox" },
+            "loop F5: untargeted type into focused 'SearchBox' still safe");
+
         Console.WriteLine($"TESTS: {_passed} passed, {_failed} failed");
         return _failed == 0 ? 0 : 1;
     }
