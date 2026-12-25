@@ -104,7 +104,7 @@ public static class RiskClassifier
         "capture", "diff", "ocr", "click", "double_click", "right_click", "move",
         "drag", "scroll", "key", "keys", "hotkey", "type", "paste", "set_value",
         "wait_change", "wait_stable", "wait_pixel", "wait_text", "burst", "do",
-        "batch", "run", "voice", "pick", "find", "wait_for", "expect"
+        "batch", "run", "voice", "pick", "find", "wait_for", "expect", "attach_file"
     };
 
     // Element labels whose activation is destructive or commits something.
@@ -607,6 +607,23 @@ public static class RiskClassifier
             // own verdict, exactly as before.)
             case "find" or "wait_for" or "expect":
                 return Safe("Observasi/pengamatan baca-saja di dalam daemon.", cmd);
+
+
+            // attach_file is a batch composite (Attach click -> picker ->
+            // filename -> Open), NOT a read-only verb: its inner actions are
+            // judged like the click that opens the picker. A path that
+            // looks like a system location Confirms (same rule as launch);
+            // anything else follows the Attach click's own verdict.
+            case "attach_file":
+            {
+                var p = (req.Text ?? string.Empty).Trim();
+                if (p.Length == 0)
+                    return Confirm("attach_file tanpa path file tidak bisa dinilai; gagalkan di downstream.", "attach_file (empty)");
+                var low = p.ToLowerInvariant();
+                if (low.StartsWith("c:\\windows") || low.StartsWith("c:\\program files") || low.Contains("\\system32\\"))
+                    return Confirm($"Lampiran dari lokasi sistem: {Trim(p)}", $"attach_file -> {Trim(p)}");
+                return Safe("attach_file: klik Attach biasa (picker modal, tanpa eksekusi).", $"attach_file -> {Trim(p)}");
+            }
 
             case "overlay":
             {

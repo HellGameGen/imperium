@@ -25,6 +25,7 @@ internal sealed class CommandDispatcher
         "click", "double_click", "right_click", "move", "drag", "scroll",
         "key", "keys", "hotkey", "type", "paste", "set_value", "do", "batch", "run", "pick",
         "find", "wait_for", "expect"
+        , "attach_file"
     };
 
     public CommandDispatcher(
@@ -2510,6 +2511,16 @@ internal sealed class CommandDispatcher
         if (expectWindow == null)
             return Error("expect_window_not_found", "'expect' requires a resolvable target window; specify hwnd or app.");
         bool satisfied = _waiter.WaitForExpect(expectWindow.Hwnd, req.Expect, ct);
+        // Wide retry: the legacy waiter caps at 400 nodes, which cannot see
+        // Gmail's compose (nodes ~250+) — an expect on it would time out
+        // even though the node exists. One wide pass with the same timeout
+        // so action expects stop being blind past the cap. The narrow
+        // pass runs first (cheaper when the target is early in the tree).
+        if (!satisfied)
+        {
+            int wideTimeout = TargetWaiter.ClampExpectTimeoutMs(req.Expect.TimeoutMs);
+            satisfied = _waiter.WaitForExpectWide(expectWindow.Hwnd, req.Expect, wideTimeout, ct);
+        }
         if (satisfied)
         {
             // The condition held before the action too, so it proves nothing about it.
@@ -2563,6 +2574,105 @@ internal sealed class CommandDispatcher
         !string.IsNullOrEmpty(req.Name) || !string.IsNullOrEmpty(req.Role) || !string.IsNullOrEmpty(req.AutomationId);
 
     /// <summary>
+    /// attach_file composite (batch step, in-daemon picker drive):
+    /// click Attach files in the compose window, wait IN-DAEMON for the
+    /// Windows file picker to appear, focus it, set the File name: field to
+    /// step.Text (absolute path, backslash form), click Open, then wait
+    /// IN-DAEMON for the attachment chip in the compose. Replaces the old
+    /// outer recipe's locate-picker + batch B calls (one spawn + one apps
+    /// round trip). File validation: the picker itself rejects invalid
+    /// names (its controls disable and an error text appears); the
+    /// wait_for chip step then times out honestly instead of pretending.
+    /// The Attach click is name-resolved + re-gated like any named step;
+    /// filename/Open steps run through ExecuteCore on the picker window
+    /// (their own policy/expect machinery unchanged).
+    /// </summary>
+    private ImperiumResponse ExecuteAttachFile(ImperiumRequest step, string? boundFrame,
+        out string? newBoundFrame, out string? note)
+    {
+        newBoundFrame = null;
+        note = null;
+        var path = (step.Text ?? string.Empty).Trim();
+        if (path.Length == 0)
+            return Error("missing_text", "attach_file needs the absolute file path in 'text'.");
+        var leaf = System.IO.Path.GetFileName(path);
+        var win = ResolveWindow(step.Hwnd, step.App);
+        if (win == null) return Error("window_not_found", "Window not found.");
+
+        // 1) Click Attach files (named resolution + re-gate, same as batch).
+        var attachStep = new ImperiumRequest
+        {
+            Command = "click", Hwnd = win.Hwnd, Role = "Button", Name = "Attach files",
+            Semantic = true, PickLast = step.PickLast ?? true
+        };
+        var refusal = ResolveNamedStepTarget(attachStep, boundFrame, out var f1, out var n1);
+        if (!string.IsNullOrEmpty(f1)) newBoundFrame = f1;
+        if (refusal != null) return refusal;
+        note = n1;
+        var clickResp = ExecuteCore(attachStep, "click");
+        if (!clickResp.Ok) return clickResp;
+
+        // 2) Wait in-daemon for the picker top-level window.
+        long pickerHwnd = 0;
+        var pickerSw = Stopwatch.StartNew();
+        while (pickerSw.ElapsedMilliseconds < 12000)
+        {
+            var wins = WindowManager.ListWindows();
+            var picker = wins.FirstOrDefault(w =>
+                w.Title != null && w.Title.Contains("wants to open", StringComparison.OrdinalIgnoreCase));
+            if (picker != null) { pickerHwnd = picker.Hwnd; break; }
+            Thread.Sleep(50);
+        }
+        if (pickerHwnd == 0)
+            return Error("picker_not_found", "File picker window did not appear within 12000 ms after Attach click.");
+        note = (note == null ? string.Empty : note + ";") + $"picker_hwnd={pickerHwnd}";
+        WindowManager.FocusWindow(pickerHwnd);
+
+        // 3) Set File name: by name resolution on the picker frame.
+        var setStep = new ImperiumRequest
+        {
+            Command = "set_value", Hwnd = pickerHwnd, Role = "Edit", Name = "File name:",
+            Text = path,
+            Expect = new ExpectSpec { Name = "File name:", Role = "Edit", ValueContains = leaf, TimeoutMs = 4000 }
+        };
+        var setRefusal = ResolveNamedStepTarget(setStep, null, out var f2, out _);
+        if (setRefusal != null) return setRefusal;
+        var setResp = ExecuteCore(setStep, "set_value");
+        if (!setResp.Ok) return setResp;
+        if (!string.IsNullOrEmpty(f2)) newBoundFrame = f2;
+
+        // 4) Click Open (named, re-gated).
+        var openStep = new ImperiumRequest
+        {
+            Command = "click", Hwnd = pickerHwnd, Role = "Button", Name = "Open", Semantic = true
+        };
+        var openRefusal = ResolveNamedStepTarget(openStep, newBoundFrame, out var f3, out _);
+        if (openRefusal != null) return openRefusal;
+        var openResp = ExecuteCore(openStep, "click");
+        if (!openResp.Ok) return openResp;
+
+        // 5) Wait in-daemon for the attachment chip in the compose.
+        var ct = _policy.BeginAction("Attach verify");
+        try
+        {
+            var cond = new ExpectSpec { Name = "Attachment: " + leaf, TimeoutMs = 10000 };
+            bool ok = _waiter.WaitForExpectWide(win.Hwnd, cond, 10000, ct);
+            if (!ok)
+                return Error("expect_failed", $"Attachment chip '{leaf}' did not appear within 10000 ms (file rejected by picker or wrong path?).");
+            var (cache, _, _) = _uia.Snapshot(win.Hwnd, maxNodes: 3000, maxDepth: 24, timeoutMs: 2500, forceRefresh: true);
+            newBoundFrame = cache.FrameToken;
+            return new ImperiumResponse
+            {
+                Ok = true, Window = win, FrameToken = cache.FrameToken,
+                NodeCount = cache.Nodes.Count,
+                Message = $"Attached '{leaf}' via in-daemon picker."
+            };
+        }
+        finally { _policy.EndAction(); }
+    }
+
+
+    /// <summary>
     /// In-daemon batch runner (recipes/next-task-batch.md). One HTTP call
     /// executes the whole step list inside the daemon — no CLI spawn, no
     /// LLM round trip between steps. The legacy ExecuteCore batch also ran
@@ -2579,6 +2689,7 @@ internal sealed class CommandDispatcher
     /// </summary>
     private ImperiumResponse RunDaemonBatch(ImperiumRequest req)
     {
+        var batchSw = Stopwatch.StartNew();
         var steps = req.Steps!;
         var results = new List<ImperiumResponse>(steps.Count);
         var ledger = new List<Dictionary<string, object?>>();
@@ -2597,6 +2708,7 @@ internal sealed class CommandDispatcher
             if (req.PendingExecutionMarker != null)
                 step.PendingExecutionMarker = req.PendingExecutionMarker;
 
+            double startMs = Math.Round(batchSw.Elapsed.TotalMilliseconds, 2);
             var stepSw = Stopwatch.StartNew();
             ImperiumResponse sresp;
             string? resolveNote = null;
@@ -2611,6 +2723,11 @@ internal sealed class CommandDispatcher
                     Message = stepVerdict.Summary
                 };
             }
+            else if (scmd == "attach_file" && stepVerdict == null)
+            {
+                sresp = ExecuteAttachFile(step, boundFrame, out var af, out resolveNote);
+                if (!string.IsNullOrEmpty(af)) boundFrame = af;
+            }
             else if (scmd is "click" or "double_click" or "right_click" or "set_value" or "type" or "paste"
                 && TargetedByNameRoleAutomationId(step) && !step.Id.HasValue)
             {
@@ -2621,6 +2738,12 @@ internal sealed class CommandDispatcher
                 {
                     try { AttachPostActionDiff(step, sresp); } catch { }
                 }
+            }
+            else if (scmd == "attach_file")
+            {
+                // In-daemon picker composite (see ExecuteAttachFile).
+                sresp = ExecuteAttachFile(step, boundFrame, out var attachFrame, out resolveNote);
+                if (!string.IsNullOrEmpty(attachFrame)) boundFrame = attachFrame;
             }
             else
             {
@@ -2640,6 +2763,8 @@ internal sealed class CommandDispatcher
             {
                 ["step"] = i + 1, ["command"] = scmd, ["ok"] = sresp.Ok,
                 ["code"] = sresp.Code, ["elapsed_ms"] = sresp.ElapsedMs,
+                ["start_ms"] = startMs,
+                ["end_ms"] = Math.Round(batchSw.Elapsed.TotalMilliseconds, 2),
                 ["nodes"] = sresp.NodeCount, ["resolve"] = resolveNote
             });
             if (sresp.Ok) completed++;
