@@ -234,6 +234,24 @@ public sealed class ImperiumRequest
     public double? MinChangeRatio { get; set; }
     public string? UntilText { get; set; }
     public string? UntilGoneText { get; set; }
+    /// <summary>wait_for condition (in-daemon wait, no outer polling):
+    /// poll fresh snapshots until a node matching name/role/automation_id/
+    /// value_contains exists (or is gone when Gone=true). TimeoutMs caps the
+    /// wait (default 15000, clamp 15000). The final snapshot's frame_token
+    /// is returned so chained steps bind to it.</summary>
+    public ExpectSpec? WaitFor { get; set; }
+    /// <summary>Batch name-target disambiguation: only matches whose value
+    /// contains this substring (case-insensitive). Empty string means the
+    /// value must be EMPTY (a fresh, untouched field) — the disambiguator
+    /// when the same label exists in two compose windows. Null = no filter.</summary>
+    public string? ValueContains { get; set; }
+    /// <summary>Batch name-target tie-break (explicit opt-in per step): when
+    /// several elements share the step's name/role/aid, pick the LAST one
+    /// in tree order instead of refusing as ambiguous. Gmail appends each
+    /// newly opened compose at the end of the tree, so the last toolbar is
+    /// the live compose's; the resolver ledgers pick_last_of_N. Default
+    /// (absent/false) keeps the fail-closed ambiguous refusal.</summary>
+    public bool? PickLast { get; set; }
     public string? Color { get; set; } // hex for wait_pixel or overlay
     public int? ColorTolerance { get; set; }
     public string? State { get; set; } // minimize, maximize, restore

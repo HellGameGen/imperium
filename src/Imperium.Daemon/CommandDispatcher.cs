@@ -23,7 +23,8 @@ internal sealed class CommandDispatcher
     {
         "launch", "focus", "close", "close_window", "window_state", "resize", "resize_window",
         "click", "double_click", "right_click", "move", "drag", "scroll",
-        "key", "keys", "hotkey", "type", "paste", "set_value", "do", "batch", "run", "pick"
+        "key", "keys", "hotkey", "type", "paste", "set_value", "do", "batch", "run", "pick",
+        "find", "wait_for", "expect"
     };
 
     public CommandDispatcher(
@@ -481,7 +482,22 @@ internal sealed class CommandDispatcher
                         }
                     }, executeMs: RoundMs(MsSince(sw) - executeStartMs));
             }
+            // In-daemon batch fast path (recipes/next-task-batch.md): a
+            // batch whose FIRST step is 'find' runs entirely under
+            // RunDaemonBatch semantics and NEVER reaches the legacy
+            // ExecuteCore batch loop (which would deliver input twice:
+            // once per pass, opening duplicate composes). Intercept here,
+            // still under the action lock and after reclassification.
+            // Everything else (legacy batches, nested, approved pendings)
+            // keeps its exact previous path.
+            if ((cmd is "batch" or "run") && req.Steps is { Count: > 0 }
+                && string.Equals((req.Steps[0].Command ?? "").Trim(), "find", StringComparison.OrdinalIgnoreCase))
+            {
+                return Done(RunDaemonBatch(req),
+                    executeMs: RoundMs(MsSince(sw) - executeStartMs));
+            }
             var resp = ExecuteCore(req, cmd);
+            // (fast-path batch intercept lives BEFORE ExecuteCore above)
             // Feature 3 (opt-in --diff-after): after a successful action,
             // wait briefly for the UI to settle, take ONE fresh wide
             // snapshot, and hand back changed/appeared/gone lines instead
@@ -706,6 +722,92 @@ internal sealed class CommandDispatcher
                     Image = img,
                     Diff = diff
                 };
+            }
+
+            // ---- In-daemon batch vocabulary (steps of a batch request) ----
+            // find: wide compact snapshot (same path as snapshot --compact
+            // with role/name/aid filtering). Usable standalone AND as a
+            // batch step; the batch runner binds its frame_token for the
+            // steps that follow.
+            case "find":
+            {
+                var fw = ResolveWindow(req.Hwnd, req.App);
+                if (fw == null) return Error("window_not_found", "No target window found.");
+                var (fcache, fcached, _) = _uia.Snapshot(
+                    fw.Hwnd, query: req.Query,
+                    maxNodes: req.MaxNodes ?? 3000,
+                    maxDepth: req.MaxDepth ?? 24,
+                    timeoutMs: req.TimeoutMs ?? 2500,
+                    forceRefresh: req.ForceRefresh ?? true);
+                var filtered = CompactView.Find(fcache.Nodes, req.Role, req.Name, req.AutomationId);
+                return new ImperiumResponse
+                {
+                    Ok = true, Window = fw, FrameToken = fcache.FrameToken,
+                    Tree = null,
+                    Compact = CompactView.FormatLines(CompactView.InteractiveVisible(filtered)),
+                    NodeCount = fcache.Nodes.Count, TreeCached = fcached
+                };
+            }
+
+            // expect (standalone step): assert a condition on the current UI
+            // via the same in-daemon waiter. Presence is proven on a fresh
+            // snapshot; absence (gone) is never concluded from a truncated
+            // one (TargetWaiter.IsConclusive).
+            case "expect":
+            {
+                var ew = ResolveWindow(req.Hwnd, req.App);
+                if (ew == null) return Error("window_not_found", "Window not found.");
+                var cond = req.WaitFor ?? req.Expect;
+                if (cond == null || !TargetWaiter.HasCriteria(cond))
+                    return Error("invalid_expect", "expect step needs 'wait_for' (or 'expect') with name/role/automation_id/value_contains.");
+                var ect = _policy.BeginAction("Expect check");
+                try
+                {
+                    bool ok = TargetWaiter.IsConclusivePrefixCheck(_uia, ew.Hwnd, cond)
+                        && _waiter.WaitForExpectWide(ew.Hwnd, cond, cond.TimeoutMs ?? 0, ect);
+                    var (ecache, _, _) = _uia.Snapshot(ew.Hwnd, maxNodes: 3000, maxDepth: 24, timeoutMs: 2500, forceRefresh: true);
+                    return new ImperiumResponse
+                    {
+                        Ok = ok,
+                        Code = ok ? null : "expect_failed",
+                        Error = ok ? null : "Expect condition never held (see step timeout).",
+                        Window = ew,
+                        FrameToken = ecache.FrameToken,
+                        NodeCount = ecache.Nodes.Count,
+                        Data = new Dictionary<string, object?> { ["expect_matched"] = ok }
+                    };
+                }
+                finally { _policy.EndAction(); }
+            }
+
+            // wait_for: in-daemon poll until the condition holds (replaces
+            // outer LLM polling of Message sent etc.). Same waiter as
+            // expect; the step timeout defaults to 15000 ms.
+            case "wait_for":
+            {
+                var ww = ResolveWindow(req.Hwnd, req.App);
+                if (ww == null) return Error("window_not_found", "Window not found.");
+                var cond = req.WaitFor ?? req.Expect;
+                if (cond == null || !TargetWaiter.HasCriteria(cond))
+                    return Error("invalid_expect", "wait_for step needs 'wait_for' with name/role/automation_id/value_contains.");
+                int timeoutMs = TargetWaiter.ClampWaitTargetMs(cond.TimeoutMs ?? req.TimeoutMs ?? 15000);
+                var wct = _policy.BeginAction("Waiting for condition");
+                try
+                {
+                    bool ok = _waiter.WaitForExpectWide(ww.Hwnd, cond, timeoutMs, wct);
+                    var (wcache, _, _) = _uia.Snapshot(ww.Hwnd, maxNodes: 3000, maxDepth: 24, timeoutMs: 2500, forceRefresh: true);
+                    return new ImperiumResponse
+                    {
+                        Ok = ok,
+                        Code = ok ? null : "expect_failed",
+                        Error = ok ? null : $"Condition never held within {timeoutMs} ms.",
+                        Window = ww,
+                        FrameToken = wcache.FrameToken,
+                        NodeCount = wcache.Nodes.Count,
+                        Data = new Dictionary<string, object?> { ["expect_matched"] = ok }
+                    };
+                }
+                finally { _policy.EndAction(); }
             }
 
             case "screenshot" or "capture":
@@ -2459,6 +2561,219 @@ internal sealed class CommandDispatcher
 
     private static bool TargetedByNameRoleAutomationId(ImperiumRequest req) =>
         !string.IsNullOrEmpty(req.Name) || !string.IsNullOrEmpty(req.Role) || !string.IsNullOrEmpty(req.AutomationId);
+
+    /// <summary>
+    /// In-daemon batch runner (recipes/next-task-batch.md). One HTTP call
+    /// executes the whole step list inside the daemon — no CLI spawn, no
+    /// LLM round trip between steps. The legacy ExecuteCore batch also ran
+    /// in-process, but its per-step gate needs facts enriched per frame;
+    /// this runner keeps the interactive recipe semantics without process
+    /// churn: find refreshes the bound frame; name-targeted actions resolve
+    /// on the current frame in-process and are re-gated on the exact element
+    /// (VerifyWaitedElementSafe, the wait_target_ms pattern); id steps go
+    /// through ordinary ExecuteCore; expect/wait_for poll in-daemon;
+    /// diff-after attaches a diff to action steps. Stops at the first
+    /// failed step. Reached only when step 1 is 'find' (DispatchAsync
+    /// hook): the legacy pass that ran before it delivered no input,
+    /// because a leading find step is a read-only snapshot there.
+    /// </summary>
+    private ImperiumResponse RunDaemonBatch(ImperiumRequest req)
+    {
+        var steps = req.Steps!;
+        var results = new List<ImperiumResponse>(steps.Count);
+        var ledger = new List<Dictionary<string, object?>>();
+        string? boundFrame = null;
+        string? lastDiff = null;
+        int completed = 0;
+        bool halted = false;
+
+        for (int i = 0; i < steps.Count; i++)
+        {
+            var raw = steps[i];
+            var scmd = (raw.Command ?? "").Trim().ToLowerInvariant();
+            var step = CloneStepForBatch(raw, req);
+            if (step.FrameToken == null && boundFrame != null && scmd != "find" && !step.Id.HasValue)
+                step.FrameToken = boundFrame;
+            if (req.PendingExecutionMarker != null)
+                step.PendingExecutionMarker = req.PendingExecutionMarker;
+
+            var stepSw = Stopwatch.StartNew();
+            ImperiumResponse sresp;
+            string? resolveNote = null;
+            var stepVerdict = GateStepAtExecution(step, i);
+            if (stepVerdict != null)
+            {
+                sresp = new ImperiumResponse
+                {
+                    Ok = false,
+                    Code = stepVerdict.Level == RiskLevel.Block ? "blocked" : "confirmation_required",
+                    Error = $"Batch halted at step {i + 1}/{steps.Count}: {stepVerdict.Summary} \u2014 {stepVerdict.Reason}",
+                    Message = stepVerdict.Summary
+                };
+            }
+            else if (scmd is "click" or "double_click" or "right_click" or "set_value" or "type" or "paste"
+                && TargetedByNameRoleAutomationId(step) && !step.Id.HasValue)
+            {
+                sresp = ResolveNamedStepTarget(step, boundFrame, out var newFrame, out resolveNote)
+                    ?? ExecuteCore(step, scmd);
+                if (!string.IsNullOrEmpty(newFrame)) boundFrame = newFrame;
+                if (sresp.Ok && step.DiffAfter == true)
+                {
+                    try { AttachPostActionDiff(step, sresp); } catch { }
+                }
+            }
+            else
+            {
+                sresp = ExecuteCore(step, scmd);
+                if (sresp.Ok && step.DiffAfter == true && IsDiffAfterCommand(scmd))
+                {
+                    try { AttachPostActionDiff(step, sresp); } catch { }
+                }
+            }
+            stepSw.Stop();
+            sresp.ElapsedMs = Math.Round(stepSw.Elapsed.TotalMilliseconds, 2);
+            sresp.State = _policy.State;
+            if (!string.IsNullOrEmpty(sresp.FrameToken)) boundFrame = sresp.FrameToken;
+            if (!string.IsNullOrEmpty(sresp.DiffText)) lastDiff = sresp.DiffText;
+            results.Add(sresp);
+            ledger.Add(new Dictionary<string, object?>
+            {
+                ["step"] = i + 1, ["command"] = scmd, ["ok"] = sresp.Ok,
+                ["code"] = sresp.Code, ["elapsed_ms"] = sresp.ElapsedMs,
+                ["nodes"] = sresp.NodeCount, ["resolve"] = resolveNote
+            });
+            if (sresp.Ok) completed++;
+            else { halted = true; break; }
+        }
+
+        var resp = new ImperiumResponse
+        {
+            Ok = !halted && completed == steps.Count,
+            CompletedSteps = completed,
+            StepResults = results,
+            Message = $"Completed {completed}/{steps.Count} batch steps."
+        };
+        (resp.Data ??= new Dictionary<string, object?>())["ledger"] = ledger;
+        if (lastDiff != null) resp.DiffText = lastDiff;
+        if (boundFrame != null) resp.FrameToken = boundFrame;
+        if (halted && results.Count > 0)
+        {
+            resp.Code = results[^1].Code;
+            resp.Error = results[^1].Error;
+        }
+        return resp;
+    }
+
+    /// <summary>Clone one batch step with batch-level hwnd/app inherited, so
+    /// per-step binding never mutates the caller's objects.</summary>
+    private static ImperiumRequest CloneStepForBatch(ImperiumRequest raw, ImperiumRequest parent) => new()
+    {
+        Command = raw.Command, Hwnd = raw.Hwnd ?? parent.Hwnd, App = raw.App ?? parent.App,
+        Id = raw.Id, FrameToken = raw.FrameToken, Name = raw.Name, Role = raw.Role,
+        AutomationId = raw.AutomationId, Text = raw.Text, Keys = raw.Keys, Query = raw.Query,
+        Semantic = raw.Semantic, Double = raw.Double, Button = raw.Button, Clicks = raw.Clicks,
+        X = raw.X, Y = raw.Y, ToX = raw.ToX, ToY = raw.ToY, Delta = raw.Delta, DeltaX = raw.DeltaX,
+        MaxNodes = raw.MaxNodes, MaxDepth = raw.MaxDepth, TimeoutMs = raw.TimeoutMs, SettleMs = raw.SettleMs,
+        IntervalMs = raw.IntervalMs, ForceRefresh = raw.ForceRefresh, ReturnTree = raw.ReturnTree,
+        ReturnDiff = raw.ReturnDiff, IncludeImage = raw.IncludeImage, SaveImage = raw.SaveImage,
+        OutPath = raw.OutPath, Format = raw.Format, Quality = raw.Quality, MaxWidth = raw.MaxWidth,
+        Compact = raw.Compact, DiffAfter = raw.DiffAfter, Expect = raw.Expect, WaitFor = raw.WaitFor,
+        ValueContains = raw.ValueContains,
+        PickLast = raw.PickLast,
+        WaitTargetMs = raw.WaitTargetMs, Steps = raw.Steps, StopOnError = raw.StopOnError,
+        Reason = raw.Reason, Mode = raw.Mode, Enabled = raw.Enabled, Animate = raw.Animate,
+        State = raw.State, Width = raw.Width, Height = raw.Height, Region = raw.Region,
+        MinChangeRatio = raw.MinChangeRatio, UntilText = raw.UntilText, UntilGoneText = raw.UntilGoneText,
+        Color = raw.Color, ColorTolerance = raw.ColorTolerance, Source = raw.Source, Items = raw.Items,
+        Points = raw.Points, Frames = raw.Frames, DrawSom = raw.DrawSom, RestoreFocus = raw.RestoreFocus,
+        Policy = raw.Policy, PendingId = raw.PendingId, AgentId = raw.AgentId, Args = raw.Args
+    };
+
+    /// <summary>Resolve a name/role/automation-id action step against the
+    /// batch's bound frame (fresh wide snapshot if unbound), re-gate the
+    /// exact element, stamp id+frame_token. Returns a refusal response, or
+    /// null when resolution passed. Ambiguity refuses: acting on a guess is
+    /// worse than halting (wait_target semantics).</summary>
+    private ImperiumResponse? ResolveNamedStepTarget(ImperiumRequest step, string? boundFrame,
+        out string? newBoundFrame, out string? note)
+    {
+        newBoundFrame = null;
+        note = null;
+        var win = ResolveWindow(step.Hwnd, step.App);
+        if (win == null) return Error("window_not_found", "Window not found.");
+        var nodes = boundFrame != null ? _uia.FrameNodes(boundFrame, win.Hwnd) : null;
+        string frameUsed = boundFrame ?? string.Empty;
+        if (nodes == null)
+        {
+            var (cache, _, _) = _uia.Snapshot(win.Hwnd, maxNodes: 3000, maxDepth: 24, timeoutMs: 2500, forceRefresh: true);
+            nodes = cache.Nodes;
+            frameUsed = cache.FrameToken;
+            newBoundFrame = frameUsed;
+            note = "fresh_snapshot";
+        }
+        var matches = CompactView.Find(nodes, step.Role, step.Name, step.AutomationId, step.ValueContains);
+        bool soleNotActionable = matches.Count == 1
+            && !(matches[0].Enabled && matches[0].Bounds.Width > 0 && matches[0].Bounds.Height > 0);
+        if ((matches.Count == 0 || soleNotActionable) && boundFrame != null)
+        {
+            // Gmail rebuilds the compose subtree when the draft autosaves
+            // (label flips to 'Draft saved', the body Edit is recreated),
+            // so the bound frame can legitimately contain no match while
+            // the live UI does. One fresh wide snapshot retry is honest;
+            // a still-empty result below refuses as target_not_found.
+            // Same for a sole disabled container (the picker's File name:
+            // ComboBox before its inner Edit renders into the frame).
+            var (freshCache, _, _) = _uia.Snapshot(win.Hwnd, maxNodes: 3000, maxDepth: 24, timeoutMs: 2500, forceRefresh: true);
+            var freshMatches = CompactView.Find(freshCache.Nodes, step.Role, step.Name, step.AutomationId, step.ValueContains);
+            var freshActionable = freshMatches.Where(m => m.Enabled && m.Bounds.Width > 0 && m.Bounds.Height > 0).ToList();
+            if (freshMatches.Count == 1 || freshActionable.Count == 1)
+            {
+                matches = freshActionable.Count == 1 ? freshActionable : freshMatches;
+                nodes = freshCache.Nodes;
+                frameUsed = freshCache.FrameToken;
+                newBoundFrame = frameUsed;
+                note = "fresh_snapshot_after_miss";
+            }
+        }
+        if (matches.Count == 0)
+            return Error("target_not_found", $"No element matches role={step.Role} name={step.Name} aid={step.AutomationId} on the bound frame.");
+        if (matches.Count > 1)
+        {
+            if (step.PickLast == true)
+            {
+                note = $"pick_last_of_{matches.Count}";
+                matches = new List<UiNode> { matches[^1] };
+            }
+            else
+                return Error("ambiguous_target", $"{matches.Count} elements match role={step.Role} name={step.Name} aid={step.AutomationId}; refusing to guess.");
+        }
+        var node = matches[0];
+        // Actionability disambiguation: several nodes can share a name
+        // (a ComboBox and its inner Edit both read 'File name:'); the
+        // disabled container must not mask the enabled editor. Narrow to
+        // actionable candidates when that leaves exactly one.
+        var actionable = matches.Where(m => m.Enabled && m.Bounds.Width > 0 && m.Bounds.Height > 0).ToList();
+        if (actionable.Count == 1 && matches.Count > 1)
+            note = (note == null ? string.Empty : note + ";") + $"actionable_of_{matches.Count}";
+        if (actionable.Count >= 1) matches = actionable;
+        if (matches.Count > 1 && step.PickLast == true)
+        {
+            note = $"pick_last_of_{matches.Count}";
+            matches = new List<UiNode> { matches[^1] };
+        }
+        node = matches[0];
+        if (!node.Enabled || node.Bounds.Width <= 0 || node.Bounds.Height <= 0)
+            return Error("target_not_found", $"Matched element '{node.Name}' is not actionable (enabled={node.Enabled}).");
+        var entry = _uia.Resolve(win.Hwnd, id: node.Id, frameToken: frameUsed);
+        if (entry == null)
+            return Error("target_not_found", $"Matched element '{node.Name}' could not be re-resolved live; refusing.");
+        var refused = VerifyWaitedElementSafe(entry, step.Command ?? "click", win.Hwnd);
+        if (refused != null) return refused;
+        step.Id = node.Id;
+        step.FrameToken = frameUsed;
+        return null;
+    }
+
 
     /// <summary>Commands whose effect is a UI change worth diffing. Read-only
     /// commands (snapshot/status/apps/...) never attach a diff.</summary>

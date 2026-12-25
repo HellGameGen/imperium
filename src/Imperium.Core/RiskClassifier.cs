@@ -104,7 +104,7 @@ public static class RiskClassifier
         "capture", "diff", "ocr", "click", "double_click", "right_click", "move",
         "drag", "scroll", "key", "keys", "hotkey", "type", "paste", "set_value",
         "wait_change", "wait_stable", "wait_pixel", "wait_text", "burst", "do",
-        "batch", "run", "voice", "pick"
+        "batch", "run", "voice", "pick", "find", "wait_for", "expect"
     };
 
     // Element labels whose activation is destructive or commits something.
@@ -598,6 +598,15 @@ public static class RiskClassifier
                 return !string.IsNullOrWhiteSpace(req.OutPath) || req.SaveImage == true
                     ? Confirm("Capture menulis file ke disk.", $"{cmd} -> {Trim(req.OutPath ?? "(default path)")}")
                     : Safe("Capture baca-saja.", cmd);
+
+            // find/wait_for/expect are read-only observation/wait verbs
+            // (batch step vocabulary): find is a compact snapshot, wait_for
+            // polls snapshots in-daemon, expect as a standalone step only
+            // asserts a condition. None delivers input, so nothing to
+            // confirm. (expect attached to an ACTION rides that action's
+            // own verdict, exactly as before.)
+            case "find" or "wait_for" or "expect":
+                return Safe("Observasi/pengamatan baca-saja di dalam daemon.", cmd);
 
             case "overlay":
             {

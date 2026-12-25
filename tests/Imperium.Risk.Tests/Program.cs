@@ -623,7 +623,7 @@ internal static class Program
             "capture", "diff", "ocr", "click", "double_click", "right_click", "move",
             "drag", "scroll", "key", "keys", "hotkey", "type", "paste", "set_value",
             "wait_change", "wait_stable", "wait_pixel", "wait_text", "burst", "do",
-            "batch", "run", "voice", "pick"
+            "batch", "run", "voice", "pick", "find", "wait_for", "expect"
         };
         Check(RiskClassifier.KnownCommands.SetEquals(registered),
             "known-commands set matches registered dispatcher commands",

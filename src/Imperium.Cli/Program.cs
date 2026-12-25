@@ -32,6 +32,49 @@ internal static class Program
         if (args[0] == "pick")
             return await LocalModelCli.RunPickAsync(args).ConfigureAwait(false);
 
+        // Daemon batch (recipes/next-task-batch.md): ONE CLI spawn runs the
+        // whole step list inside the daemon. Usage:
+        //   imperium batch --steps-file steps.json [--hwnd H] [--timing]
+        // steps.json is a JSON array of ImperiumRequest-shaped steps
+        // (find/click/set_value/key/expect/wait_for/...). The reply is the
+        // normal JSON response with step_results + data.ledger + the last
+        // step's diff_text and frame_token. Exit code mirrors resp.Ok.
+        if (args[0] is "batch" or "run")
+        {
+            var breq = new ImperiumRequest { Command = "batch" };
+            for (int i = 1; i < args.Length; i++)
+            {
+                var a = args[i];
+                string NextA() => (i + 1 < args.Length) ? args[++i] : "";
+                switch (a.ToLowerInvariant())
+                {
+                    case "--steps-file":
+                        var pf = NextA();
+                        if (!File.Exists(pf)) { Console.Error.WriteLine($"steps file not found: {pf}"); return 2; }
+                        breq.Steps = JsonSerializer.Deserialize<List<ImperiumRequest>>(File.ReadAllText(pf), ImperiumDefaults.JsonOptions);
+                        break;
+                    case "--steps": breq.Steps = JsonSerializer.Deserialize<List<ImperiumRequest>>(NextA(), ImperiumDefaults.JsonOptions); break;
+                    case "--hwnd": breq.Hwnd = long.TryParse(NextA(), out var bh) ? bh : null; break;
+                    case "--app": breq.App = NextA(); break;
+                    case "--timing": breq.ShowTiming = true; break;
+                }
+            }
+            if (breq.Steps == null || breq.Steps.Count == 0) { Console.Error.WriteLine("batch needs --steps-file <file> (or --steps '<json>')"); return 2; }
+            using var bclient = new ImperiumClient();
+            var swall = Stopwatch.StartNew();
+            var bresp = await bclient.SendAsync(breq, autoStart: true).ConfigureAwait(false);
+            swall.Stop();
+            var bjson = JsonSerializer.Serialize(bresp, ImperiumDefaults.JsonOptions);
+            Console.WriteLine(bjson);
+            if (breq.ShowTiming ?? false)
+            {
+                var t = bclient.LastTiming;
+                Console.Error.WriteLine(
+                    $"[timing] cmd=batch daemon_ms={bresp.ElapsedMs:0.00} http_ms={(t != null ? t.WallMs.ToString("0") : "-")} cli_wall_ms={swall.ElapsedMilliseconds:0} out_bytes={Encoding.UTF8.GetByteCount(bjson)} nodes={bresp.NodeCount?.ToString() ?? "-"}");
+            }
+            return bresp.Ok ? 0 : 1;
+        }
+
         var req = ParseCliArgs(args);
         if (req == null) return 2;
 

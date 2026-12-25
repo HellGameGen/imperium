@@ -77,19 +77,37 @@ public static class CompactView
     /// exist (so "Send" wins over "Send later"). No node cap is applied
     /// here: the caller snapshots wide (find uses 3000) and filters down.
     /// </summary>
-    public static List<UiNode> Find(IReadOnlyList<UiNode> nodes, string? role, string? name, string? automationId)
+    public static List<UiNode> Find(IReadOnlyList<UiNode> nodes, string? role, string? name, string? automationId, string? valueContains = null)
     {
+        // Normalize invisible formatting/directional marks (Gmail decorates
+        // labels like "Send \u202A(Ctrl-Enter)\u202C" with them) in BOTH the
+        // query and node names, so an exact 'Send (Ctrl-Enter)' query matches
+        // the real node and exact-narrowing can reject 'More send options'.
+        static string Norm(string? s) => string.IsNullOrEmpty(s)
+            ? string.Empty
+            : new string(s!.Where(c => !char.IsControl(c)
+                && c != '\u200B' && c != '\u200E' && c != '\u200F'
+                && c != '\u202A' && c != '\u202B' && c != '\u202C' && c != '\u202D' && c != '\u202E'
+                && c != '\uFEFF').ToArray()).Trim();
+        var wantName = Norm(name);
         var result = new List<UiNode>();
         foreach (var n in nodes)
         {
             if (!string.IsNullOrEmpty(role) && !string.Equals(n.Role, role, StringComparison.OrdinalIgnoreCase)) continue;
             if (!string.IsNullOrEmpty(automationId) && !string.Equals(n.AutomationId, automationId, StringComparison.OrdinalIgnoreCase)) continue;
-            if (!string.IsNullOrEmpty(name) && !n.Name.Contains(name, StringComparison.OrdinalIgnoreCase)) continue;
+            if (!string.IsNullOrEmpty(wantName) && !Norm(n.Name).Contains(wantName, StringComparison.OrdinalIgnoreCase)) continue;
+            if (valueContains != null)
+            {
+                // Empty means 'untouched': Gmail's empty body Edit carries
+                // a lone newline, so compare after trimming whitespace.
+                if (valueContains.Length == 0) { if (!string.IsNullOrWhiteSpace(n.Value)) continue; }
+                else if (!n.Value.Contains(valueContains, StringComparison.OrdinalIgnoreCase)) continue;
+            }
             result.Add(n);
         }
         if (!string.IsNullOrEmpty(name))
         {
-            var exact = result.Where(n => string.Equals(n.Name, name, StringComparison.OrdinalIgnoreCase)).ToList();
+            var exact = result.Where(n => string.Equals(Norm(n.Name), wantName, StringComparison.OrdinalIgnoreCase)).ToList();
             if (exact.Count > 0) result = exact;
         }
         return result;

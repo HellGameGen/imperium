@@ -152,6 +152,43 @@ internal sealed class TargetWaiter
         return IsConclusive(cache.Nodes, expect) && ExpectSatisfied(cache.Nodes, expect);
     }
 
+    /// <summary>Wide variant of <see cref="IsAlreadyMet"/> for the standalone
+    /// expect step: presence of ANY node (not just the first 400) counts, and
+    /// a gone-condition is conclusive only on a non-truncated wide snapshot.
+    /// Kept separate so the action-expect paths keep their exact legacy
+    /// 400-node semantics.</summary>
+    public static bool IsConclusivePrefixCheck(UiaEngine uia, long hwnd, ExpectSpec expect)
+    {
+        var (cache, _, _) = uia.Snapshot(hwnd, maxNodes: 3000, maxDepth: 24, timeoutMs: 2500, forceRefresh: true);
+        return expect.Gone != true || (cache.Nodes.Count > 0 && cache.Nodes.Count < 3000);
+    }
+
+    /// <summary>Wide polling variant for wait_for/expect steps: polls fresh
+    /// WIDE snapshots (3000 nodes) so late-tree nodes (Gmail compose at
+    /// ~250+, the Message-sent toast) are actually visible. Legacy
+    /// WaitForExpect keeps its 400-node cap for action expects; batch
+    /// wait_for needs the wide one or compose/toast conditions time out
+    /// even though the nodes exist. Presence is conclusive on any snapshot
+    /// empty or not; gone needs a non-empty, non-truncated snapshot.</summary>
+    public bool WaitForExpectWide(long hwnd, ExpectSpec expect, int timeoutMs, CancellationToken ct)
+    {
+        int clamped = Math.Clamp(timeoutMs, 0, MaxWaitMs);
+        var sw = Stopwatch.StartNew();
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+            var (cache, _, _) = _uia.Snapshot(hwnd, maxNodes: 3000, maxDepth: 24, timeoutMs: 2500, forceRefresh: true);
+            if (expect.Gone == true && !NativeMethods.IsWindow(new nint(hwnd)))
+                return true;
+            bool conclusive = expect.Gone != true || (cache.Nodes.Count > 0 && cache.Nodes.Count < 3000);
+            if (conclusive && ExpectSatisfied(cache.Nodes, expect))
+                return true;
+            if (sw.ElapsedMilliseconds >= clamped)
+                return false;
+            Thread.Sleep(PollIntervalMs);
+        }
+    }
+
     /// <summary>
     /// Polls fresh snapshots until the expect condition holds or its timeout
     /// (default 2000 ms, clamped 0..15000) elapses. Throws
