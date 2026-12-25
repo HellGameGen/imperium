@@ -43,6 +43,7 @@ internal static class Program
             RunConfirmationPendingTests();
             RunExternalReviewTests();
             RunPureMatchingTests();
+            RunResolutionTests();
             RunDeepSeekReviewTests();
             RunIslandTests();
             RunUxGateFixTests();
@@ -352,9 +353,12 @@ internal static class Program
             Command = "click", Hwnd = 999999999L, Name = "GuardedBtn", Role = "Button", Semantic = true,
             Expect = new ExpectSpec { Name = "GuardedBtn", TimeoutMs = 500 }
         });
-        Check(!badWindowResp.Ok && badWindowResp.Code == "expect_window_not_found" && guardedBtn.Count == 0,
-            "expect: unresolvable window is expect_window_not_found before acting",
+        Check(!badWindowResp.Ok && badWindowResp.Code == "expect_window_not_found"
+              && _dispatcher.PendingStore.Active(DateTimeOffset.UtcNow) == null && guardedBtn.Count == 0,
+            "expect: unresolvable window is expect_window_not_found with no pending or input",
             $"ok={badWindowResp.Ok} code={badWindowResp.Code} error={badWindowResp.Error} clicks={guardedBtn.Count}");
+        if (badWindowResp.PendingId is { } badWindowPending)
+            _dispatcher.PendingStore.TryReject(badWindowPending, DateTimeOffset.UtcNow, "test_cleanup");
 
         // --- key/paste/launch expect validation happens before any input or process start ---
         // NOTE: non-allowlist keys ("a") are now Confirm at the risk gate
@@ -778,7 +782,7 @@ internal static class Program
             Command = "batch", Hwnd = hwnd,
             Steps = new List<ImperiumRequest>
             {
-                new() { Command = "click", Name = "DeleteBtn", Role = "Button" },
+                new() { Command = "click", Name = "DeleteBtn", Role = "Button", Semantic = true },
                 new() { Command = "click", Name = "ApproveBatchBtn", Role = "Button", Semantic = true }
             }
         });
@@ -946,6 +950,48 @@ internal static class Program
     // Windows-desktop only — compile-checked with EnableWindowsTargeting on
     // Linux CI; the pure classifier/policy halves are covered in
     // Imperium.Risk.Tests / Imperium.Linux.Tests on every platform). ===
+    private static void RunResolutionTests()
+    {
+        _policy.Resume();
+        long hwnd = _window.Hwnd;
+        var compose = _window.AddCounterButton("ResolveCompose");
+        var filtered = Send(new ImperiumRequest
+        {
+            Command = "snapshot", Hwnd = hwnd, Query = "ResolveCompose"
+        });
+        var id = filtered.Tree!.Single(n => n.Name == "ResolveCompose").Id;
+        Send(new ImperiumRequest { Command = "apps" }); // a read must not evict the issued frame
+        var bound = Send(new ImperiumRequest
+        {
+            Command = "click", Hwnd = hwnd, Id = id, FrameToken = filtered.FrameToken, Semantic = true
+        });
+        Check(bound.Ok && compose.Count == 1, "resolve: filtered id stays bound across read commands",
+            $"code={bound.Code} clicks={compose.Count}");
+        if (bound.PendingId is { } boundPending)
+            _dispatcher.PendingStore.TryReject(boundPending, DateTimeOffset.UtcNow, "test_cleanup");
+
+        var stale = Send(new ImperiumRequest
+        {
+            Command = "click", Hwnd = hwnd, Id = id, FrameToken = "missing-frame", Name = "ResolveCompose",
+            Role = "Button", Semantic = true
+        });
+        Check(stale.Code == "target_not_found" && stale.PendingId == null
+              && _dispatcher.PendingStore.Active(DateTimeOffset.UtcNow) == null && compose.Count <= 1,
+            "resolve: unknown frame never retargets or opens a pending", $"code={stale.Code} clicks={compose.Count}");
+        if (stale.PendingId is { } stalePending)
+            _dispatcher.PendingStore.TryReject(stalePending, DateTimeOffset.UtcNow, "test_cleanup");
+
+        var missing = Send(new ImperiumRequest
+        {
+            Command = "click", Hwnd = hwnd, Name = "ResolveNoSuchButton", Role = "Button", Semantic = true
+        });
+        Check(missing.Code == "target_not_found" && missing.PendingId == null
+              && _dispatcher.PendingStore.Active(DateTimeOffset.UtcNow) == null,
+            "resolve: absent semantic click asks for no approval", $"code={missing.Code}");
+        if (missing.PendingId is { } missingPending)
+            _dispatcher.PendingStore.TryReject(missingPending, DateTimeOffset.UtcNow, "test_cleanup");
+    }
+
     private static void RunDeepSeekReviewTests()
     {
         _policy.Resume();
@@ -983,7 +1029,8 @@ internal static class Program
         var ds3 = delId.HasValue
             ? Send(new ImperiumRequest
             {
-                Command = "click", Hwnd = hwnd, Id = delId.Value, Name = "OK", Role = "Button", Semantic = true
+                Command = "click", Hwnd = hwnd, Id = delId.Value, FrameToken = snapDS.FrameToken,
+                Name = "OK", Role = "Button", Semantic = true
             })
             : null;
         Check(ds3 != null && !ds3.Ok && ds3.Code == "confirmation_required" && delBtnDS.Count == delBeforeDS,
@@ -1237,6 +1284,39 @@ internal static class Program
               && ConfirmCountdown.ApproveWaitSeconds(1000, 0) == 1
               && ConfirmCountdown.ApproveWaitSeconds(1000, 1000) == 0,
             "UX countdown: panel expiry/approve countdown math (ceil seconds)", "");
+
+        using (var form = new ConfirmForm(_overlayForTestHide!))
+        {
+            var shortPanel = new OverlayEngine.ConfirmPanel("Konfirmasi diperlukan", "click 'Send'", "click 'Send'",
+                "Aksi memerlukan konfirmasi fisik.", 0, 30000, 1000);
+            var longPanel = shortPanel with { Detail = string.Join(" ", Enumerable.Repeat("Rincian aksi harus terbaca.", 32)) };
+            using var small = form.Render(shortPanel, 0, out var smallApprove, out _)!;
+            using var large = form.Render(longPanel, 0, out var largeApprove, out var largeReject)!;
+            Check(large.Height > small.Height && largeApprove != null && largeApprove.Y == smallApprove?.Y
+                  && largeReject.Y == largeApprove.Y && largeReject.X + largeReject.Width < largeApprove.X,
+                "UX panel: wrapped detail grows upward; footer buttons stay separated and anchored",
+                $"short={small.Height}px long={large.Height}px approveY={smallApprove?.Y}/{largeApprove?.Y}");
+            var panelRect = form.PanelRect();
+            var smallRectY = panelRect.Y + panelRect.Height - small.Height;
+            if (smallApprove is { } button)
+            {
+                int localX = button.X - panelRect.X, localY = button.Y - smallRectY;
+                bool InkAt(int y) => Enumerable.Range(localX + 8, button.Width - 16).Any(x =>
+                {
+                    var c = small.GetPixel(x, y);
+                    return c.R >= 215 && c.G >= 215 && c.B >= 215;
+                });
+                var inkRows = Enumerable.Range(0, button.Height).Where(y => InkAt(localY + y)).ToArray();
+                Check(inkRows.Length > 0 && inkRows[0] >= 5 && inkRows[^1] < button.Height - 5,
+                    "UX panel: lockout label is vertically centered without clipping",
+                    $"ink rows={inkRows.FirstOrDefault()}..{inkRows.LastOrDefault()} buttonH={button.Height}");
+            }
+            else Check(false, "UX panel: lockout label has a button to inspect", "");
+            using var overflow = form.Render(longPanel with { Detail = new string('W', 20000) }, 1000,
+                out var overflowApprove, out var overflowReject);
+            Check(overflowApprove == null && overflowReject.Width > 0,
+                "UX panel: overflowing detail cannot be approved but can be rejected", "");
+        }
 
         // ContainerContext pure half: dialog class-name test (the ancestor
         // walk itself needs live UIA; class/role matching is pure).

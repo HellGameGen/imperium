@@ -1,0 +1,38 @@
+{
+  "mcpServers": {
+    "imperium": {
+      "command": "C:\\path\\to\\imperium\\dist\\imperium.exe",
+      "args": ["--mcp"]
+    }
+  },
+  "_examples": {
+    "claude_code_cli": "claude mcp add imperium -- \"C:\\path\\to\\imperium\\dist\\imperium.exe\" --mcp",
+    "codex_config_toml": "[mcp_servers.imperium]\ncommand = 'C:\\path\\to\\imperium\\dist\\imperium.exe'\nargs = ['--mcp']",
+    "cursor_json": {
+      "mcpServers": {
+        "imperium": {
+          "command": "C:\\path\\to\\imperium\\dist\\imperium.exe",
+          "args": ["--mcp"]
+        }
+      }
+    },
+    "gemini_cli_settings_json": {
+      "mcpServers": {
+        "imperium": {
+          "command": "C:\\path\\to\\imperium\\dist\\imperium.exe",
+          "args": ["--mcp"]
+        }
+      }
+    },
+    "antigravity_mcp_json": {
+      "mcpServers": {
+        "imperium": {
+          "command": "C:\\path\\to\\imperium\\dist\\imperium.exe",
+          "args": ["--mcp"]
+        }
+      }
+    },
+    "http_rest_endpoint": "POST http://127.0.0.1:47921/api/command (Bearer token in %LOCALAPPDATA%\\Imperium\\session.json)",
+    "websocket_endpoint": "ws://127.0.0.1:47921/ws?token=<TOKEN>"
+  }
+}

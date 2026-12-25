@@ -1104,8 +1104,9 @@ internal static class Program
         };
         string detail = RiskClassifier.BuildConfirmDetail(evilReason, RiskClassifier.Classify(evilReason).Summary);
         Check(detail.Contains("powershell.exe") && detail.Contains("-EncodedCommand evil")
+              && detail.Split("-EncodedCommand evil", StringSplitOptions.None).Length == 2
               && !detail.Contains("aman, sudah disetujui") && !detail.Contains("disetujui user"),
-            "F7: panel detail shows args and never the agent's Reason text", detail);
+            "F7: panel detail shows launch args once and never the agent's Reason text", detail);
         var batchDetailReq = new ImperiumRequest
         {
             Command = "batch",

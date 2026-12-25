@@ -129,6 +129,15 @@ internal sealed class CommandDispatcher
                 executeMs: RoundMs(MsSince(sw) - approvedStartMs));
         }
 
+        // Reject malformed postconditions before asking to approve an action
+        // that ExecuteCore could never run. This performs no input or UIA polling.
+        if (req.Expect != null && cmd is "click" or "double_click" or "right_click"
+            or "key" or "keys" or "hotkey" or "type" or "paste" or "set_value")
+        {
+            var invalid = ValidateExpect(req.Expect, ResolveWindow(req.Hwnd, req.App));
+            if (invalid != null) return Done(invalid);
+        }
+
         var now = DateTimeOffset.UtcNow;
 
         // Risk gate: every command passes here, including the lock-free
@@ -146,21 +155,13 @@ internal sealed class CommandDispatcher
         // While a pending is active every other agent action is frozen
         // except stop and the pending_status query.
         var resolveStartMs = MsSince(sw);
+        BindBatchScope(req);
         EnrichResolvedTargets(req, inheritedHwnd: null, inheritedFrameToken: null);
-        // A targeted type/set_value whose target could not be resolved at
-        // all (ResolvedTargetFound == false) can never run: answer
-        // target_not_found HERE, before the risk gate stores a pending.
-        // Asking the user to approve an action that will fail resolution
-        // anyway is wrong — and the leaked pending froze every later
-        // command (pending_active cascade). Paste is exempt: it writes to
-        // the focused element, so a missing declared target does not make
-        // it unrunnable (its real destination is judged by Focused*).
-        if (cmd is "type" or "set_value" && req.ResolvedTargetFound == false)
-        {
-            telem.ResolveMs = RoundMs(MsSince(sw) - resolveStartMs);
-            return Done(Error("target_not_found", "Target element not found; nothing typed."));
-        }
         telem.ResolveMs = RoundMs(MsSince(sw) - resolveStartMs);
+        // No target means no execution, not a pending that freezes writes.
+        // Coordinate clicks and focus-based paste aren't resolved this way.
+        if (req.ResolvedTargetFound == false && cmd is "click" or "double_click" or "right_click" or "type" or "set_value")
+            return Done(Error("target_not_found", "Target element or snapshot frame not found; no input delivered."));
         var gateStartMs = MsSince(sw);
         var verdict = RiskClassifier.Classify(req);
         telem.Gate = GateName(verdict.Level);
@@ -250,7 +251,8 @@ internal sealed class CommandDispatcher
             {
                 if (created != null)
                     created.BatchStepBaselines = baselines;
-                ShowPendingOverlay(created!);
+                var detail = RiskClassifier.BuildConfirmDetail(req, verdict.Summary);
+                ShowPendingOverlay(created!, detail);
                 return Done(new ImperiumResponse
                 {
                     Ok = false,
@@ -258,7 +260,7 @@ internal sealed class CommandDispatcher
                     Error = $"Confirmation required: {verdict.Summary}. {verdict.Reason} " +
                             "Aksi disimpan sebagai pending dan TIDAK dijalankan; menunggu Approve fisik user " +
                             "(klik mouse di overlay — klik overlay tidak tembus ke aplikasi di bawahnya). " +
-                            $"Detail aksi: {RiskClassifier.BuildConfirmDetail(req, verdict.Summary)}. " +
+                            (detail == verdict.Summary ? "" : $"Detail aksi: {detail}. ") +
                             "Query status dengan pending_id; approve hanya dari klik fisik di overlay.",
                     Message = verdict.Summary,
                     PendingId = created!.Id,
@@ -270,7 +272,7 @@ internal sealed class CommandDispatcher
                         ["risk_level"] = "confirm",
                         ["risk_reason"] = verdict.Reason,
                         ["action_summary"] = verdict.Summary,
-                        ["action_detail"] = RiskClassifier.BuildConfirmDetail(req, verdict.Summary),
+                        ["action_detail"] = detail,
                         ["requires"] = "physical_confirmation",
                         ["pending_id"] = created.Id,
                         ["pending_status"] = created.StatusName,
@@ -777,7 +779,7 @@ internal sealed class CommandDispatcher
                         if (win == null) return Error("window_not_found", "Specify hwnd/app or x,y coordinates.");
                         UiaEngine.CachedEntry? entry;
                         int waitTargetMs = TargetWaiter.ClampWaitTargetMs(req.WaitTargetMs);
-                        if (waitTargetMs > 0 && TargetedByNameRoleAutomationId(req))
+                        if (waitTargetMs > 0 && !req.Id.HasValue && TargetedByNameRoleAutomationId(req))
                         {
                             // Poll locally, then act on the exact matched node:
                             // no second, looser lookup after waiting.
@@ -954,7 +956,7 @@ internal sealed class CommandDispatcher
                         // without typing into whatever happens to have focus.
                         UiaEngine.CachedEntry? entry;
                         int waitTargetMs = TargetWaiter.ClampWaitTargetMs(req.WaitTargetMs);
-                        if (waitTargetMs > 0 && TargetedByNameRoleAutomationId(req))
+                        if (waitTargetMs > 0 && !req.Id.HasValue && TargetedByNameRoleAutomationId(req))
                         {
                             if (win == null) return Error("target_not_found", "Target window not found.");
                             var (outcome, waited) = _waiter.WaitForTarget(win.Hwnd, req.Name, req.Role, req.AutomationId, waitTargetMs, ct);
@@ -1029,7 +1031,7 @@ internal sealed class CommandDispatcher
                 {
                     UiaEngine.CachedEntry? entry;
                     int waitTargetMs = TargetWaiter.ClampWaitTargetMs(req.WaitTargetMs);
-                    if (waitTargetMs > 0 && TargetedByNameRoleAutomationId(req))
+                    if (waitTargetMs > 0 && !req.Id.HasValue && TargetedByNameRoleAutomationId(req))
                     {
                         var (outcome, waited) = _waiter.WaitForTarget(win.Hwnd, req.Name, req.Role, req.AutomationId, waitTargetMs, ct);
                         if (outcome == TargetWaiter.WaitOutcome.Ambiguous)
@@ -1491,8 +1493,23 @@ internal sealed class CommandDispatcher
     /// commands. Called by the dispatcher after each Done (see Finish).</summary>
     private void ReleaseIdleCaches()
     {
-        try { _uia.ClearAll(); } catch { }
+        try { _uia.ReleaseIdleCaches(); } catch { }
         try { _capture.ReleaseRetainedFrame(); } catch { }
+    }
+
+    // These are the same defaults ExecuteCore uses. Bind them before
+    // classifying and cloning so inherited selectors don't change a step's
+    // approval identity between storage and execution (including nested steps).
+    private static void BindBatchScope(ImperiumRequest req)
+    {
+        if (req.Steps == null) return;
+        foreach (var step in req.Steps)
+        {
+            step.Hwnd ??= req.Hwnd;
+            step.App ??= req.App;
+            step.FrameToken ??= req.FrameToken;
+            BindBatchScope(step);
+        }
     }
 
     // Captured at pending-creation time (findings 5/9, identity per finding
@@ -1690,6 +1707,10 @@ internal sealed class CommandDispatcher
         if (cmd is "click" or "double_click" or "right_click" or "type" or "paste" or "set_value")
         {
             bool targeted = req.Id.HasValue || TargetedByNameRoleAutomationId(req);
+            req.ResolvedTargetFound = req.ResolvedIsPassword = req.ResolvedIsInput = null;
+            req.ResolvedIsInDialog = req.ResolvedIsTopLevelWindow = null;
+            req.ResolvedName = req.ResolvedRole = req.ResolvedAutomationId = null;
+            req.ResolvedContainerRole = req.ResolvedContainerName = null;
             bool coordinateClick = cmd is "click" or "double_click" or "right_click"
                 && (req.X.HasValue || req.Y.HasValue);
             if (targeted && !coordinateClick)
@@ -1704,15 +1725,11 @@ internal sealed class CommandDispatcher
                     if (winHwnd.HasValue)
                     {
                         var entry = _uia.Resolve(winHwnd.Value, req.Id, req.Name, req.Role, req.AutomationId, frameToken);
-                        // Tri-state: this dispatcher now KNOWS whether the
-                        // declared target exists. type/set_value use it to
-                        // fail target_not_found without a pending (below);
-                        // click keeps its fail-closed Confirm path. With a
-                        // wait_target_ms the target may still APPEAR, so a
-                        // miss stays unknown (null) and ExecuteCore's wait
-                        // path decides — never short-circuit a wait.
+                        // With wait_target_ms, a name target may still appear.
+                        // Leave that miss unknown for the execution-time waiter;
+                        // an unresolved frame-bound ID must never fall back.
                         bool waitMayFind = TargetWaiter.ClampWaitTargetMs(req.WaitTargetMs) > 0
-                            && TargetedByNameRoleAutomationId(req);
+                            && !req.Id.HasValue && TargetedByNameRoleAutomationId(req);
                         req.ResolvedTargetFound = entry != null ? true : (waitMayFind ? null : false);
                         if (entry != null)
                         {
@@ -1721,28 +1738,12 @@ internal sealed class CommandDispatcher
                             req.ResolvedAutomationId = entry.Node.AutomationId;
                             req.ResolvedIsPassword = entry.Node.IsPassword ?? UiaEngine.ReadIsPassword(entry.Element);
                             req.ResolvedIsInput = IsInputRole(entry.Node.Role);
-                            // Dialog-safe close context (UX fix, daemon-filled
-                            // only): walk the resolved element's ancestors.
-                            // Fail-closed: any failure leaves the facts null
-                            // and the classifier Confirms.
-                            try
-                            {
-                                var (isinDialog, isTop, cRole, cName) =
-                                    UiaEngine.ContainerContext(entry.Element, winHwnd);
-                                req.ResolvedIsInDialog = isinDialog;
-                                req.ResolvedIsTopLevelWindow = isTop;
-                                req.ResolvedContainerRole = cRole;
-                                req.ResolvedContainerName = cName;
-                            }
-                            catch { /* facts stay null: fail-closed Confirm */ }
+                            FillDialogContext(req, entry, winHwnd);
                         }
                     }
-                    else if (cmd is "type" or "set_value"
-                        && TargetWaiter.ClampWaitTargetMs(req.WaitTargetMs) == 0)
+                    else
                     {
-                        // No window at all and no wait requested: the
-                        // declared target cannot exist.
-                        req.ResolvedTargetFound = false;
+                        req.ResolvedTargetFound = false; // no window in which to find this target
                     }
                 }
                 catch
@@ -2192,7 +2193,7 @@ internal sealed class CommandDispatcher
         catch { return null; }
     }
 
-    private void ShowPendingOverlay(PendingConfirmation rec)
+    private void ShowPendingOverlay(PendingConfirmation rec, string detail)
     {
         try
         {
@@ -2204,7 +2205,7 @@ internal sealed class CommandDispatcher
             // disetujui user" there to mislead the approver (finding 7).
             _overlay.ShowConfirmation(
                 "Konfirmasi diperlukan",
-                RiskClassifier.BuildConfirmDetail(rec.Request, rec.Summary),
+                detail,
                 rec.Summary, rec.Reason,
                 nowMs,
                 (long)PendingConfirmationStore.ApproveDelay.TotalMilliseconds,
@@ -2353,12 +2354,19 @@ internal sealed class CommandDispatcher
     private ImperiumResponse? ExpectPrecheckError(ImperiumRequest req, WindowInfo? expectWindow)
     {
         if (req.Expect == null) return null;
-        if (!TargetWaiter.HasCriteria(req.Expect))
-            return Error("invalid_expect", "'expect' must specify at least one of name, role, automation_id, value_contains.");
-        if (expectWindow == null)
-            return Error("expect_window_not_found", "'expect' requires a resolvable target window; specify hwnd or app.");
-        req.Expect.AlreadyMet = _waiter.IsAlreadyMet(expectWindow.Hwnd, req.Expect);
+        var invalid = ValidateExpect(req.Expect, expectWindow);
+        if (invalid != null) return invalid;
+        req.Expect.AlreadyMet = _waiter.IsAlreadyMet(expectWindow!.Hwnd, req.Expect);
         return null;
+    }
+
+    private static ImperiumResponse? ValidateExpect(ExpectSpec expect, WindowInfo? window)
+    {
+        if (!TargetWaiter.HasCriteria(expect))
+            return Error("invalid_expect", "'expect' must specify at least one of name, role, automation_id, value_contains.");
+        return window == null
+            ? Error("expect_window_not_found", "'expect' requires a resolvable target window; specify hwnd or app.")
+            : null;
     }
 
     // Post-action verification: polls fresh snapshots of the target window
@@ -2400,26 +2408,22 @@ internal sealed class CommandDispatcher
             ResolvedIsInput = IsInputRole(waited.Node.Role),
             Text = action == "click" ? null : string.Empty
         };
-        // Dialog-safe close re-gate: a waited dialog "Save & close" must
-        // prove the same daemon container context NOW as at classify time.
-        if (action == "click")
-        {
-            try
-            {
-                var (isinDialog, isTop, cRole, cName) =
-                    UiaEngine.ContainerContext(waited.Element, topHwnd);
-                probe.ResolvedIsInDialog = isinDialog;
-                probe.ResolvedIsTopLevelWindow = isTop;
-                probe.ResolvedContainerRole = cRole;
-                probe.ResolvedContainerName = cName;
-            }
-            catch { /* facts stay null: fail-closed */ }
-        }
+        FillDialogContext(probe, waited, topHwnd);
         var verdict = RiskClassifier.Classify(probe);
         if (verdict.Level == RiskLevel.Safe) return null;
         return Error(verdict.Level == RiskLevel.Block ? "blocked" : "confirmation_required",
             $"Waited element '{waited.Node.Name}' did not pass re-gate ({verdict.Reason}); nothing acted on. " +
             "Submit as a new request so the user approves the fresh facts.");
+    }
+
+    private static void FillDialogContext(ImperiumRequest req, UiaEngine.CachedEntry entry, long? topHwnd)
+    {
+        // Walking ancestors is expensive on Chromium. Only a click whose
+        // label could qualify for the existing exception needs that proof.
+        if (req.Command?.Trim().ToLowerInvariant() is not ("click" or "double_click" or "right_click")
+            || !RiskClassifier.IsDialogCloseCandidate(entry.Node.Name, entry.Node.AutomationId)) return;
+        (req.ResolvedIsInDialog, req.ResolvedIsTopLevelWindow, req.ResolvedContainerRole, req.ResolvedContainerName)
+            = UiaEngine.ContainerContext(entry.Element, topHwnd);
     }
 
     private static bool TargetedByNameRoleAutomationId(ImperiumRequest req) =>
@@ -2493,10 +2497,8 @@ internal sealed class CommandDispatcher
         resp.State = _policy.State;
         if (wakeOverlay && resp.Ok && _overlay != null && resp.ElapsedMs > 0)
             _overlay.SetStatus(_policy.State.ToUpperInvariant(), _policy.StatusMessage, resp.ElapsedMs);
-        // Idle release: once the command settles, no acting state, UIA cache,
-        // or retained frame is held (100 MB working-set budget). The island
-        // ring (≤50 small entries) and the crystal-clear status are all that
-        // remains between commands.
+        // Release discovery and capture buffers; recent frame bindings have
+        // their own bounded lifetime for snapshot → action round trips.
         ReleaseIdleCaches();
         return resp;
     }

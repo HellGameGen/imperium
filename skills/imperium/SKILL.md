@@ -78,9 +78,11 @@ the request as a pending action and replies:
      earlier step moves focus onto a password field, a later untargeted
      `type` halts the batch with `confirmation_required` instead of typing.
      Stale ids between steps fail the same safe way.
-   - Prefer `id` (from the latest `snapshot`) or `name`+`role`
-     (`semantic: true` for instant UIA Invoke/SetValue when pointer hover
-     isn't required). Coordinate clicks always need confirmation.
+   - For numeric Windows `id` selectors, always pass the `frame_token` from
+     the same snapshot. A missing, expired, wrong-window, or changed binding
+     returns `target_not_found` without input; take a new snapshot. Otherwise
+     use `name`+`role` (or `automation_id`), with `semantic: true` for UIA
+     Invoke/SetValue where available. Coordinate clicks always need confirmation.
 4. **Wait locally, never poll in LLM turns**:
    - `imperium_wait_change`, `imperium_wait_stable`, `imperium_wait_text`.
 5. **Show what you are doing (overlay)**:

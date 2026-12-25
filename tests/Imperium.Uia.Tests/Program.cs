@@ -329,10 +329,13 @@ internal static class Program
             Check(moveTruth != null && (moveTruth.Bounds.X != oldX || moveTruth.Bounds.Y != oldY),
                 $"control actually moved (old=({oldX},{oldY}), new=({moveTruth?.Bounds.X},{moveTruth?.Bounds.Y}))");
 
-            // Numeric-id lookup must NOT refresh (ids would renumber): stale bounds expected.
-            var byId = resolveEngine.Resolve(hwnd, id: oldId);
-            Check(byId != null && byId.Node.Bounds.X == oldX && byId.Node.Bounds.Y == oldY,
-                $"Resolve by numeric id serves the existing cache unchanged (stale bounds expected) (got=({byId?.Node.Bounds.X},{byId?.Node.Bounds.Y}))");
+            // An unbound id must not be resolved on a different snapshot. A bound id
+            // refreshes only the original element, so it gets live geometry without renumbering.
+            Check(resolveEngine.Resolve(hwnd, id: oldId) == null, "Numeric id without its frame is refused");
+            var byId = resolveEngine.Resolve(hwnd, id: oldId, frameToken: beforeCache.FrameToken);
+            Check(byId != null && moveTruth != null && byId.Node.Id == oldId
+                  && byId.Node.Bounds.X == moveTruth.Bounds.X && byId.Node.Bounds.Y == moveTruth.Bounds.Y,
+                $"Bound id resolves the same element at its new position (got=({byId?.Node.Bounds.X},{byId?.Node.Bounds.Y}))");
 
             // Name lookup with no frameToken must refresh the >300 ms-old cache first.
             var byName = resolveEngine.Resolve(hwnd, name: "MoveButton");

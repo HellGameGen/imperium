@@ -96,12 +96,12 @@ fresh single-shot CLI process (which pays full CLR startup per call).
   - Small pill pinned top-center of the primary screen, flat dark `#0B0C0E` / border `#23262B` / amber accent `#D9A441`. Idle it shrinks to a dot + `Imperium`; while acting it shows a verdict dot (Safe `#34A876`, Confirm amber, Block `#E05555`), a human description (`Clicking OK`, `Typing 27 chars`, `Launching notepad.exe` — typed text is never shown), and the live/final `ms`.
   - Ordinary clicks pass straight through (`WS_EX_TRANSPARENT`). **Ctrl+click** anywhere on the pill (physical mouse only, detected by the existing `WH_MOUSE_LL` hook) expands/collapses the log panel: last actions from a bounded 50-entry ring, gate state, and Stop/Resume buttons that respond only to verified physical clicks. Ctrl+click again collapses. Injected (agent `SendInput`) clicks can neither expand, stop, resume, nor approve.
   - Confirmation requests use a **separate** bottom-center panel (not the island): physical Approve only via the hook, 1 s lockout, 30 s expiry — the gate is unchanged.
-  - Timer runs only while something animates (morph, acting counter, flash, countdown); idle holds no UIA cache and no retained frame.
+  - Timer runs only while something animates (morph, acting counter, flash, countdown). Idle releases discovery caches and retained capture frames; recent Set-of-Marks bindings are bounded and expire.
 - **RAM budget (hard constraint): daemon + island in one process, ≤ 100 MB working set idle and executing.** `imperium status` prints the daemon working set in MB and warns when it exceeds 100 MB. See [Measuring memory on Windows](#measuring-memory-on-windows).
 - **Autostart (opt-in, default off):** `imperium autostart on|off|status` registers/removes/queries the daemon under `HKCU\...\Run` (no admin). The tray menu has the same toggle.
-- **Batched UIA + Set-of-Marks cache** (dropped when idle — see the RAM budget above):
+- **Batched UIA + Set-of-Marks cache**:
   - Single-pass `CacheRequest` cuts cross-process COM calls
-  - Click/set_value by integer `id` hits memory directly
+  - Windows actions by numeric `id` require the `frame_token` from the same snapshot; the original element is revalidated without renumbering.
 - **Tier-1 local element picker (opt-in, off by default)**:
   - `imperium local on|off|status` + `imperium pick --instruction "..." [--app/--hwnd]` (or MCP `imperium_pick`): the separate LFM3-1.7B llama-server picks the snapshot element (locked `{"id": N|null}` output, fresh-snapshot binding re-check); the click goes through the unchanged gate + confirm overlay. Model down/invalid, no match, hallucinated id, or stale snapshot → honest failure, nothing clicked. See [Tier-1 local model](#tier-1-local-model-lfm3-17b-opt-in) for the honest limits (deceptive labels, LFM revenue license threshold, Tier-2 privacy opt-in).
 - **Local watch engine**:
@@ -151,7 +151,7 @@ dotnet run --project tests\Imperium.Loop.Tests
 - **Island:** top-center pill on the primary screen. Idle = amber dot + `Imperium`. Acting = verdict dot + description + live `ms`; on finish it flashes the final `ms` for 1.5 s then shrinks. Colors: bg `#0B0C0E`, border `#23262B`, accent amber `#D9A441`, Safe `#34A876`, Block `#E05555`.
 - **Ctrl+click** (physical, via the low-level mouse hook) toggles the expanded panel: latest action first, gate line, and **Stop/Resume** buttons (only enabled in the matching state). Plain clicks pass through; injected clicks never toggle/stop/resume/approve. Approve for Confirm actions stays on the separate confirmation panel.
 - **Autostart:** `imperium autostart on|off|status` (HKCU `Run`, value `ImperiumDaemon`, no admin, **default off**), or the tray toggle.
-- **RAM ≤ 100 MB (hard):** one daemon process hosts everything; no WPF/Electron/browser engine, island timer only during animation, 50-entry log ring, UIA caches + retained frame dropped after each command.
+- **RAM ≤ 100 MB (hard):** one daemon process hosts everything; no WPF/Electron/browser engine, island timer only during animation, 50-entry log ring, discovery caches + retained capture frame dropped after each command; frame bindings are bounded and expire.
 
 ## Measuring memory on Windows
 

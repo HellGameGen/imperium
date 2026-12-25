@@ -168,6 +168,10 @@ public static class RiskClassifier
         return DialogCloseTail.IsMatch(label.Trim());
     }
 
+    /// <summary>Whether gathering dialog ancestry could affect a click verdict.</summary>
+    public static bool IsDialogCloseCandidate(string? name, string? automationId) =>
+        HasDialogCloseTail(string.IsNullOrWhiteSpace(name) ? automationId : name);
+
     /// <summary>Pure dialog-safe proof for a click (UX fix), fail-closed:
     /// Safe ONLY when ALL of these daemon-filled facts hold:
     ///   1. the RESOLVED label (never the agent's declared Name) ends with
@@ -360,7 +364,7 @@ public static class RiskClassifier
                     return Safe("Tombol tutup/cancel di dalam dialog (konteks dialog terverifikasi daemon; bukan jendela utama).",
                         $"{cmd}{TargetSuffix(resolvedLabel)} (dialog)");
                 if (IsDangerousLabel(resolvedLabel))
-                    return Confirm($"Elemen ter-resolve '{Trim(resolvedLabel)}' bersifat destruktif/komit (hapus/kirim/bayar/tutup/simpan).",
+                    return Confirm("Aksi berisiko ini memerlukan persetujuan fisik.",
                         $"{cmd} '{Trim(resolvedLabel)}'");
                 // A coordinate click ALWAYS Confirms, even when the agent
                 // also supplies a declarative name/role: ExecuteCore clicks
@@ -969,9 +973,10 @@ public static class RiskClassifier
         var cmd = (req.Command ?? string.Empty).Trim().ToLowerInvariant();
         var parts = new List<string>();
         if (!string.IsNullOrWhiteSpace(summary)) parts.Add(summary);
-        if (cmd == "launch" && !string.IsNullOrWhiteSpace(req.Args))
+        if (cmd == "launch" && !string.IsNullOrWhiteSpace(req.Args)
+            && !summary.Equals(BuildLaunchSummary(req), StringComparison.Ordinal))
             parts.Add($"args: {Trim(req.Args)}");
-        if (!string.IsNullOrWhiteSpace(req.OutPath))
+        if (!string.IsNullOrWhiteSpace(req.OutPath) && !summary.Contains(Trim(req.OutPath), StringComparison.Ordinal))
             parts.Add($"menulis file: {Trim(req.OutPath)}");
         if (req.Steps != null)
         {
@@ -981,9 +986,7 @@ public static class RiskClassifier
                 var verdict = Classify(step);
                 if (verdict.Level == RiskLevel.Safe) continue;
                 var scmd = (step.Command ?? string.Empty).Trim().ToLowerInvariant();
-                string line = $"step {i + 1}: {scmd} — {verdict.Summary}";
-                if (scmd == "launch" && !string.IsNullOrWhiteSpace(step.Args))
-                    line += $" | args: {Trim(step.Args)}";
+                string line = $"step {i + 1}: {verdict.Summary}";
                 if (!string.IsNullOrWhiteSpace(step.OutPath))
                     line += $" | out_path: {Trim(step.OutPath)}";
                 parts.Add(line);

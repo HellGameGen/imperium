@@ -376,15 +376,26 @@ internal sealed class UiaEngine
 
     public CachedEntry? Resolve(long hwndLong, int? id = null, string? name = null, string? role = null, string? automationId = null, string? frameToken = null)
     {
-        WindowCache? cache = null;
-        bool fromTokenCache = false;
-        if (!string.IsNullOrEmpty(frameToken) && _tokenCaches.TryGetValue(frameToken, out var byToken) && byToken.Hwnd == hwndLong)
+        // Never reconstruct a numeric id from a new tree or fall back to a
+        // different selector if its frame/id is stale or belongs to another window.
+        if (id.HasValue)
         {
-            cache = byToken;
-            fromTokenCache = true;
+            if (string.IsNullOrEmpty(frameToken) || !_tokenCaches.TryGetValue(frameToken, out var frame)
+                || frame.Hwnd != hwndLong || DateTime.UtcNow - frame.CreatedUtc > TimeSpan.FromSeconds(45)
+                || !frame.ById.TryGetValue(id.Value, out var bound)) return null;
+            try
+            {
+                var live = bound.Element.GetUpdatedCache(_cacheRequest);
+                var node = TryBuildNode(live, bound.Node.Depth, string.Empty, id.Value);
+                if (node == null || !node.Enabled || node.Bounds.Width <= 0 || node.Bounds.Height <= 0
+                    || node.Name != bound.Node.Name || node.Role != bound.Node.Role
+                    || node.AutomationId != bound.Node.AutomationId) return null;
+                return new CachedEntry { Node = node, Element = live };
+            }
+            catch (Exception) { return null; }
         }
 
-        if (cache == null && !_caches.TryGetValue(hwndLong, out cache))
+        if (!_caches.TryGetValue(hwndLong, out var cache))
         {
             (cache, _, _) = Snapshot(hwndLong, maxNodes: 300, maxDepth: 22, timeoutMs: 1800, forceRefresh: true);
         }
@@ -392,30 +403,19 @@ internal sealed class UiaEngine
         if (cache == null)
             return null;
 
-        // Numeric-id lookups are served from the cache exactly as-is, at any age:
-        // refreshing here would renumber ids and could click the wrong control.
-        if (id.HasValue && cache.ById.TryGetValue(id.Value, out var byId))
-            return byId;
-
         if (!string.IsNullOrEmpty(name) || !string.IsNullOrEmpty(role) || !string.IsNullOrEmpty(automationId))
         {
-            // Name/role/automationId lookups without a frameToken otherwise read
-            // _caches of any age and can return stale coordinates. Refresh first
-            // when that cache is older than 300 ms.
-            if (string.IsNullOrEmpty(frameToken) && !fromTokenCache)
-            {
-                var ageMs = (DateTime.UtcNow - cache.CreatedUtc).TotalMilliseconds;
-                if (ageMs > 300)
-                {
-                    (cache, _, _) = Snapshot(hwndLong, maxNodes: 300, maxDepth: 22, timeoutMs: 1800, forceRefresh: true);
-                }
-            }
+            // Name-based selectors are independent of frame numbering.
+            if ((DateTime.UtcNow - cache.CreatedUtc).TotalMilliseconds > 300)
+                (cache, _, _) = Snapshot(hwndLong, maxNodes: 300, maxDepth: 22, timeoutMs: 1800, forceRefresh: true);
 
             var match = FindInCache(cache, name, role, automationId);
             if (match != null) return match;
 
-            // Refresh once and re-check (deep enough for Chrome/Electron web DOM)
-            (cache, _, _) = Snapshot(hwndLong, maxNodes: 400, maxDepth: 24, timeoutMs: 2400, forceRefresh: true);
+            // Filter before applying the node cap: Gmail's compose controls
+            // often follow hundreds of unrelated inbox nodes.
+            (cache, _, _) = Snapshot(hwndLong, query: !string.IsNullOrEmpty(name) ? name : automationId ?? role,
+                maxNodes: 400, maxDepth: 24, timeoutMs: 2400, forceRefresh: true);
             return FindInCache(cache, name, role, automationId);
         }
         return null;
@@ -493,15 +493,14 @@ internal sealed class UiaEngine
 
     public void Invalidate(long hwndLong) => _caches.TryRemove(hwndLong, out _);
 
-    /// <summary>Drops every retained window/token cache (idle release for the
-    /// 100 MB budget: the daemon holds no UIA cache while idle and resolves
-    /// fresh on the next command). In-flight snapshots are unaffected — they
-    /// re-add their cache when they finish.</summary>
-    public void ClearAll()
+    /// <summary>Release discovery caches between commands, but preserve a
+    /// bounded set of recent frames for callers acting on published IDs.</summary>
+    public void ReleaseIdleCaches()
     {
         _caches.Clear();
-        _tokenCaches.Clear();
-        while (_tokenOrder.TryDequeue(out _)) { }
+        foreach (var (token, frame) in _tokenCaches)
+            if (DateTime.UtcNow - frame.CreatedUtc > TimeSpan.FromSeconds(45))
+                _tokenCaches.TryRemove(token, out _);
     }
 
     // Role (ControlType programmatic name minus the "ControlType." prefix)

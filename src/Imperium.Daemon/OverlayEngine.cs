@@ -398,7 +398,8 @@ internal sealed class OverlayEngine : IDisposable
             if (ok)
                 _island.Finish(ok, code, durationMs, now);
             else
-                _island.Flash(description, verdict, ok: false, code, durationMs, now);
+                _island.Flash(code == "confirmation_required" ? "Menunggu persetujuan" : description,
+                    verdict, ok: false, code, durationMs, now);
             _islandGateLine = $"Gate: {verdict.ToString().ToLowerInvariant()} · {description}{(code == null ? "" : $" ({code})")}";
             _dirty = true;
         }
@@ -671,21 +672,17 @@ internal sealed class OverlayEngine : IDisposable
         {
             try
             {
-                RectInfo approve, reject;
-                using var cbmp = _confirmForm.Render(confirm, now, out approve, out reject);
+                using var cbmp = _confirmForm.Render(confirm, now, out var approve, out var reject);
+                if (!_confirmForm.Visible) _confirmForm.Show();
+                _confirmForm.PresentLayeredBitmap(cbmp);
                 lock (_stateLock)
                 {
-                    _confirmApproveRect = approve;
-                    _confirmRejectRect = reject;
+                    if (ReferenceEquals(_confirmPanel, confirm))
+                    {
+                        _confirmApproveRect = approve;
+                        _confirmRejectRect = reject;
+                    }
                 }
-                if (!_confirmForm.Visible)
-                {
-                    var pr = _confirmForm.PanelRect();
-                    _confirmForm.Location = new System.Drawing.Point(pr.X, pr.Y);
-                    _confirmForm.Size = new System.Drawing.Size(pr.Width, pr.Height);
-                    _confirmForm.Show();
-                }
-                if (cbmp != null) _confirmForm.PresentLayeredBitmap(cbmp);
             }
             catch { }
         }
