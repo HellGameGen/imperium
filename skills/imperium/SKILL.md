@@ -5,14 +5,13 @@ description: Pre-release Windows desktop automation engine (not yet verified una
 
 # Imperium
 
-> **Pre-release.** The safety gate (risk classifier + physical-confirmation
-> overlay) is covered by unit tests on Linux, but the daemon has **not yet
-> been verified on a real Windows desktop**. Do not run it unattended.
+> **Pre-release.** Windows build, MCP status and UIA fixture checks are not a
+> substitute for verifying physical approval on your desktop. The gate uses
+> app-provided metadata and is not a sandbox. Do not run unattended.
 
 Imperium provides Windows desktop control via a persistent native .NET 10
 daemon (`Imperium.Daemon.exe`). Prefer the **MCP tools** (`imperium_*`)
-whenever available — persistent MCP stdio round-trips take **< 1 ms**,
-compared to spawning a CLI process per call.
+when available so each request does not need to start a new CLI process.
 
 ## Confirmation (`confirmation_required` / `pending_id`)
 

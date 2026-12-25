@@ -33,6 +33,6 @@
       }
     },
     "http_rest_endpoint": "POST http://127.0.0.1:47921/api/command (Bearer token in %LOCALAPPDATA%\\Imperium\\session.json)",
-    "websocket_endpoint": "ws://127.0.0.1:47921/ws?token=<TOKEN>"
+    "websocket_endpoint": "ws://127.0.0.1:47921/ws (Authorization: Bearer <TOKEN> on the handshake; no token in the URL)"
   }
 }

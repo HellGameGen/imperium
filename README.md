@@ -1,12 +1,12 @@
 # Imperium
 
-**Pre-release Windows desktop automation engine** on .NET 10 (`net10.0-windows`) with a shared safety gate (risk classifier + physical-confirmation overlay) and a minimal AT-SPI2 Linux executor. It exposes MCP stdio, HTTP, and a native CLI so it can be driven from multiple agent harnesses (Antigravity, Claude Code, Codex, Cursor, Gemini CLI, Windsurf, custom scripts).
-
-> Built standalone — no dependency on any other skill installation.
+**Semantic-first Windows desktop control for AI agents.** Inspect the UI Automation tree, act on the element you observed, and verify the outcome. Actions classified as risky pause for a physical mouse click on a local approval panel; images are optional, not a continuous stream. Imperium runs on .NET 10 and exposes MCP stdio, a CLI and loopback HTTP/WebSocket. The repository also contains a minimal Linux AT-SPI2 executor.
 
 ## Status
 
-**Pre-release — not yet verified on a real Windows desktop.** Do not treat Imperium as safe to run unattended. The gate logic (risk classification, pending-confirmation store, transport guard, D-Bus wire codec) is unit-tested on Linux; the Windows executor needs a real Windows session to verify, and the Linux executor needs a real desktop (AT-SPI2 bus) to verify. Review the gate code and test it yourself first.
+**Pre-release. Do not run unattended.** The Windows build, MCP status and UIA fixture checks have run on a Windows desktop. That does not establish a successful end-to-end physical approval or real-app demo. The gate uses app-provided UI metadata; it is not a sandbox and cannot tell whether a misleading label reflects a control's real effect. On Linux, requests that require approval cannot execute because there is no physical-approval channel yet.
+
+Start with the [local gate demo](docs/windows-gate-demo.md), which uses a counter rather than email or a real transaction.
 
 ## Tiered architecture (local-first, gate-locked)
 
@@ -60,25 +60,14 @@ Honest limits — read before enabling:
 
 ## Roadmap (cross-platform)
 
-One protocol (MCP stdio + the `ImperiumRequest`/`ImperiumResponse` JSON shapes in `Imperium.Core`) and **one shared safety gate** on every platform: the same `RiskClassifier` + `PendingConfirmationStore` in `Imperium.Core`, exercised by the same gate test vectors (`tests/Imperium.Risk.Tests`, 337 tests) reused across executors. Platform executors differ only in how they read the UI tree and perform semantic actions — never in what they are allowed to do.
+The Windows and Linux paths share `RiskClassifier`, `PendingConfirmationStore` and the request/response types in `Imperium.Core`. Sharing decision logic does not mean they have identical capabilities.
 
-- **Windows** (`Imperium.Daemon`, UIA + Dynamic Island overlay): exists (compile-verified here with `EnableWindowsTargeting`; its Windows-only test suite `Imperium.Loop.Tests`, 68/68 checks, is built in CI), **not yet verified on a real Windows PC**. Do not treat as unattended-safe.
-- **Linux** (`src/Imperium.Linux`, in progress): AT-SPI2 semantic-first over raw D-Bus (verified live against at-spi2-core 2.52/gedit: `Name` is a property; `GetRole`/`GetRoleName`/`GetState`/`GetInterfaces`/`GetChildren` are methods on `org.a11y.atspi.Accessible`; applications are the desktop root's children — the registry only registers events, there is no `GetApplications`/`GetRoot`), portal `RemoteDesktop` as a future fallback for raw input, and no physical-confirm channel yet (Confirm verdicts are stored, never executed). The minimal snapshot/click/set-value executor and its fake-data tests exist today; it still needs more verification on a real Linux desktop.
-- **Android** (next): `AccessibilityService` for the node tree + semantic actions, fingerprint confirmation via `BiometricPrompt` as the physical-approve channel, distributed by **sideload** (Play policy does not allow this category of automation).
-- **macOS / iOS** (later): macOS via Accessibility APIs; iOS last (no public automation API — needs jailbreak/entitlement research first).
+- **Windows:** UIA, MCP stdio, CLI, loopback HTTP/WebSocket and a physical confirmation panel. See the [validation commands](#3-run-the-tests) and [demo](docs/windows-gate-demo.md).
+- **Linux:** minimal AT-SPI2 snapshot/click/set-value executor. The fake-data suite covers mapping, gate behavior and D-Bus encoding. No physical approval or Windows MCP server parity; validate live app and desktop compatibility separately.
 
-Honest status: the Windows executor is complete code but unverified on real Windows; Linux is a working minimal subset; Android/macOS/iOS are design intent, not code. The gate logic is the same everywhere — that part is tested on Linux (440 Risk tests + 57 Linux tests; the Windows-only Loop suite carries 68 checks, compile-verified here with `EnableWindowsTargeting` — this change keeps the count at 68/68, run it on a real Windows desktop).
+## Performance notes
 
-## Performance notes (pre-release, unverified)
-
-Older numbers were measured once on the developer's machine (Windows,
-2560×1440, Antigravity Electron app). They are **not** a reproducible public
-benchmark (`bench/` currently holds only `benchmark-results.json`; the
-small Node harnesses referenced in older revisions were never committed).
-Treat any millisecond figures from that era as anecdotal. The daemon's
-steady-state request path is in-process and typically finishes quickly;
-always prefer MCP stdio (`imperium.exe --mcp`), HTTP, or WebSocket over a
-fresh single-shot CLI process (which pays full CLR startup per call).
+Latency and working set depend on the target app, UI tree, DPI, snapshot options and workload. The synthetic WinForms UIA suite prints its own traversal timings; do not treat them as real-app or end-to-end benchmark results. There is no committed real-app benchmark. For the daemon working-set target, see [Measuring memory on Windows](#measuring-memory-on-windows).
 
 ## Features
 
@@ -97,7 +86,7 @@ fresh single-shot CLI process (which pays full CLR startup per call).
   - Ordinary clicks pass straight through (`WS_EX_TRANSPARENT`). **Ctrl+click** anywhere on the pill (physical mouse only, detected by the existing `WH_MOUSE_LL` hook) expands/collapses the log panel: last actions from a bounded 50-entry ring, gate state, and Stop/Resume buttons that respond only to verified physical clicks. Ctrl+click again collapses. Injected (agent `SendInput`) clicks can neither expand, stop, resume, nor approve.
   - Confirmation requests use a **separate** bottom-center panel (not the island): physical Approve only via the hook, 1 s lockout, 30 s expiry — the gate is unchanged.
   - Timer runs only while something animates (morph, acting counter, flash, countdown). Idle releases discovery caches and retained capture frames; recent Set-of-Marks bindings are bounded and expire.
-- **RAM budget (hard constraint): daemon + island in one process, ≤ 100 MB working set idle and executing.** `imperium status` prints the daemon working set in MB and warns when it exceeds 100 MB. See [Measuring memory on Windows](#measuring-memory-on-windows).
+- **RAM target: daemon + island in one process, ≤ 100 MiB working set.** `imperium status` reports the working set (labelled `MB`) and warns above the target; this is not an enforced cap. See [Measuring memory on Windows](#measuring-memory-on-windows).
 - **Autostart (opt-in, default off):** `imperium autostart on|off|status` registers/removes/queries the daemon under `HKCU\...\Run` (no admin). The tray menu has the same toggle.
 - **Batched UIA + Set-of-Marks cache**:
   - Single-pass `CacheRequest` cuts cross-process COM calls
@@ -114,15 +103,54 @@ fresh single-shot CLI process (which pays full CLR startup per call).
 
 ## Quick Start
 
-### 1. Build / Install
+### 1. Build and check the daemon
+
+On Windows, install the .NET 10 SDK. From the repository root in an unlocked
+Windows desktop session, build without changing PATH or enabling autostart:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\Install-Imperium.ps1 -AddToPath -StartDaemon
+dotnet build src/Imperium.Daemon/Imperium.Daemon.csproj -c Release -o dist --nologo
+if ($LASTEXITCODE -ne 0) { throw 'Daemon build failed' }
+dotnet build src/Imperium.Cli/Imperium.Cli.csproj -c Release -o dist --nologo
+if ($LASTEXITCODE -ne 0) { throw 'CLI build failed' }
 ```
 
-### 2. Connect to Any Agent Harness
+If another Imperium daemon is running, exit it from its tray first. The client
+uses the active session file even if you launch the client from a new path.
+Start this build and compare the reported PID to the process you started:
 
-See [`configs/mcp-examples.json`](configs/mcp-examples.json) for drop-in snippets for **Antigravity**, **Claude Code**, **Codex**, **Cursor**, and **Gemini CLI**:
+```powershell
+$daemon = Start-Process .\dist\Imperium.Daemon.exe -PassThru
+$daemon.Id
+.\dist\imperium.exe status
+```
+
+For a read-only MCP protocol check (Python 3, no packages required):
+
+```powershell
+python scripts/smoke-mcp.py dist/imperium.exe
+```
+
+With the new daemon already running, add `--expect-daemon-pid $daemon.Id` to
+also verify `imperium_status` through MCP. A handshake alone does not call
+or verify the daemon. For a test with no real email, use the
+[local gate demo](docs/windows-gate-demo.md).
+
+### 2. Connect an MCP client
+
+Use a stdio client on the same Windows machine. For Codex CLI, point at the
+absolute path to the just-built copy:
+
+```powershell
+$imp = (Resolve-Path .\dist\imperium.exe).Path
+codex mcp add imperium -- $imp --mcp
+codex mcp list
+```
+
+In a new Codex session, ask it to call only `imperium_status` and check its
+PID. The protocol smoke above is not a test of every listed host. See
+[`configs/mcp-examples.json`](configs/mcp-examples.json) for client-specific
+examples. A common configuration shape is:
 
 ```json
 {
@@ -138,20 +166,26 @@ See [`configs/mcp-examples.json`](configs/mcp-examples.json) for drop-in snippet
 ### 3. Run the tests
 
 ```powershell
-# Gate + transport + telemetry + island pure-logic vectors (run anywhere, incl. Linux):
-dotnet run --project tests\Imperium.Risk.Tests
-# AT-SPI mapping + gate + D-Bus codec vectors (run anywhere, fake data):
-dotnet run --project tests\Imperium.Linux.Tests
-# Windows-only integration suite, 68/68 (needs a real Windows desktop session):
-dotnet run --project tests\Imperium.Loop.Tests
+# Portable regression checks (Windows or Linux; the AT-SPI suite uses fixtures):
+dotnet run -c Release --project tests/Imperium.Risk.Tests
+dotnet run -c Release --project tests/Imperium.Linux.Tests
+# Windows desktop-only suites (use a disposable interactive desktop;
+# Loop uses keyboard input and can change clipboard contents):
+dotnet run -c Release --project tests/Imperium.Uia.Tests
+dotnet run -c Release --project tests/Imperium.Loop.Tests
 ```
+
+These are executable suites; run them with `dotnet run`, not `dotnet test`.
+The [Checks workflow](.github/workflows/checks.yml) runs the portable suites,
+builds the Windows projects and runs the stdio handshake. It does not
+exercise live UIA, the physical overlay or a live AT-SPI session.
 
 ## Dynamic Island, Ctrl+click, autostart, RAM budget
 
 - **Island:** top-center pill on the primary screen. Idle = amber dot + `Imperium`. Acting = verdict dot + description + live `ms`; on finish it flashes the final `ms` for 1.5 s then shrinks. Colors: bg `#0B0C0E`, border `#23262B`, accent amber `#D9A441`, Safe `#34A876`, Block `#E05555`.
 - **Ctrl+click** (physical, via the low-level mouse hook) toggles the expanded panel: latest action first, gate line, and **Stop/Resume** buttons (only enabled in the matching state). Plain clicks pass through; injected clicks never toggle/stop/resume/approve. Approve for Confirm actions stays on the separate confirmation panel.
 - **Autostart:** `imperium autostart on|off|status` (HKCU `Run`, value `ImperiumDaemon`, no admin, **default off**), or the tray toggle.
-- **RAM ≤ 100 MB (hard):** one daemon process hosts everything; no WPF/Electron/browser engine, island timer only during animation, 50-entry log ring, discovery caches + retained capture frame dropped after each command; frame bindings are bounded and expire.
+- **RAM target:** one daemon process hosts everything; no WPF/Electron/browser engine, island timer only during animation, 50-entry log ring, discovery caches + retained capture frame dropped after each command; frame bindings are bounded and expire.
 
 ## Measuring memory on Windows
 
@@ -164,8 +198,10 @@ Get-Process Imperium.Daemon | Select-Object WorkingSet64, @{n='MB';e={[math]::Ro
 # Idle: `imperium status` twice 10 s apart. Executing: run a snapshot/click, re-measure.
 ```
 
-There is no committed Node benchmark harness in `bench/` — only
-`bench/benchmark-results.json` from an earlier one-machine run.
+For repeatable measurements, record the commit, OS, target app, snapshot
+options, warm-up, sample count, node counts and latency distribution. Sample
+working set while idle and during the workload; a few snapshots do not
+establish peak memory or compliance with the target.
 
 ## Layout
 
@@ -179,8 +215,8 @@ imperium/
 ├── dist/                   # Compiled Release binaries when built
 ├── skills/imperium/        # SKILL.md (agent instructions)
 ├── configs/                # MCP configs for Antigravity, Claude Code, Codex, Cursor, Gemini CLI
-├── scripts/                # Start-Imperium.cmd, Stop-Imperium.cmd & Install-Imperium.ps1
-└── bench/                  # benchmark-results.json (historical, one-machine numbers)
+├── scripts/                # Build/start helpers, MCP smoke and gate demo
+└── docs/                   # Manual validation runbooks
 ```
 
 ## License
