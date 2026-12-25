@@ -1500,6 +1500,33 @@ internal static class Program
             clone.BlockedApps.Add("other");
             Check(!pol.BlockedApps.Contains("other") && clone.BlockedApps.Count == pol.BlockedApps.Count + 1,
                 "DS-7: ClonePolicy deep-copies lists (no aliasing)", "");
+            pol.RequireConfirmation = true;
+            var clone2 = PolicyConfig.ClonePolicy(pol);
+            Check(clone2.RequireConfirmation && !new PolicyConfig().RequireConfirmation,
+                "DS-7: ClonePolicy carries RequireConfirmation; default is OFF (opt-in panel)", "");
+        }
+
+        // --- Opt-in confirmation gate (pure): panel off downgrades
+        // Confirm to Safe; Block is never downgraded. ---
+        {
+            var confirmVerdict = RiskClassifier.Classify(new ImperiumRequest { Command = "click", Name = "Delete", Role = "Button" });
+            Check(confirmVerdict.Level == RiskLevel.Confirm,
+                "GATE: raw classifier still Confirms dangerous click", confirmVerdict.Level.ToString());
+            var off = ConfirmationGate.Apply(confirmVerdict, new PolicyConfig());
+            Check(off.Level == RiskLevel.Safe && off.Reason.Contains("require_confirmation=false"),
+                "GATE: panel OFF (default) downgrades Confirm to Safe, reason kept", off.Level.ToString());
+            var on = ConfirmationGate.Apply(confirmVerdict, new PolicyConfig { RequireConfirmation = true });
+            Check(on.Level == RiskLevel.Confirm && on.Reason == confirmVerdict.Reason,
+                "GATE: panel ON leaves Confirm untouched (legacy pending path)", on.Level.ToString());
+            var blockVerdict = RiskClassifier.Classify(new ImperiumRequest { Command = "shutdown" });
+            Check(blockVerdict.Level == RiskLevel.Block
+                  && ConfirmationGate.Apply(blockVerdict, new PolicyConfig()).Level == RiskLevel.Block
+                  && ConfirmationGate.Apply(blockVerdict, new PolicyConfig { RequireConfirmation = true }).Level == RiskLevel.Block,
+                "GATE: Block (shutdown) never downgrades, panel on or off", blockVerdict.Level.ToString());
+            var safeVerdict = RiskClassifier.Classify(new ImperiumRequest { Command = "status" });
+            Check(ConfirmationGate.Apply(safeVerdict, new PolicyConfig()).Level == RiskLevel.Safe
+                  && ConfirmationGate.Apply(safeVerdict, (PolicyConfig?)null).Level == RiskLevel.Safe,
+                "GATE: Safe stays Safe; null policy means panel OFF", safeVerdict.Level.ToString());
         }
 
         // --- DS-5 (pure half): policy at a point is decided by the point's

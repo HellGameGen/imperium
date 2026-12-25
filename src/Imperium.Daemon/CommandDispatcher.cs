@@ -163,7 +163,10 @@ internal sealed class CommandDispatcher
         if (req.ResolvedTargetFound == false && cmd is "click" or "double_click" or "right_click" or "type" or "set_value")
             return Done(Error("target_not_found", "Target element or snapshot frame not found; no input delivered."));
         var gateStartMs = MsSince(sw);
-        var verdict = RiskClassifier.Classify(req);
+        // Opt-in panel: policy RequireConfirmation=false (default)
+        // downgrades Confirm to Safe (executes now, no pending/panel);
+        // Block always stands. See ConfirmationGate in Core.
+        var verdict = ConfirmationGate.Apply(RiskClassifier.Classify(req), _policy.Policy);
         telem.Gate = GateName(verdict.Level);
         telem.GateMs = RoundMs(MsSince(sw) - gateStartMs);
 
@@ -1315,7 +1318,7 @@ internal sealed class CommandDispatcher
                 // confirmation_required (a fresh pending for the click
                 // itself, so the user approves the actual element).
                 EnrichResolvedTargets(clickStep, null, null);
-                var clickVerdict = RiskClassifier.Classify(clickStep);
+                var clickVerdict = ConfirmationGate.Apply(RiskClassifier.Classify(clickStep), _policy.Policy);
                 if (clickVerdict.Level != RiskLevel.Safe)
                 {
                     var denied = new ImperiumResponse
@@ -1378,9 +1381,9 @@ internal sealed class CommandDispatcher
     {
         try
         {
-            var original = RiskClassifier.Classify(req);
+            var original = ConfirmationGate.Apply(RiskClassifier.Classify(req), _policy.Policy);
             EnrichResolvedTargets(req, inheritedHwnd: null, inheritedFrameToken: null);
-            var fresh = RiskClassifier.Classify(req);
+            var fresh = ConfirmationGate.Apply(RiskClassifier.Classify(req), _policy.Policy);
             if (fresh.Level <= original.Level) return null;
             return fresh;
         }
@@ -1418,7 +1421,7 @@ internal sealed class CommandDispatcher
             return new RiskVerdict(RiskLevel.Confirm,
                 "Target tulis step tidak ter-resolve (stale/tidak ditemukan); tidak ada teks yang ditulis.",
                 $"{stepCmd} target_not_found");
-        var verdict = RiskClassifier.Classify(step);
+        var verdict = ConfirmationGate.Apply(RiskClassifier.Classify(step), _policy.Policy);
         // Finding 8: the approved baseline is bound to THIS step object's
         // identity, never to its index in the parent batch. A nested batch
         // step re-gates against its own identity; an identity with no
@@ -2395,7 +2398,7 @@ internal sealed class CommandDispatcher
     /// response, or null when the waited element is provably safe to act
     /// on. This is what makes the classification-time wait shortcut safe:
     /// safety is proven here, on the element actually acted upon.</summary>
-    private static ImperiumResponse? VerifyWaitedElementSafe(UiaEngine.CachedEntry waited, string action, long? topHwnd = null)
+    private ImperiumResponse? VerifyWaitedElementSafe(UiaEngine.CachedEntry waited, string action, long? topHwnd = null)
     {
         var probe = new ImperiumRequest
         {
@@ -2409,7 +2412,7 @@ internal sealed class CommandDispatcher
             Text = action == "click" ? null : string.Empty
         };
         FillDialogContext(probe, waited, topHwnd);
-        var verdict = RiskClassifier.Classify(probe);
+        var verdict = ConfirmationGate.Apply(RiskClassifier.Classify(probe), _policy.Policy);
         if (verdict.Level == RiskLevel.Safe) return null;
         return Error(verdict.Level == RiskLevel.Block ? "blocked" : "confirmation_required",
             $"Waited element '{waited.Node.Name}' did not pass re-gate ({verdict.Reason}); nothing acted on. " +

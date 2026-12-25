@@ -142,7 +142,8 @@ internal static class Program
 
         // ---------- LinuxDispatcher gate (no desktop: factory throws) ----------
         var dispatcher = new LinuxDispatcher(() =>
-            throw new AtSpiClient.AtSpiException("no_atspi_bus", "fake: no desktop in test"));
+            throw new AtSpiClient.AtSpiException("no_atspi_bus", "fake: no desktop in test"),
+            new PolicyConfig { RequireConfirmation = true });
 
         // Block stays block.
         var blocked = dispatcher.Dispatch(new ImperiumRequest { Command = "shutdown" });
@@ -225,6 +226,20 @@ internal static class Program
         Check(!snap.Ok && (snap.Code == "no_atspi_bus" || snap.Code == "atspi_unavailable" || snap.Code == "target_not_found"),
             "dispatcher: snapshot without desktop refuses honestly (no hang)",
             $"code={snap.Code} err={snap.Error}");
+
+        // Opt-in panel OFF (default): Confirm must NOT pend; without a
+        // desktop it fails later (target/unavailable), never as
+        // confirmation_required. Block still blocks.
+        var offDispatcher = new LinuxDispatcher(() =>
+            throw new AtSpiClient.AtSpiException("no_atspi_bus", "fake: no desktop in test"),
+            new PolicyConfig());
+        var offConfirm = offDispatcher.Dispatch(new ImperiumRequest { Command = "click", Name = "Delete", Role = "Button", Semantic = true });
+        Check(offConfirm.Code != "confirmation_required" && string.IsNullOrEmpty(offConfirm.PendingId),
+            "dispatcher(panel-off): dangerous click does not pend (no panel by default)",
+            $"code={offConfirm.Code} pending={offConfirm.PendingId}");
+        var offBlocked = offDispatcher.Dispatch(new ImperiumRequest { Command = "shutdown" });
+        Check(!offBlocked.Ok && offBlocked.Code == "blocked",
+            "dispatcher(panel-off): shutdown still Blocked", $"code={offBlocked.Code}");
 
         // ---------- Finding 8: D-Bus header decode with example bytes ----------
         var example = BuildExampleReply();

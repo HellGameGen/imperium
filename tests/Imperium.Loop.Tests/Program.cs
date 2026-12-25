@@ -28,6 +28,14 @@ internal static class Program
         // NOTE: PolicyGuard loads %LOCALAPPDATA%/Imperium/policy.json read-only
         // here. Tests must never call UpdatePolicy/ApproveApp/RevokeApp.
         _policy = new PolicyGuard();
+        // Opt-in panel gate: these legacy scenarios exercise the panel-ON
+        // path, so force it in memory (never persisted; the user's
+        // policy.json keeps require_confirmation=false). The panel-OFF
+        // path has its own scenario (RunConfirmationOptOutTests).
+        var originalPolicy = CloneTestPolicy(_policy.Policy);
+        var gatePolicy = CloneTestPolicy(_policy.Policy);
+        gatePolicy.RequireConfirmation = true;
+        _policy.UpdatePolicy(gatePolicy);
         var capture = new FastCapture();
         var uia = new UiaEngine();
         var watch = new WatchEngine(capture, uia);
@@ -47,9 +55,14 @@ internal static class Program
             RunDeepSeekReviewTests();
             RunIslandTests();
             RunUxGateFixTests();
+            RunConfirmationOptOutTests();
         }
         finally
         {
+            // UpdatePolicy persists, so put the file back exactly as found
+            // (the in-memory force-true above must not flip the user's
+            // real require_confirmation on disk after a test run).
+            try { _policy.UpdatePolicy(originalPolicy); } catch { }
             try { _policy.Resume(); } catch { }
             _window.Dispose();
             capture.Dispose();
@@ -1329,6 +1342,50 @@ internal static class Program
         _policy.Resume();
     }
 
+
+    // Opt-in panel OFF (require_confirmation=false, the new default):
+    // a Confirm-classified click executes immediately (no pending, no
+    // panel), while Block verdicts (shutdown) stay blocked. Runs last;
+    // flips the in-memory policy only and restores it to true after.
+    private static void RunConfirmationOptOutTests()
+    {
+        _policy.Resume();
+        long hwnd = _window.Hwnd;
+        var saved = CloneTestPolicy(_policy.Policy);
+        try
+        {
+            var off = CloneTestPolicy(saved);
+            off.RequireConfirmation = false;
+            _policy.UpdatePolicy(off);
+
+            var delBtn = _window.AddCounterButton("OptOutDeleteBtn");
+            int before = delBtn.Count;
+            var snap = Send(new ImperiumRequest { Command = "snapshot", Hwnd = hwnd });
+            Check(snap.Ok, "OPTOUT: snapshot ok (panel off)", $"code={snap.Code}");
+            var click = Send(new ImperiumRequest { Command = "click", Hwnd = hwnd, Name = "OptOutDeleteBtn", Role = "Button", Semantic = true });
+            Check(click.Ok && click.Code != "confirmation_required" && string.IsNullOrWhiteSpace(click.PendingId) && delBtn.Count == before + 1,
+                "OPTOUT: dangerous click executes immediately with panel OFF (no pending)",
+                $"ok={click.Ok} code={click.Code} clicks={delBtn.Count} (before={before}) pending={click.PendingId}");
+            var shut = Send(new ImperiumRequest { Command = "shutdown" });
+            Check(!shut.Ok && shut.Code == "blocked",
+                "OPTOUT: shutdown stays Blocked with panel OFF",
+                $"ok={shut.Ok} code={shut.Code}");
+        }
+        finally
+        {
+            _policy.UpdatePolicy(saved);
+            try { _dispatcher.PendingStore.CancelActive(DateTimeOffset.UtcNow, "test_cleanup"); } catch { }
+            _overlayForTestHide?.HideConfirmation();
+        }
+    }
+
+    // PolicyConfig.ClonePolicy is internal; JSON round-trip is the same
+    // shape SessionStore uses, so tests clone exactly like production I/O.
+    private static PolicyConfig CloneTestPolicy(PolicyConfig p) =>
+        System.Text.Json.JsonSerializer.Deserialize<PolicyConfig>(
+            System.Text.Json.JsonSerializer.Serialize(p, ImperiumDefaults.JsonOptions),
+            ImperiumDefaults.JsonOptions) ?? new PolicyConfig();
+
     private static ImperiumResponse Send(ImperiumRequest req)
     {
         try
@@ -1532,7 +1589,8 @@ internal static class Program
             return text;
         }
 
-        // Two-column placement so every control stays inside the visible
+
+    // Two-column placement so every control stays inside the visible
         // client area (UIA drops offscreen/clipped elements).
         private System.Drawing.Point NextLocation()
         {

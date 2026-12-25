@@ -14,6 +14,37 @@ public enum RiskLevel
 /// human-readable summary of the action (never includes typed/pasted text).</summary>
 public sealed record RiskVerdict(RiskLevel Level, string Reason, string Summary);
 
+/// <summary>Opt-in confirmation gate (pure, shared by both dispatchers).
+/// RiskClassifier stays the single source of risk truth: with the
+/// physical-confirmation panel ENABLED (require_confirmation=true in
+/// policy) the verdict is returned untouched — Confirm actions go to
+/// the pending store + approve overlay exactly as before. With it
+/// disabled (the default), a Confirm verdict downgrades to Safe so the
+/// action executes immediately and no panel ever appears; the original
+/// reason is preserved in the downgraded verdict so telemetry/logs keep
+/// the risk context. Block is NEVER downgraded: destructive system
+/// actions (daemon shutdown, policy self-approval/revoke, agent resume,
+/// unknown commands, ...) stay Blocked with confirmation off or on.</summary>
+public static class ConfirmationGate
+{
+    public static RiskVerdict Apply(RiskVerdict verdict, bool requireConfirmation)
+    {
+        ArgumentNullException.ThrowIfNull(verdict);
+        if (requireConfirmation || verdict.Level != RiskLevel.Confirm)
+            return verdict;
+        return verdict with
+        {
+            Level = RiskLevel.Safe,
+            Reason = verdict.Reason +
+                " [confirmation panel disabled by policy (require_confirmation=false); executed without physical approval]"
+        };
+    }
+
+    /// <summary>Convenience for call sites that hold a PolicyConfig.</summary>
+    public static RiskVerdict Apply(RiskVerdict verdict, PolicyConfig? policy) =>
+        Apply(verdict, policy?.RequireConfirmation ?? false);
+}
+
 /// <summary>Approval-time risk baseline for ONE batch step, bound to the
 /// step's <see cref="RiskClassifier.StepIdentity"/> — not to its index in the
 /// parent batch (adversarial finding 8: a nested batch whose steps shift
@@ -33,6 +64,12 @@ public sealed record StepBaseline(string Identity, string Level);
 ///           field is read; pending_id is a status lookup only).
 /// Block   = an agent must never do this (policy self-approval, daemon
 ///           shutdown), confirmation or not.
+///
+/// The Confirm→pending+panel step is OPT-IN: dispatchers pass every
+/// verdict through <see cref="ConfirmationGate"/> with
+/// PolicyConfig.RequireConfirmation (default false = panel off, Confirm
+/// executes immediately as Safe). Block is never downgraded. The
+/// classifier itself is unchanged and always reports the raw verdict.
 ///
 /// Fail-closed limits of classifying from the request alone: a click by
 /// coordinates ALWAYS Confirms (a declarative name/role from the agent is

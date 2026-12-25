@@ -40,6 +40,17 @@ public sealed class SessionInfo
 public sealed class PolicyConfig
 {
     public bool RequireApproval { get; set; } = false;
+    /// <summary>Physical-confirmation panel gate (opt-in, default OFF).
+    /// When false (default), a RiskClassifier Confirm verdict downgrades
+    /// to Safe and executes immediately - no pending is stored and no
+    /// approve panel ever appears. When true, the legacy behaviour
+    /// applies: Confirm actions are stored as pendings and run only
+    /// after a physical approve click. Block verdicts are unaffected
+    /// either way: destructive system actions (daemon shutdown, policy
+    /// self-approval, agent resume, unknown commands) stay Blocked
+    /// unconditionally. This is the user's own policy file, so turning
+    /// it on is a deliberate local setting, never an agent request.</summary>
+    public bool RequireConfirmation { get; set; } = false;
     public List<string> AllowedApps { get; set; } = new();
     public List<string> BlockedApps { get; set; } = new();
     public List<string> ClickOnlyApps { get; set; } = new();
@@ -58,6 +69,7 @@ public sealed class PolicyConfig
     internal static PolicyConfig ClonePolicy(PolicyConfig p) => new()
     {
         RequireApproval = p.RequireApproval,
+        RequireConfirmation = p.RequireConfirmation,
         AllowedApps = new List<string>(p.AllowedApps),
         BlockedApps = new List<string>(p.BlockedApps),
         ClickOnlyApps = new List<string>(p.ClickOnlyApps),

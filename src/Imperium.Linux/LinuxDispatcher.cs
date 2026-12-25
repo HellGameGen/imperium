@@ -104,7 +104,8 @@ internal sealed class LinuxDispatcher
         // Resolve target facts BEFORE classification (fail-closed).
         EnrichResolvedTargets(req);
 
-        var verdict = RiskClassifier.Classify(req);
+        // Opt-in panel (default off): Confirm downgrades to Safe, Block stands.
+        var verdict = ConfirmationGate.Apply(RiskClassifier.Classify(req), _policy);
 
         // Freeze gate (pure store decision; stop passes inside the store).
         var gate = _pending.EvaluateGate(cmd, verdict.Level, now);
@@ -213,7 +214,7 @@ internal sealed class LinuxDispatcher
         // classification and the action; an escalation refuses fail-closed
         // instead of executing on stale facts.
         EnrichResolvedTargets(req);
-        var reVerdict = RiskClassifier.Classify(req);
+        var reVerdict = ConfirmationGate.Apply(RiskClassifier.Classify(req), _policy);
         if (reVerdict.Level > verdict.Level)
         {
             return new ImperiumResponse
