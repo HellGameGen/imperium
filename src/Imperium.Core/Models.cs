@@ -246,6 +246,18 @@ public sealed class ImperiumRequest
     public bool? DrawSom { get; set; }
     public bool? ReturnTree { get; set; }
     public bool? ReturnDiff { get; set; }
+    // View flags (feature 2/3). Compact asks the daemon for the
+    // interactive+visible line view instead of the full tree; DiffAfter asks
+    // for a post-action UI diff appended to the action response. They ARE
+    // serialized: the CLI/MCP layer is a localhost client talking to the
+    // daemon over its own session-token HTTP, exactly like every other
+    // request field (name/role/query/...). They are view-only — they cannot
+    // approve, unblock, or otherwise change any gate decision. ShowTiming
+    // is consumed by the CLI itself (stderr instrumentation) and is ignored
+    // by the daemon.
+    public bool? Compact { get; set; }
+    public bool? DiffAfter { get; set; }
+    public bool? ShowTiming { get; set; }
     public string? Source { get; set; } // for policy/voice
     public List<OverlayItem>? Items { get; set; }
     public List<ImperiumRequest>? Steps { get; set; }
@@ -347,6 +359,14 @@ public sealed class ImperiumResponse
     public string? Code { get; set; }
     public string State { get; set; } = "ready"; // ready, acting, paused, stopped
     public double ElapsedMs { get; set; }
+    /// <summary>Compact snapshot lines for interactive, on-screen elements
+    /// (snapshot --compact and find): one "id role name state" line per node.
+    /// Null on every other response, so the legacy full-tree shape is untouched.</summary>
+    public string? Compact { get; set; }
+    /// <summary>Post-action UI diff lines (one "~id/ +id/ -oldid" entry per line)
+    /// present only when the request asked for a diff (CLI --diff-after).
+    /// Null otherwise, so legacy responses keep their exact shape.</summary>
+    public string? DiffText { get; set; }
     public string? Message { get; set; }
     public string? FrameToken { get; set; }
     public ulong? FrameId { get; set; }

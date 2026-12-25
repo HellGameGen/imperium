@@ -52,6 +52,19 @@ internal sealed class UiaEngine
 
     internal bool IsSubtreeDemoted(long hwndLong) => _subtreeDemoted.ContainsKey(hwndLong);
 
+    /// <summary>Nodes of a recently bound frame token (the same bounded
+    /// store Resolve uses). Null when the token is unknown/stale/other-window.
+    /// Used by the post-action diff as the "before" side without any
+    /// cross-call state: the acting request already carries its frame.</summary>
+    public List<UiNode>? FrameNodes(string? frameToken, long hwndLong)
+    {
+        if (string.IsNullOrEmpty(frameToken)) return null;
+        if (!_tokenCaches.TryGetValue(frameToken, out var frame)) return null;
+        if (frame.Hwnd != hwndLong) return null;
+        if (DateTime.UtcNow - frame.CreatedUtc > TimeSpan.FromSeconds(45)) return null;
+        return frame.Nodes;
+    }
+
     public UiaEngine()
     {
         _cacheRequest = CreateCacheRequest(TreeScope.Element);

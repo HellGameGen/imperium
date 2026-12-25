@@ -116,8 +116,40 @@ internal static class McpServer
         req.Command = name.StartsWith("imperium_", StringComparison.OrdinalIgnoreCase)
             ? name[9..].ToLowerInvariant()
             : name.ToLowerInvariant();
+        // Feature 2/3 MCP surface: imperium_find is snapshot+compact under
+        // the hood (same mapping as CLI find); snapshot's compact flag and
+        // click's diff_after arrive as ordinary JSON fields and are
+        // re-stamped here from the tool arguments (view-only flags, same
+        // trust level as name/role/query on this localhost session).
+        if (req.Command == "find")
+        {
+            req.Command = "snapshot";
+            req.Compact = true;
+            req.MaxNodes ??= 3000;
+            req.MaxDepth ??= 24;
+            req.ForceRefresh ??= true;
+        }
+        else if (req.Command == "snapshot")
+        {
+            req.Compact = GetBool(args, "compact");
+        }
+        if ((req.Command is "click" or "double_click" or "right_click" or "type"
+                or "paste" or "set_value" or "key" or "keys")
+            && args.ValueKind == JsonValueKind.Object
+            && args.TryGetProperty("diff_after", out var da)
+            && da.ValueKind == JsonValueKind.True)
+        {
+            req.DiffAfter = true;
+        }
         return req;
     }
+
+    private static bool? GetBool(JsonElement args, string name) =>
+        args.ValueKind == JsonValueKind.Object
+        && args.TryGetProperty(name, out var v)
+        && v.ValueKind is JsonValueKind.True or JsonValueKind.False
+            ? v.GetBoolean()
+            : null;
 
     private static object[] GetToolDefinitions() =>
     [
@@ -151,9 +183,25 @@ internal static class McpServer
             query = Str("Optional case-insensitive filter substring"),
             max_nodes = Int("Maximum UI nodes (default 250)"),
             max_depth = Int("Maximum UI tree depth (default 22; 24 with query)"),
+            compact = Bool("Compact view (feature 2): return interactive+visible elements as text lines in the 'compact' field instead of the full tree. Combined with role/name/automation_id this is the cheap find path."),
+            role = Str("With compact: exact role filter (e.g. Button)"),
+            name = Str("With compact: name filter (substring, narrowed to exact when present)"),
+            automation_id = Str("With compact: exact AutomationId filter"),
             include_image = Bool("Attach in-memory screenshot"),
             draw_som = Bool("Draw Set-of-Marks numeric badges on screenshot"),
             force_refresh = Bool("Bypass 300ms UIA cache")
+        }),
+        Tool("imperium_find", "Feature 2 find: wide snapshot (default 3000 nodes, past the 250 cap) filtered to interactive+visible elements, returned as compact text lines (id role name state) in the 'compact' field. Frame token still binds, so ids work with click/set_value. Cheaper than reading a full snapshot to locate one control.", new
+        {
+            hwnd = Int("Target window handle"),
+            app = Str("Process name or title substring"),
+            role = Str("Exact role filter, e.g. Button, Edit, ComboBox"),
+            name = Str("Name filter (substring; narrowed to exact when present)"),
+            automation_id = Str("Exact AutomationId filter"),
+            query = Str("Optional case-insensitive snapshot query substring"),
+            max_nodes = Int("Maximum UI nodes to scan (default 3000)"),
+            max_depth = Int("Maximum UI tree depth (default 24)"),
+            timeout_ms = Int("Snapshot timeout ms")
         }),
         Tool("imperium_screenshot", "Capture full screen, window, or region in-memory with dirty-rect diff metadata.", new
         {
@@ -191,6 +239,7 @@ internal static class McpServer
             @double = Bool("Double click"),
             semantic = Bool("Use UIA InvokePattern instead of physical click"),
             settle_ms = Int("Wait ms after click (max 3000)"),
+            diff_after = Bool("Feature 3: after the click, wait briefly for the UI to settle and return changed/appeared/gone lines in 'diff_text' (+ fresh frame_token), saving a separate snapshot round trip"),
             include_image = Bool("Return post-action screenshot"),
             return_diff = Bool("Return quick dirty-rect diff"),
             wait_target_ms = Int("For name/role/automation_id targets: poll locally up to this many ms (0..15000) until the element exists, is enabled and has a non-empty rectangle, then click that matched element. Absent = resolve once as before."),

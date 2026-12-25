@@ -10,6 +10,21 @@ public sealed class ImperiumClient : IDisposable
     private readonly HttpClient _http;
     private SessionInfo? _session;
 
+    /// <summary>Wall-clock split of the most recent SendAsync call, for the
+    /// CLI's opt-in --timing instrumentation line (feature 1). Null until
+    /// the first successful round trip. WallMs is measured around the HTTP
+    /// send+read; DaemonMs is the daemon-reported ElapsedMs of that same
+    /// response (null when the response carried none / failed to parse).
+    /// The gap WallMs-DaemonMs is loopback HTTP + JSON + process overhead.
+    /// </summary>
+    public sealed class CallTiming
+    {
+        public double WallMs { get; init; }
+        public double? DaemonMs { get; init; }
+    }
+
+    public CallTiming? LastTiming { get; private set; }
+
     public ImperiumClient(SessionInfo? session = null, TimeSpan? timeout = null)
     {
         _session = session ?? SessionStore.LoadSession();
@@ -89,6 +104,7 @@ public sealed class ImperiumClient : IDisposable
 
     public async Task<ImperiumResponse> SendAsync(ImperiumRequest request, bool autoStart = true, CancellationToken ct = default)
     {
+        var callSw = Stopwatch.StartNew();
         if (_session == null) RefreshSession();
         var json = JsonSerializer.Serialize(request, ImperiumDefaults.JsonOptions);
 
@@ -112,8 +128,15 @@ public sealed class ImperiumClient : IDisposable
                         continue;
                     }
                     var body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-                    return JsonSerializer.Deserialize<ImperiumResponse>(body, ImperiumDefaults.JsonOptions)
+                    var parsed = JsonSerializer.Deserialize<ImperiumResponse>(body, ImperiumDefaults.JsonOptions)
                         ?? new ImperiumResponse { Ok = false, Code = "invalid_response", Error = body };
+                    callSw.Stop();
+                    LastTiming = new CallTiming
+                    {
+                        WallMs = Math.Round(callSw.Elapsed.TotalMilliseconds, 2),
+                        DaemonMs = parsed.ElapsedMs > 0 ? Math.Round(parsed.ElapsedMs, 2) : null
+                    };
+                    return parsed;
                 }
                 catch (HttpRequestException) when (attempt == 0 && autoStart)
                 {

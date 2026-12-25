@@ -340,10 +340,21 @@ internal sealed class LinuxDispatcher
             case "snapshot" or "observe":
             {
                 var (nodes, apps) = SnapshotAll(req);
+                // Compact/find view (feature 2, shared with Windows): Tree
+                // stays null, Compact carries interactive+visible lines.
+                // Opt-in only — plain snapshot keeps its exact legacy shape.
+                bool compactMode = req.Compact ?? false;
                 return new ImperiumResponse
                 {
                     Ok = true,
-                    Tree = nodes,
+                    Tree = compactMode ? null : nodes,
+                    Compact = compactMode
+                        ? CompactView.FormatLines(
+                            req.Role != null || req.Name != null || req.AutomationId != null
+                                ? CompactView.InteractiveVisible(
+                                    CompactView.Find(nodes, req.Role, req.Name, req.AutomationId))
+                                : CompactView.InteractiveVisible(nodes))
+                        : null,
                     NodeCount = nodes.Count,
                     Data = new Dictionary<string, object?>
                     {

@@ -38,7 +38,33 @@ internal static class Program
         using var client = new ImperiumClient();
         bool autoStart = req.Command is not ("shutdown" or "stop");
         var resp = await client.SendAsync(req, autoStart: autoStart).ConfigureAwait(false);
-        Console.WriteLine(JsonSerializer.Serialize(resp, ImperiumDefaults.JsonOptions));
+        var json = JsonSerializer.Serialize(resp, ImperiumDefaults.JsonOptions);
+        // find prints compact lines instead of JSON (feature 2): the
+        // Compact field carries the whole payload, so emit it verbatim.
+        // stdout stays parseable line-by-line for an agent loop.
+        if (!string.IsNullOrEmpty(resp.Compact))
+        {
+            // The frame_token line is REQUIRED for usability: compact ids
+            // (find/snapshot --compact) are only actionable together with
+            // the token that bound them (click/set_value --frame-token).
+            // Emit it first, machine-parseable, then the lines verbatim.
+            Console.WriteLine($"frame_token={resp.FrameToken}");
+            Console.WriteLine(resp.Compact);
+        }
+        else
+            Console.WriteLine(json);
+        // Per-step instrumentation (feature 1, opt-in --timing): one stderr
+        // line with daemon time, HTTP wall time, output bytes and node
+        // count, so an agent loop can see where each round trip went.
+        // find is exempt: its compact lines ARE the compact output.
+        if ((req.ShowTiming ?? false) && req.Command != "find" && string.IsNullOrEmpty(resp.Compact))
+        {
+            var t = client.LastTiming;
+            Console.Error.WriteLine(
+                $"[timing] cmd={req.Command} daemon_ms={resp.ElapsedMs:0.00} " +
+                $"http_ms={(t != null ? t.WallMs.ToString("0") : "-")} " +
+                $"out_bytes={Encoding.UTF8.GetByteCount(json)} nodes={resp.NodeCount?.ToString() ?? "-"}");
+        }
         // `imperium status` also reports the daemon working set against the
         // hard 100 MB budget (daemon+island, idle and executing).
         if (req.Command is "status" or "health" or "ping" && resp.Data != null)
@@ -65,6 +91,38 @@ internal static class Program
         {
             if (args.Length < 2) return null;
             return JsonSerializer.Deserialize<ImperiumRequest>(args[1], ImperiumDefaults.JsonOptions);
+        }
+        // find: a wide snapshot filtered to interactive+visible lines,
+        // printed as plain text by Main (the Compact field replaces the
+        // JSON). It binds a real frame exactly like snapshot, so printed
+        // ids work with click/set_value --frame-token. Defaults: 3000
+        // nodes (past the 250 cap that hid Gmail compose), depth 24.
+        if (cmd == "find")
+        {
+            var fq = new ImperiumRequest
+            {
+                Command = "snapshot",
+                Compact = true,
+                MaxNodes = 3000,
+                MaxDepth = 24,
+                ForceRefresh = true
+            };
+            for (int j = 1; j < args.Length; j++)
+            {
+                switch (args[j].ToLowerInvariant())
+                {
+                    case "--hwnd" when j + 1 < args.Length: fq.Hwnd = long.TryParse(args[++j], out var hv) ? hv : null; break;
+                    case "--app" when j + 1 < args.Length: fq.App = args[++j]; break;
+                    case "--role" when j + 1 < args.Length: fq.Role = args[++j]; break;
+                    case "--name" when j + 1 < args.Length: fq.Name = args[++j]; break;
+                    case "--query" when j + 1 < args.Length: fq.Query = args[++j]; break;
+                    case "--automation-id" when j + 1 < args.Length: fq.AutomationId = args[++j]; break;
+                    case "--max-nodes" when j + 1 < args.Length: fq.MaxNodes = int.TryParse(args[++j], out var nv) ? nv : null; break;
+                    case "--max-depth" when j + 1 < args.Length: fq.MaxDepth = int.TryParse(args[++j], out var dv) ? dv : null; break;
+                    case "--timeout-ms" when j + 1 < args.Length: fq.TimeoutMs = int.TryParse(args[++j], out var tv) ? tv : null; break;
+                }
+            }
+            return fq;
         }
 
         var req = new ImperiumRequest { Command = cmd };
@@ -146,6 +204,9 @@ internal static class Program
                 case "diff": req.ReturnDiff = NextBool(); break;
                 case "tree": req.ReturnTree = NextBool(); break;
                 case "force": req.ForceRefresh = NextBool(); break;
+                case "compact": req.Compact = NextBool(); break;
+                case "diff-after": req.DiffAfter = NextBool(); break;
+                case "timing": req.ShowTiming = NextBool(); break;
                 case "region":
                     var parts = Next().Split(',');
                     if (parts.Length == 4 && int.TryParse(parts[0], out var rx) && int.TryParse(parts[1], out var ry) && int.TryParse(parts[2], out var rw) && int.TryParse(parts[3], out var rh))
@@ -187,10 +248,12 @@ Usage:
   imperium apps                        List visible desktop windows
   imperium launch --app notepad.exe    Launch app and return hwnd
   imperium snapshot --app Notepad [--som] [--image --out snap.jpg]
+  imperium snapshot --hwnd H --compact       Compact lines: interactive+visible only (id role name state)
+  imperium find --hwnd H [--role Button] [--name Send]   Find controls as compact lines (wide scan, no 250 cap)
   imperium screenshot [--hwnd H] [--out cap.jpg] [--som]
   imperium diff [--hwnd H]             Fast tile-based dirty-rect diff (~1-4ms)
   imperium ocr [--hwnd H]              Zero-cost local Windows OCR
-  imperium click --id 3 --hwnd H       Instant click on cached SoM element (or --x X --y Y / --name N)
+  imperium click --id 3 --hwnd H [--diff-after]  Click (+ optional post-action UI diff in the reply)
   imperium type --text "Hello"         Fast Unicode typing
   imperium key --keys "ctrl+s"         Chord or timed burst ("w:400,none:100")
   imperium set_value --id 2 --text hi  Instant UIA ValuePattern set

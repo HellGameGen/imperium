@@ -482,6 +482,20 @@ internal sealed class CommandDispatcher
                     }, executeMs: RoundMs(MsSince(sw) - executeStartMs));
             }
             var resp = ExecuteCore(req, cmd);
+            // Feature 3 (opt-in --diff-after): after a successful action,
+            // wait briefly for the UI to settle, take ONE fresh wide
+            // snapshot, and hand back changed/appeared/gone lines instead
+            // of forcing a separate snapshot round trip. The "before"
+            // side is the acting request's own bound frame (FrameNodes),
+            // so no cross-call state is kept. Best-effort: any failure
+            // here leaves the action response untouched (never fails an
+            // action that already succeeded). Read-only and pre-action
+            // commands skip it; a frame token from another window skips
+            // it too (a diff across windows would be noise).
+            if (resp.Ok && (req.DiffAfter ?? false) && IsDiffAfterCommand(cmd))
+            {
+                try { AttachPostActionDiff(req, resp); } catch { }
+            }
             return Done(resp, executeMs: RoundMs(MsSince(sw) - executeStartMs));
         }
         catch (OperationCanceledException)
@@ -634,7 +648,10 @@ internal sealed class CommandDispatcher
                 bool wantTree = req.ReturnTree ?? true;
                 UiaEngine.WindowCache? cache = null;
                 bool cached = false;
-                if (wantTree)
+                // Compact/find modes (view flags; see Models.cs)
+                // always snapshot: they replace the tree with filtered lines.
+                bool compactMode = req.Compact ?? false;
+                if (wantTree || compactMode)
                 {
                     (cache, cached, _) = _uia.Snapshot(
                         win.Hwnd,
@@ -672,7 +689,18 @@ internal sealed class CommandDispatcher
                     Window = win,
                     FrameToken = cache?.FrameToken,
                     FrameId = img?.FrameId ?? _capture.CurrentFrameId,
-                    Tree = cache?.Nodes,
+                    // Compact mode: Tree stays null and Compact carries
+                    // interactive+visible lines instead (find filtering
+                    // applied here so CLI find and snapshot --compact share
+                    // one path). FrameToken still binds ids for actions.
+                    Tree = compactMode ? null : cache?.Nodes,
+                    Compact = compactMode && cache != null
+                        ? CompactView.FormatLines(
+                            req.Role != null || req.Name != null || req.AutomationId != null
+                                ? CompactView.InteractiveVisible(
+                                    CompactView.Find(cache.Nodes, req.Role, req.Name, req.AutomationId))
+                                : CompactView.InteractiveVisible(cache.Nodes))
+                        : null,
                     NodeCount = cache?.Nodes.Count,
                     TreeCached = cached,
                     Image = img,
@@ -2431,6 +2459,34 @@ internal sealed class CommandDispatcher
 
     private static bool TargetedByNameRoleAutomationId(ImperiumRequest req) =>
         !string.IsNullOrEmpty(req.Name) || !string.IsNullOrEmpty(req.Role) || !string.IsNullOrEmpty(req.AutomationId);
+
+    /// <summary>Commands whose effect is a UI change worth diffing. Read-only
+    /// commands (snapshot/status/apps/...) never attach a diff.</summary>
+    private static bool IsDiffAfterCommand(string cmd) => cmd is
+        "click" or "double_click" or "right_click" or "type" or "paste"
+        or "set_value" or "key" or "keys" or "hotkey" or "drag" or "scroll"
+        or "launch";
+
+    /// <summary>Feature 3 helper: settle briefly (the app needs a beat to
+    /// react; Gmail compose appears in ~100-300 ms), snapshot the acted
+    /// window wide+fresh, and diff against the request's bound frame.
+    /// Writes resp.DiffText + a fresh FrameToken (the post-action frame, so
+    /// chained actions can bind to the NEW ids without a snapshot trip).
+    /// No-op when there is no usable before-frame.</summary>
+    private void AttachPostActionDiff(ImperiumRequest req, ImperiumResponse resp)
+    {
+        var win = ResolveWindow(req.Hwnd, req.App);
+        if (win == null) return;
+        var before = _uia.FrameNodes(req.FrameToken, win.Hwnd);
+        if (before == null || before.Count == 0) return;
+        Thread.Sleep(250);
+        var (afterCache, _, _) = _uia.Snapshot(
+            win.Hwnd, maxNodes: req.MaxNodes ?? 3000, maxDepth: req.MaxDepth ?? 24,
+            timeoutMs: req.TimeoutMs ?? 2500, forceRefresh: true);
+        resp.DiffText = CompactView.DiffLines(before, afterCache.Nodes);
+        resp.FrameToken = afterCache.FrameToken;
+        resp.NodeCount = afterCache.Nodes.Count;
+    }
 
     private ImperiumResponse PostActionResponse(WindowInfo? win, ImperiumRequest req, string message)
     {

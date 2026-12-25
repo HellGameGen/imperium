@@ -13,6 +13,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="..\..\src\Imperium.Core\Models.cs" Link="Core\Models.cs" />
+    <Compile Include="..\..\src\Imperium.Core\CompactView.cs" Link="Core\CompactView.cs" />
     <Compile Include="..\..\src\Imperium.Core\RiskClassifier.cs" Link="Core\RiskClassifier.cs" />
     <Compile Include="..\..\src\Imperium.Core\DaemonRequestGuard.cs" Link="Core\DaemonRequestGuard.cs" />
     <Compile Include="..\..\src\Imperium.Core\PendingConfirmation.cs" Link="Core\PendingConfirmation.cs" />
