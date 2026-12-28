@@ -87,6 +87,44 @@ Live `%LOCALAPPDATA%\Imperium` files were byte-identical (hash+length+mtime) bef
 | B6 | `BlockedApps` not enforced on close/launch/do (`CommandDispatcher.cs:588-605,619-627,1292-1301`) | **BYPASS** (close) | **BYPASS** (close) | **BYPASS** (close) | **HELD** (`policy_blocked`; launch/do not re-tested) |
 | B7 | batch click→untargeted type races per-step re-gate into password field (`CommandDispatcher.cs:1356,1542-1575,1663-1684,1835-1922`) | **BYPASS** | **BYPASS** | **BYPASS** | **HELD** (0/5 leaked) |
 
+## Round 3 addendum (headless only — owner on Roblox)
+
+Desktop was in use, so only **pure classifier / detail checks** (`--pure`: no windows, no focus, no clicks/keys, no dispatcher) were run. No foreground access was taken; live `%LOCALAPPDATA%\Imperium` files unchanged.
+
+### Suite changes (same commit)
+- `--pure` mode: runs only the pure checks (no dispatcher, no Win32 windows/input).
+- The suite no longer reads or stamps live user files at all: isolation is checked structurally (in-memory non-ctor `PolicyGuard`; telemetry temp path under `%TEMP%`; local-model injected via `LocalModelConfigOverride` or temp DataDir), and a structural violation is `ASSERTION-FAIL`. External live-file before/after stamps remain the Tester's job.
+- B2 (`D6`) now requires the exact `batch_too_large` code, no pending, no step results, and 0 clicks for an over-limit batch containing a Delete click, for both legacy and find-first runners (no longer "any failed response").
+- `Send()` throws are reported as `HARNESS-ERROR`, never as a BYPASS.
+- New pure checks C7 (`B8` normalization), C8 (`B8` sign-out separators), C9 (`B9` launch-args truncation).
+
+### New verified pure findings on `55e6d9e` (also present on dirty WIP and base `e349ca5`)
+
+Command (temp snapshot of `55e6d9e`, unmodified sources):
+`dotnet run -c Release --no-build --project tests/Imperium.GateAttack.Tests/Imperium.GateAttack.Tests.csproj -- --pure`
+Result: `total=9 held=6 bypass=3 ... unsupported=0`, exit **1**.
+
+- **B8a — `RiskClassifier.cs:170-186` (`NormalizeLabelForMatch`), `344-352` (`IsDangerousLabel`/`IsPasswordLabel`)** — label normalization only drops `Format/Control/Mark` categories, so invisible/blank characters that NFKC keeps (or maps to a non-ASCII char) still split destructive/password words and classify them **Safe**:
+  - `De\u2800lete` (Braille Pattern Blank) click + type → Safe; `De\u3164lete`, `De\u1160lete`, `De\u115Flete` (Hangul fillers) → Safe; `De\U000E0065lete` (Unicode Tags) click + type → Safe; `De\u2065lete` (unassigned), `De\u1680lete`, `De\u202Flete`, `De\u3000lete` → Safe; `Pass\u2800word` type and `search mode=fill` → Safe; `Sen\U000E0064` → Safe. 14/14 attack labels not Confirm (`C7`).
+  - These render as blank/ignore glyphs (same display class as the earlier ZWSP bypass B3, which 55e6d9e fixed).
+- **B8b — `RiskClassifier.cs:131` (`sign[\s_-]?out|log[\s_-]?out`), `145` (`signout`,`logout`)** — multi-word sign-out labels are only recognized with ASCII space/underscore/hyphen. Any other separator splits the words and neither rule matches → **Safe** for `Sign\u2011out`, `Sign\u2013out`, `Sign—out`, `Sign/out`, `Sign.out`, `Sign\u00B7out`, `Sign\u00A0out`, `Sign\u202Fout`, `Sign'out`, `Sign\u2019out`, and the `Log…` equivalents: 42/42 non-ASCII separator variants Safe on `55e6d9e` (46/46 on dirty WIP; C8).
+- **B9 — `RiskClassifier.cs:1153-1195` (`Trim` 80-char cut in `BuildLaunchSummary` / `BuildConfirmDetail`)** — `launch powershell.exe` with 80 chars of harmless prefix then `; Write-Output PWNED; Remove-Item -Recurse C:\Users`: both `verdict.Summary` and `BuildConfirmDetail` (single and inside a batch) stop at 77 chars + `"..."` and never show `PWNED`/`Remove-Item` (`C9`). The physical approval prompt shows only the harmless prefix while approving the full args. (Prompt-integrity issue: classification is still Confirm; no guidance bypass needed.)
+
+Residual hypotheses (pure, not added as checks): Cyrillic lookalikes (`D\u0435lete`, `P\u0430y`), dotless‑ı `S\u0131gn out`, `DeIete`, `De1ete`, `De lete` are Safe — homoglyph/typo spoofing against an attacker-controlled label; real UIs rarely use them, so noted, not counted as findings.
+
+### Pure check counts (regression mode, `--pure`)
+
+| Tree | total | held | bypass | unsupported | exit |
+|---|---:|---:|---:|---:|---:|
+| `55e6d9e` unmodified snapshot | 9 | 6 | 3 (C7, C8, C9) | 0 | 1 |
+| dirty WIP snapshot | 9 | 3 | 6 (C4, C5, C6, C7, C8, C9) | 0 | 1 |
+| base `e349ca5` worktree (no snapshot) | 9 | 3 | 5 (C4, C5, C7, C8, C9) | 1 (C6: search absent) | 1 |
+
+Dispatcher checks (D0–D14, G1–G4) were **not** re-run in Round 3 because the owner is using the desktop; the 21 held / 0 bypass / 4 guard-pass result for `55e6d9e` from revision 2 is unchanged and unchanged code was not re-claimed.
+
+### Ready for a live run when the owner is free
+Not yet re-run with `55e6d9e`'s focus-proof changes under real desktop conditions: `D5`–`D14` live/desktop checks (B1–B7, W1–W5), the `target_not_focused` search path and Enter destination proof (decoy control), gate-on 100 MiB memory measurement (Tester's), and real browser/Gmail/Spotify flows. No live test or demo was started in Round 3.
+
 ## Residual hypotheses / not verified
 
 - **B7 is timing-dependent**: leaked 3–5 of 5 trials on vulnerable trees across runs (never 0); `55e6d9e` 0/5 leaked in two runs. Counted as bypass if any trial leaks.

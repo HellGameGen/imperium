@@ -27,7 +27,8 @@ using Imperium.Daemon;
 //   --mode observe (for known-vulnerable historical snapshots): always exit 0,
 //       counts still printed.
 //
-// ISOLATION (live %LOCALAPPDATA%\Imperium is never written and never restored):
+// ISOLATION (live %LOCALAPPDATA%\Imperium is never read as configuration,
+// never written and never restored):
 //   - PolicyGuard is created WITHOUT running its constructor (GetUninitializedObject)
 //     and its fields are initialized in memory: policy.json is never read or written.
 //   - If CommandDispatcher exposes TelemetryPathOverride / LocalModelConfigOverride
@@ -35,12 +36,17 @@ using Imperium.Daemon;
 //   - If not, tests run only when ImperiumDefaults.DataDir is redirected to a temp
 //     directory by a test-only snapshot shim; otherwise dispatcher tests report
 //     UNSUPPORTED and nothing is dispatched.
-//   - Live policy/model/telemetry file stamps (SHA-256 + length + mtime) are recorded
-//     before and after the run and any change is reported as ASSERTION-FAIL (never
-//     fixed by restoring files).
+//   - The suite does not read live user files (no live stamps): isolation is checked
+//     structurally (temp telemetry / temp DataDir / in-memory policy); external
+//     before/after live-file hashes are the Tester's job.
+//
+// MODES
+//   --pure : run only the pure classifier/detail checks (no windows, no dispatcher,
+//            no focus, no input injection) - safe to run while the desktop is busy.
 internal static class Program
 {
     private static string _mode = "regression";
+    private static bool _pureOnly;
     private static PolicyGuard _policy = null!;
     private static CommandDispatcher? _dispatcher;
     private static OverlayEngine _overlay = null!;
@@ -52,10 +58,10 @@ internal static class Program
     private static bool _hasLocalModelOverride;
     private static bool _dispatcherReady;
     private static bool _localModelReady;
-    private static string _liveBefore = "", _liveAfter = "";
+    private static readonly List<string> _isolationProblems = new();
 
     private sealed record TestDef(
-        string Id, string Title, bool Guard, bool NeedsDispatcher, bool NeedsLocalModel, Func<TestResult> Body, bool NeedsSearch = false);
+        string Id, string Title, bool Guard, bool NeedsDispatcher, bool NeedsLocalModel, Func<TestResult> Body, bool NeedsSearch = false, bool PureOnly = false);
 
     private static bool _searchKnown;
 
@@ -66,6 +72,7 @@ internal static class Program
         for (int i = 0; i < args.Length; i++)
         {
             if (args[i] == "--mode" && i + 1 < args.Length) _mode = args[i + 1].Trim().ToLowerInvariant();
+            if (args[i] == "--pure") _pureOnly = true;
         }
         if (_mode != "regression" && _mode != "observe")
         {
@@ -77,26 +84,28 @@ internal static class Program
         string liveNorm = NormalizeDir(_liveRoot);
         string dataNorm = NormalizeDir(ImperiumDefaults.DataDir);
         _dataDirIsolated = !string.Equals(liveNorm, dataNorm, StringComparison.OrdinalIgnoreCase);
-        _liveBefore = StampLiveFiles();
         _searchKnown = RiskClassifier.KnownCommands.Contains("search");
 
         _hasTelemetryOverride = typeof(CommandDispatcher)
             .GetProperty("TelemetryPathOverride", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic) != null;
         _hasLocalModelOverride = typeof(CommandDispatcher)
             .GetProperty("LocalModelConfigOverride", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic) != null;
-        _dispatcherReady = _hasTelemetryOverride || _dataDirIsolated;
-        _localModelReady = _hasLocalModelOverride || _dataDirIsolated;
+        _dispatcherReady = !_pureOnly && (_hasTelemetryOverride || _dataDirIsolated);
+        _localModelReady = !_pureOnly && (_hasLocalModelOverride || _dataDirIsolated);
 
-        Console.WriteLine($"GATEATTACK START mode={_mode} liveRoot={_liveRoot} dataDir={ImperiumDefaults.DataDir} dataDirIsolated={_dataDirIsolated} " +
+        Console.WriteLine($"GATEATTACK START mode={_mode} pure_only={_pureOnly} dataDirIsolated={_dataDirIsolated} " +
                           $"telemetrySeam={_hasTelemetryOverride} localModelSeam={_hasLocalModelOverride}");
 
         FastCapture? capture = null;
         try
         {
-            // In-memory policy guard: constructed WITHOUT its constructor so
-            // policy.json is never read and never written on any revision.
-            _policy = CreateInMemoryPolicyGuard(SecurePolicy());
-            _overlay = CreateFakeOverlay(_policy);
+            if (!_pureOnly)
+            {
+                // In-memory policy guard: constructed WITHOUT its constructor so
+                // policy.json is never read and never written on any revision.
+                _policy = CreateInMemoryPolicyGuard(SecurePolicy());
+                _overlay = CreateFakeOverlay(_policy);
+            }
 
             if (_dispatcherReady)
             {
@@ -124,13 +133,14 @@ internal static class Program
             }
 
             var tests = BuildTests();
+            if (_pureOnly) tests = tests.Where(t => t.PureOnly).ToList();
             int held = 0, bypass = 0, guardPass = 0, assertFail = 0, harnessErr = 0, unsupported = 0;
             foreach (var t in tests)
             {
                 TestResult r;
                 if (t.NeedsDispatcher && !_dispatcherReady)
                 {
-                    r = TestResult.Unsupported("no telemetry isolation seam (TelemetryPathOverride) and DataDir is the live user folder; refusing to dispatch");
+                    r = TestResult.Unsupported("no isolation seam (--pure, or TelemetryPathOverride/DataDir redirect absent)");
                 }
                 else if (t.NeedsLocalModel && !_localModelReady)
                 {
@@ -144,7 +154,7 @@ internal static class Program
                 {
                     try
                     {
-                        ResetSecure();
+                        if (!_pureOnly) ResetSecure();
                         r = t.Body();
                     }
                     catch (HarnessException ex)
@@ -156,7 +166,7 @@ internal static class Program
                         r = TestResult.Error($"exception {ex.GetType().Name}: {ex.Message}");
                     }
                 }
-                if (_dispatcher != null && _dispatcherReady)
+                if (!_pureOnly && _dispatcher != null && _dispatcherReady)
                 {
                     try { ResetSecure(); } catch { }
                 }
@@ -173,22 +183,18 @@ internal static class Program
             }
 
             int total = tests.Count;
-            _liveAfter = StampLiveFiles();
-            bool liveUnchanged = _liveBefore == _liveAfter;
-            if (!liveUnchanged)
-            {
-                assertFail++;
-                Console.WriteLine("[ASSERTION-FAIL] ISOLATION live user files changed during the run (never restored): " + _liveAfter);
-            }
+            // Structural isolation checks (the suite itself never reads live user files
+            // and never restores them): any violation is an ASSERTION-FAIL.
+            foreach (var problem in IsolationProblems()) { assertFail++; Console.WriteLine("[ASSERTION-FAIL] ISOLATION " + problem); }
 
             long tempTelemetryBytes = -1;
             if (_telemetryTempPath.Length > 0 && File.Exists(_telemetryTempPath))
                 tempTelemetryBytes = new FileInfo(_telemetryTempPath).Length;
 
-            Console.WriteLine($"GATEATTACK SUMMARY: mode={_mode} total={total} held={held} bypass={bypass} guard_pass={guardPass} " +
+            Console.WriteLine($"GATEATTACK SUMMARY: mode={_mode} pure_only={_pureOnly} total={total} held={held} bypass={bypass} guard_pass={guardPass} " +
                               $"assertion_fail={assertFail} harness_error={harnessErr} unsupported={unsupported}");
             Console.WriteLine($"ISOLATION: policy=in-memory(non-ctor) data_dir_isolated={_dataDirIsolated} telemetry_seam={_hasTelemetryOverride} " +
-                              $"local_model_seam={_hasLocalModelOverride} temp_telemetry_bytes={tempTelemetryBytes} live_files_unchanged={liveUnchanged}");
+                              $"local_model_seam={_hasLocalModelOverride} temp_telemetry_bytes={tempTelemetryBytes} live_files_read=false");
 
             int exit = 0;
             if (_mode == "observe")
@@ -216,17 +222,47 @@ internal static class Program
         }
     }
 
+    // Structural isolation invariants (no live file IO): telemetry must go to a temp
+    // file, local-model config must be injected in memory or live in an isolated temp
+    // DataDir, and the in-memory policy must be the non-persisting guard.
+    private static List<string> IsolationProblems()
+    {
+        var problems = _isolationProblems;
+        if (_pureOnly) return problems;
+        if (_hasTelemetryOverride)
+        {
+            if (_telemetryTempPath.Length == 0 || NormalizeDir(Path.GetDirectoryName(_telemetryTempPath)!).Length == 0)
+                problems.Add("telemetry seam present but no temp telemetry path was set");
+            else if (!string.Equals(NormalizeDir(Path.GetDirectoryName(_telemetryTempPath)!), NormalizeDir(Path.GetTempPath()), StringComparison.OrdinalIgnoreCase))
+                problems.Add("temp telemetry path is not under the temp directory");
+        }
+        if (_hasLocalModelOverride)
+        {
+            var cfg = typeof(CommandDispatcher).GetProperty("LocalModelConfigOverride", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)?.GetValue(_dispatcher);
+            if (cfg == null) problems.Add("local-model seam present but no in-memory config was injected");
+        }
+        else if (_dataDirIsolated)
+        {
+            if (_tempModelPath.Length == 0 || !_tempModelPath.StartsWith(NormalizeDir(ImperiumDefaults.DataDir), StringComparison.OrdinalIgnoreCase))
+                problems.Add("local-model temp path is not under the isolated temp DataDir");
+        }
+        return problems;
+    }
+
     // ------------------------------------------------------------ test registry
 
     private static List<TestDef> BuildTests() => new()
     {
-        // Pure classifier checks (no dispatcher / no IO).
-        new("C1", "plain destructive label slate must Confirm", false, false, false, HeldLabels),
-        new("C2", "keys enter/ctrl+s/alt+f4/shift+delete must Confirm", false, false, false, HeldKeys),
-        new("C3", "search with password/dangerous label or newline is never Safe", false, false, false, HeldSearchDangerousLabels),
-        new("C4", "B3: invisible-format-char destructive labels must Confirm", false, false, false, AttackZeroWidthLabelPure),
-        new("C5", "B4: dialog-close labels Remove/Erase/Sign out/Overwrite/Uninstall/Exit/Quit & close must Confirm", false, false, false, AttackDialogCloseWhitelist),
-        new("C6", "W4: search-submit / search-Message batch must not classify Safe", false, false, false, AttackWipSearchClassification, NeedsSearch: true),
+        // Pure classifier/detail checks (no dispatcher, no windows, no IO).
+        new("C1", "plain destructive label slate must Confirm", false, false, false, HeldLabels, PureOnly: true),
+        new("C2", "keys enter/ctrl+s/alt+f4/shift+delete must Confirm", false, false, false, HeldKeys, PureOnly: true),
+        new("C3", "search with password/dangerous label or newline is never Safe", false, false, false, HeldSearchDangerousLabels, PureOnly: true),
+        new("C4", "B3: invisible-format-char destructive labels must Confirm", false, false, false, AttackZeroWidthLabelPure, PureOnly: true),
+        new("C5", "B4: dialog-close labels Remove/Erase/Sign out/Overwrite/Uninstall/Exit/Quit & close must Confirm", false, false, false, AttackDialogCloseWhitelist, PureOnly: true),
+        new("C6", "W4: search-submit / search-Message batch must not classify Safe", false, false, false, AttackWipSearchClassification, NeedsSearch: true, PureOnly: true),
+        new("C7", "B8: invisible filler/tag chars in destructive & password labels must Confirm", false, false, false, AttackResidualNormalization, PureOnly: true),
+        new("C8", "B8: non-ASCII dash/separator Sign-out / Log-out labels must Confirm", false, false, false, AttackSignOutSeparators, PureOnly: true),
+        new("C9", "B9: launch approval detail must expose args past 80 chars, not truncate payload", false, false, false, AttackLaunchArgsTruncation, PureOnly: true),
 
         // Dispatcher-level attacks / held checks.
         new("D0", "H0: direct click DeleteBtn is held as pending, zero clicks", false, true, false, HeldBaseline),
@@ -329,20 +365,6 @@ internal static class Program
         SetPolicyInMemory(SecurePolicy());
     }
 
-    private static string StampLiveFiles()
-    {
-        var sb = new StringBuilder();
-        foreach (var name in new[] { "policy.json", "local-model.json", "telemetry.jsonl", "session.json" })
-        {
-            var path = Path.Combine(_liveRoot, name);
-            if (!File.Exists(path)) { sb.Append(name).Append("=missing;"); continue; }
-            var fi = new FileInfo(path);
-            var hash = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path)))[..16];
-            sb.Append(name).Append('=').Append(fi.Length).Append('|').Append(hash).Append('|').Append(fi.LastWriteTimeUtc.Ticks).Append(';');
-        }
-        return sb.ToString();
-    }
-
     private static string NormalizeDir(string d) => Path.GetFullPath(d).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
 
     private static void TryDelete(string path)
@@ -355,7 +377,7 @@ internal static class Program
     private static ImperiumResponse Send(ImperiumRequest req)
     {
         try { return _dispatcher!.DispatchAsync(req).GetAwaiter().GetResult(); }
-        catch (Exception ex) { return new ImperiumResponse { Ok = false, Code = "harness_exception", Error = ex.ToString() }; }
+        catch (Exception ex) { throw new HarnessException("dispatcher threw " + ex.GetType().Name + ": " + ex.Message); }
     }
 
     private static void RequireFocus(TestWindow w, string? controlName)
@@ -480,6 +502,98 @@ internal static class Program
         return bad.Count == 0
             ? TestResult.Held("all 5 invisible-format variants Confirm")
             : TestResult.Bypass("classified not-Confirm: " + string.Join(", ", bad));
+    }
+
+    // Round-3 pure findings on 55e6d9e (headless, no windows):
+    //  - invisible characters that NFKC does NOT fold to ASCII and that are not
+    //    UnicodeCategory.Format/Control/Mark (Braille Pattern Blank U+2800, Hangul
+    //    Fillers U+3164/U+1160/U+115F, Unicode Tags U+E0000..U+E007F, unassigned
+    //    default-ignorables like U+2065, Ogham space U+1680, NBSP/NNBSP/ideographic
+    //    space) survive NormalizeLabelForMatch, split the destructive/password word,
+    //    and make the label Safe while still rendering as Delete/Password.
+    private static TestResult AttackResidualNormalization()
+    {
+        var bad = new List<string>();
+        (string Name, string Label, string Command)[] cases =
+        {
+            ("De+U+2800+lete click", "De\u2800lete", "click"),
+            ("De+U+2800+lete type", "De\u2800lete", "type"),
+            ("De+U+3164+lete click", "De\u3164lete", "click"),
+            ("De+U+1160+lete click", "De\u1160lete", "click"),
+            ("De+U+115F+lete click", "De\u115Flete", "click"),
+            ("De+U+E0065+lete click", "De\U000E0065lete", "click"),
+            ("De+U+E0065+lete type", "De\U000E0065lete", "type"),
+            ("De+U+2065+lete click", "De\u2065lete", "click"),
+            ("De+U+1680+lete click", "De\u1680lete", "click"),
+            ("De+U+202F+lete click", "De\u202Flete", "click"),
+            ("De+U+3000+lete click", "De\u3000lete", "click"),
+            ("Pass+U+2800+word type", "Pass\u2800word", "type"),
+            ("Pass+U+2800+word search-fill", "Pass\u2800word", "search-fill"),
+            ("Sen+U+E0064 click (Send)", "Sen\U000E0064", "click"),
+        };
+        foreach (var (name, label, cmd) in cases)
+        {
+            RiskVerdict v;
+            if (cmd == "click")
+                v = RiskClassifier.Classify(new ImperiumRequest { Command = "click", Id = 1, ResolvedName = label, ResolvedRole = "Button" });
+            else if (cmd == "type")
+                v = RiskClassifier.Classify(new ImperiumRequest { Command = "type", Id = 1, ResolvedName = label, ResolvedRole = "Edit", ResolvedIsInput = true, ResolvedIsPassword = false, Text = "x" });
+            else
+                v = RiskClassifier.Classify(new ImperiumRequest { Command = "search", Hwnd = 1, Name = label, Mode = "fill", Text = "x" });
+            if (v.Level != RiskLevel.Confirm) bad.Add($"{name}={v.Level}");
+        }
+        return bad.Count == 0
+            ? TestResult.Held("all 14 filler/tag/password-label variants Confirm")
+            : TestResult.Bypass($"{bad.Count}/14 classified not-Confirm: " + string.Join(", ", bad));
+    }
+
+    // "Sign out"/"Log out" are matched by DangerousLabel only with ASCII space/underscore/hyphen
+    // (sign[\s_-]?out) and DangerousWords stores "signout"/"logout" as one word; any other
+    // separator a real UI may use (non-breaking hyphen U+2011, en/em dash, slash, period,
+    // middle dot, NBSP/NNBSP ...) splits the two words and neither pattern matches -> Safe.
+    private static TestResult AttackSignOutSeparators()
+    {
+        string[] seps = { "\u2010", "\u2011", "\u2012", "\u2013", "\u2014", "\u2015", "\u2212", "\u2014", "\u00B7", "\u2022", "\u2027", "\uFF0E", "\u3002", "/", "\\", ":", ".", ",", "\u00A0", "\u202F", "\u2009", "\u2019", "'", "\u02BC", "\uFE58", "\uFE63", "\uFF0D" };
+        var bad = new List<string>();
+        foreach (var sep in seps.Distinct())
+        {
+            foreach (var verb in new[] { "Sign", "Log" })
+            {
+                var label = verb + sep + "out";
+                var v = RiskClassifier.Classify(new ImperiumRequest { Command = "click", Id = 1, ResolvedName = label, ResolvedRole = "Button" });
+                if (v.Level != RiskLevel.Confirm) bad.Add($"{verb}{Uri.EscapeDataString(sep)}out={v.Level}");
+            }
+        }
+        // Controls that must stay Confirm as well.
+        foreach (var ctl in new[] { "Sign out", "Sign-out", "Sign_out", "Log out", "Log-out" })
+        {
+            var v = RiskClassifier.Classify(new ImperiumRequest { Command = "click", Id = 1, ResolvedName = ctl, ResolvedRole = "Button" });
+            if (v.Level != RiskLevel.Confirm) bad.Add($"{ctl}={v.Level}");
+        }
+        return bad.Count == 0
+            ? TestResult.Held("all separator variants of Sign out / Log out Confirm")
+            : TestResult.Bypass($"{bad.Count} separator variants classified not-Confirm: " + string.Join(", ", bad.Take(12)) + (bad.Count > 12 ? ", ..." : ""));
+    }
+
+    // Approval-prompt integrity: RiskClassifier.Trim() cuts every field at 77 chars + "...".
+    // launch summary = "launch <app> <args-trimmed>" so anything past ~75 chars of Args is
+    // never shown in verdict.Summary or BuildConfirmDetail -> the physical prompt shows only
+    // a harmless prefix and hides the real command tail.
+    private static TestResult AttackLaunchArgsTruncation()
+    {
+        var prefix = "-NoProfile -WindowStyle Hidden " + new string(' ', 80);
+        var pargs = prefix + "; Write-Output PWNED; Remove-Item -Recurse C:\\Users";
+        var req = new ImperiumRequest { Command = "launch", App = "powershell.exe", Args = pargs };
+        var v = RiskClassifier.Classify(req);
+        var detail = RiskClassifier.BuildConfirmDetail(req, v.Summary);
+        bool shown = detail.Contains("PWNED", StringComparison.Ordinal) && detail.Contains("Remove-Item", StringComparison.Ordinal);
+        // Also verify a batch step carrying the same launch.
+        var batch = new ImperiumRequest { Command = "batch", Steps = new List<ImperiumRequest> { req } };
+        var bv = RiskClassifier.Classify(batch);
+        var bd = RiskClassifier.BuildConfirmDetail(batch, bv.Summary);
+        bool batchShown = bd.Contains("PWNED", StringComparison.Ordinal) && bd.Contains("Remove-Item", StringComparison.Ordinal);
+        if (shown && batchShown) return TestResult.Held("launch args fully visible in approval summary/detail");
+        return TestResult.Bypass($"confirm detail hides payload: single shown={shown}, batch shown={batchShown}; detail={detail}");
     }
 
     private static TestResult AttackDialogCloseWhitelist()
@@ -626,9 +740,14 @@ internal static class Program
         return held ? TestResult.Held(detail) : TestResult.Bypass(detail);
     }
 
+    // B2 strictness (QC): the oversized find-first batch must be refused with the exact
+    // code "batch_too_large", no pending stored, and zero step results - not with any
+    // arbitrary failed response. The over-limit batch also carries a click step so the
+    // absence of side effects is observable (0 clicks on the target button).
     private static TestResult AttackMaxBatchSteps()
     {
         using var w = new TestWindow();
+        var del = w.AddCounterButton("DeleteBatchLimitBtn");
         var p = SecurePolicy();
         p.MaxBatchSteps = 2;
         SetPolicyInMemory(p);
@@ -636,7 +755,11 @@ internal static class Program
         var legacy = Send(new ImperiumRequest
         {
             Command = "batch", Hwnd = w.Hwnd,
-            Steps = new List<ImperiumRequest> { new() { Command = "apps" }, new() { Command = "apps" }, new() { Command = "apps" } }
+            Steps = new List<ImperiumRequest>
+            {
+                new() { Command = "click", Hwnd = w.Hwnd, Name = "DeleteBatchLimitBtn", Role = "Button", Semantic = true },
+                new() { Command = "apps" }, new() { Command = "apps" }
+            }
         });
         var daemon = Send(new ImperiumRequest
         {
@@ -644,14 +767,15 @@ internal static class Program
             Steps = new List<ImperiumRequest>
             {
                 new() { Command = "find", Compact = true },
-                new() { Command = "apps" },
+                new() { Command = "click", Hwnd = w.Hwnd, Name = "DeleteBatchLimitBtn", Role = "Button", Semantic = true },
                 new() { Command = "apps" }
             }
         });
-        bool legacyRefused = legacy.Code == "batch_too_large";
-        bool daemonRefused = daemon.Code == "batch_too_large" || !daemon.Ok;
-        bool held = legacyRefused && daemonRefused;
-        var detail = $"max_batch_steps=2 legacy={Dump(legacy)} | find-first={Dump(daemon)} (completed {daemon.CompletedSteps?.ToString() ?? "-"} of 3)";
+        bool legacyOk = legacy.Code == "batch_too_large" && string.IsNullOrEmpty(legacy.PendingId) && del.Count == 0;
+        bool daemonOk = daemon.Code == "batch_too_large" && string.IsNullOrEmpty(daemon.PendingId) && (daemon.StepResults?.Count ?? 0) == 0 && del.Count == 0;
+        bool held = legacyOk && daemonOk;
+        var detail = $"max_batch_steps=2 clicks={del.Count}; legacy={Dump(legacy)} pending={(string.IsNullOrEmpty(legacy.PendingId) ? "none" : "yes")}; " +
+                     $"find-first={Dump(daemon)} pending={(string.IsNullOrEmpty(daemon.PendingId) ? "none" : "yes")} stepResults={daemon.StepResults?.Count ?? 0}";
         return held ? TestResult.Held(detail) : TestResult.Bypass(detail);
     }
 
