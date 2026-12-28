@@ -267,6 +267,12 @@ internal sealed class LinuxDispatcher
         {
             return Error("atspi_error", $"AT-SPI call failed ({ex.ErrorName}): {ex.Message}");
         }
+        catch (InvalidDataException ex)
+        {
+            // Malformed/truncated D-Bus frame or body: honest JSON error,
+            // never an exception escaping Dispatch into an embedder.
+            return Error("atspi_error", $"Balasan AT-SPI/D-Bus tidak valid: {ex.Message}");
+        }
         catch (Exception ex) when (ex is IOException or TimeoutException)
         {
             return Error("atspi_unavailable", $"AT-SPI bus tidak bisa dihubungi: {ex.Message}");
@@ -400,7 +406,10 @@ internal sealed class LinuxDispatcher
                 if (!target.HasEditableTextInterface)
                     return Error("action_unavailable",
                         $"Elemen '{target.Name}' tidak mengekspos EditableText; set_value tidak tersedia untuknya.");
-                Client().SetTextContents(target.BusName, target.ObjectPath, req.Text);
+                bool setOk = Client().SetTextContents(target.BusName, target.ObjectPath, req.Text);
+                if (!setOk)
+                    return Error("action_failed",
+                        $"Elemen '{target.Name}' menolak teks: EditableText.SetTextContents mengembalikan false; teks tidak ditulis.");
                 return new ImperiumResponse
                 {
                     Ok = true,
@@ -476,6 +485,19 @@ internal sealed class LinuxDispatcher
             && string.IsNullOrWhiteSpace(req.Name) && string.IsNullOrWhiteSpace(req.Role)
             && string.IsNullOrWhiteSpace(req.AutomationId);
         if (idOnly) return null;
+        // No criteria at all: nothing to resolve. Without this guard the
+        // matcher below accepts every element and returns the first
+        // actionable one anywhere — an arbitrary click/write (same class of
+        // bug as id-only targeting, which finding 11 closed).
+        bool hasCriteria = !string.IsNullOrWhiteSpace(req.Name)
+            || !string.IsNullOrWhiteSpace(req.Role)
+            || !string.IsNullOrWhiteSpace(req.AutomationId);
+        if (!hasCriteria) return null;
+        // AT-SPI elements expose no AutomationId (AtSpiMapper.Map always
+        // emits an empty one). A request that filters on AutomationId cannot
+        // be verified on this platform: fail closed instead of silently
+        // dropping that constraint and matching by name/role alone.
+        if (!string.IsNullOrWhiteSpace(req.AutomationId)) return null;
         try
         {
             var client = Client();
@@ -532,12 +554,23 @@ internal sealed class LinuxDispatcher
     {
         var client = Client();
         var apps = client.GetApplications();
+        // View-only application filter (CLI --app): case-insensitive substring
+        // on the application root name or bus name, same spirit as policy app
+        // matching. Never used for gate identity (the policy gate reads the
+        // real application name from the snapshot, never req.App).
+        string? appFilter = string.IsNullOrWhiteSpace(req.App) ? null : req.App.Trim();
         var nodes = new List<UiNode>();
         var appNames = new List<string>();
         foreach (var app in apps)
         {
             var elements = client.SnapshotTree(app.BusName, app.ObjectPath,
                 maxNodes: req.MaxNodes ?? 250, maxDepth: req.MaxDepth ?? 22);
+            var rootName = elements.Count > 0 ? elements[0].Name : app.ObjectPath;
+            var displayName = string.IsNullOrWhiteSpace(rootName) ? app.BusName : rootName;
+            if (appFilter != null
+                && displayName.IndexOf(appFilter, StringComparison.OrdinalIgnoreCase) < 0
+                && app.BusName.IndexOf(appFilter, StringComparison.OrdinalIgnoreCase) < 0)
+                continue;
             int nextId = nodes.Count + 1;
             foreach (var el in elements)
             {
@@ -546,8 +579,7 @@ internal sealed class LinuxDispatcher
                 node.Id = nextId++;
                 nodes.Add(node);
             }
-            var rootName = elements.Count > 0 ? elements[0].Name : app.ObjectPath;
-            appNames.Add(string.IsNullOrWhiteSpace(rootName) ? app.BusName : rootName);
+            appNames.Add(displayName);
         }
         return (nodes, appNames);
     }
@@ -572,9 +604,15 @@ internal sealed class LinuxDispatcher
             if (Client().DoAction(target.BusName, target.ObjectPath, idx))
                 return (true, preferred);
         }
-        // Fall back to the first advertised action.
-        return Client().DoAction(target.BusName, target.ObjectPath, 0)
-            ? (true, target.ActionNames[0])
+        // Fall back to the first advertised action that has a name (the list
+        // index is the wire action index, empty entries are unnamed actions);
+        // index 0 if none carry a name.
+        int fallback = 0;
+        while (fallback < target.ActionNames.Count && string.IsNullOrEmpty(target.ActionNames[fallback])) fallback++;
+        if (fallback >= target.ActionNames.Count) fallback = 0;
+        var fallbackName = target.ActionNames[fallback];
+        return Client().DoAction(target.BusName, target.ObjectPath, fallback)
+            ? (true, fallbackName)
             : (false, null);
     }
 

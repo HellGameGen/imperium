@@ -36,11 +36,17 @@ internal sealed class AtSpiClient : IDisposable
     internal sealed class FakeTransport : ITransport
     {
         public List<(string Bus, string Path, string Member)> Calls { get; } = new();
+        public List<DbusConnection.DbusValue[]> CallArgs { get; } = new();
         public Func<string, string, string, DbusConnection.DbusValue[]>? Handler { get; set; }
+        /// <summary>Argument-aware handler (checked before <see cref="Handler"/>).</summary>
+        public Func<string, string, string, DbusConnection.DbusValue[], DbusConnection.DbusValue[]>? HandlerWithArgs { get; set; }
 
         public DbusConnection.DbusValue[] Invoke(string bus, string path, string iface, string member, DbusConnection.DbusValue[] args, string signature, TimeSpan timeout)
         {
             Calls.Add((bus, path, member));
+            CallArgs.Add(args ?? Array.Empty<DbusConnection.DbusValue>());
+            if (HandlerWithArgs != null)
+                return HandlerWithArgs(bus, path, member, args ?? Array.Empty<DbusConnection.DbusValue>());
             return Handler?.Invoke(bus, path, member) ?? Array.Empty<DbusConnection.DbusValue>();
         }
 
@@ -113,7 +119,7 @@ internal sealed class AtSpiClient : IDisposable
             return new AtSpiClient(conn, effective);
         }
         catch (AtSpiException) { throw; }
-        catch (Exception ex) when (ex is DbusConnection.DbusErrorException or IOException or SocketException or TimeoutException or InvalidOperationException)
+        catch (Exception ex) when (ex is DbusConnection.DbusErrorException or IOException or SocketException or TimeoutException or InvalidOperationException or InvalidDataException)
         {
             throw new AtSpiException("atspi_unavailable",
                 $"Cannot connect to the AT-SPI2 bus: {ex.Message} " +
@@ -222,7 +228,20 @@ internal sealed class AtSpiClient : IDisposable
 
             if (depth < maxDepth && elements.Count < maxNodes)
             {
-                foreach (var child in GetChildren(bus, path))
+                IReadOnlyList<(string BusName, string ObjectPath)> children;
+                try
+                {
+                    children = GetChildren(bus, path);
+                }
+                catch (DbusConnection.DbusErrorException)
+                {
+                    // The element vanished (or its connection dropped) between
+                    // reading it and asking for its children: keep the node
+                    // itself and continue the walk, like UIA skips vanished
+                    // elements, instead of failing the whole snapshot.
+                    continue;
+                }
+                foreach (var child in children)
                     queue.Enqueue((child.BusName, child.ObjectPath, depth + 1));
             }
         }
@@ -287,9 +306,13 @@ internal sealed class AtSpiClient : IDisposable
                 int count = CallInt32(bus, path, "org.a11y.atspi.Action", "GetNActions");
                 for (int i = 0; i < Math.Min(count, 16); i++)
                 {
+                    // Keep positional placeholders for unnamed actions: the
+                    // list index IS the wire action index used by DoAction.
+                    // Skipping an empty name here would shift every later
+                    // action's index and invoke the wrong action.
                     var n = CallString(bus, path, "org.a11y.atspi.Action", "GetActionName",
                         DbusConnection.DbusValue.FromInt32(i));
-                    if (!string.IsNullOrEmpty(n)) actionNames.Add(n);
+                    actionNames.Add(n ?? string.Empty);
                 }
             }
 
@@ -345,14 +368,18 @@ internal sealed class AtSpiClient : IDisposable
         return result.Length == 0 || (result[0].Value is bool b && b);
     }
 
-    /// <summary>EditableText.SetTextContents(text) — replaces the element's text.</summary>
-    public void SetTextContents(string bus, string path, string text)
+    /// <summary>EditableText.SetTextContents(text) — replaces the element's text.
+    /// AT-SPI declares a boolean reply; false means the toolkit refused the
+    /// edit and MUST NOT be reported as success. An empty reply is treated
+    /// as legacy success, matching <see cref="DoAction"/>.</summary>
+    public bool SetTextContents(string bus, string path, string text)
     {
-        _ = _transport.Invoke(bus, path, "org.a11y.atspi.EditableText", "SetTextContents",
+        var result = _transport.Invoke(bus, path, "org.a11y.atspi.EditableText", "SetTextContents",
             args: new[]
             {
                 DbusConnection.DbusValue.FromString(text)
             }, signature: "s", timeout: _timeout);
+        return result.Length == 0 || (result[0].Value is bool b && b);
     }
 
     private string? CallString(string bus, string path, string iface, string member, params DbusConnection.DbusValue[] args)

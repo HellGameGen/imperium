@@ -22,5 +22,6 @@
     <Compile Include="..\..\src\Imperium.Linux\LinuxDispatcher.cs" Link="Linux\LinuxDispatcher.cs" />
     <Compile Include="..\..\src\Imperium.Linux\AtSpiClient.cs" Link="Linux\AtSpiClient.cs" />
     <Compile Include="..\..\src\Imperium.Linux\Dbus.cs" Link="Linux\Dbus.cs" />
+    <Compile Include="..\..\src\Imperium.Linux\CliArgs.cs" Link="Linux\CliArgs.cs" />
   </ItemGroup>
 </Project>

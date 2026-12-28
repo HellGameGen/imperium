@@ -335,7 +335,11 @@ internal static class AtSpiMapper
     private static List<string>? ActionList(AtSpiElementData el)
     {
         if (el.ActionNames.Count == 0 && !el.HasActionInterface) return null;
-        var list = new List<string>(el.ActionNames);
+        // ActionNames is positional (index = wire action index; unnamed
+        // actions are empty placeholders) — hide those from the snapshot view.
+        var list = new List<string>();
+        foreach (var n in el.ActionNames)
+            if (!string.IsNullOrEmpty(n)) list.Add(n);
         if (el.HasEditableTextInterface && !list.Contains("set_text"))
             list.Add("set_text");
         return list;

@@ -81,42 +81,42 @@ internal sealed class DbusConnection : IDisposable
         TimeSpan? timeout = null)
     {
         var effectiveTimeout = timeout ?? TimeSpan.FromSeconds(5);
-        uint serial;
+        // One complete request/reply exchange at a time. A reply is consumed
+        // by whichever reader sees it first, so concurrent callers must not
+        // share the read loop: if caller B's reply arrived while caller A was
+        // reading, A would discard it (serial mismatch) and B would time out.
         lock (_lock)
         {
-            serial = ++_serial;
-        }
-        var msg = BuildMethodCall(serial, destination, objectPath, iface, member, args, signature);
-        lock (_lock)
-        {
+            uint serial = ++_serial;
+            var msg = BuildMethodCall(serial, destination, objectPath, iface, member, args, signature);
             _stream.Write(msg, 0, msg.Length);
-        }
-        var deadline = DateTime.UtcNow + effectiveTimeout;
-        while (true)
-        {
-            var header = ReadMessage(deadline);
-            if (header == null)
-                throw new TimeoutException($"Timed out waiting for D-Bus reply to {iface}.{member} (serial {serial}).");
-            if (header.ReplySerial != serial)
+            var deadline = DateTime.UtcNow + effectiveTimeout;
+            while (true)
             {
-                // Signal/unrelated: body must still be consumed or the
-                // stream desyncs (found live: NameAcquired after Hello).
-                if (header.BodyLength > 0) _ = ReadExactBytes(header.BodyLength, deadline);
-                continue;
+                var header = ReadMessage(deadline);
+                if (header == null)
+                    throw new TimeoutException($"Timed out waiting for D-Bus reply to {iface}.{member} (serial {serial}).");
+                if (header.ReplySerial != serial)
+                {
+                    // Signal/unrelated: body must still be consumed or the
+                    // stream desyncs (found live: NameAcquired after Hello).
+                    if (header.BodyLength > 0) _ = ReadExactBytes(header.BodyLength, deadline);
+                    continue;
+                }
+                if (header.Type == DbusMessageType.Error)
+                {
+                    var errBody = ReadExactBytes(header.BodyLength, deadline);
+                    var errValues = ParseBody(errBody, header.Signature ?? string.Empty);
+                    throw new DbusErrorException(header.ErrorName ?? "(no error name)", ExtractErrorMessage(errValues));
+                }
+                if (header.Type != DbusMessageType.MethodReturn)
+                {
+                    if (header.BodyLength > 0) _ = ReadExactBytes(header.BodyLength, deadline);
+                    continue;
+                }
+                var body = ReadExactBytes(header.BodyLength, deadline);
+                return ParseBody(body, header.Signature ?? string.Empty);
             }
-            if (header.Type == DbusMessageType.Error)
-            {
-                var errBody = ReadExactBytes(header.BodyLength, deadline);
-                var errValues = ParseBody(errBody, header.Signature ?? string.Empty);
-                throw new DbusErrorException(header.ErrorName ?? "(no error name)", ExtractErrorMessage(errValues));
-            }
-            if (header.Type != DbusMessageType.MethodReturn)
-            {
-                if (header.BodyLength > 0) _ = ReadExactBytes(header.BodyLength, deadline);
-                continue;
-            }
-            var body = ReadExactBytes(header.BodyLength, deadline);
-            return ParseBody(body, header.Signature ?? string.Empty);
         }
     }
 
@@ -195,31 +195,46 @@ internal sealed class DbusConnection : IDisposable
         return msg.ToArray();
     }
 
+    /// <summary>Decodes a D-Bus message body from an explicit signature
+    /// (the same parser <see cref="Call"/> uses on reply bodies). Exposed so
+    /// the fixture suite can test body decoding without a socket.</summary>
+    internal static IReadOnlyList<DbusValue> DecodeBody(byte[] body, string signature) =>
+        ParseBody(body, signature);
+
     /// <summary>
     /// Decodes ONE complete message from <paramref name="data"/> (which may
     /// hold more bytes than one message; returns bytes consumed). Offsets
     /// are measured from the message start per spec: fixed header is
-    /// 16 bytes (bytes 0..3, body_length at 8, serial at 12 — byte 4..7 is
-    /// header_length as u32 LE), the fields array follows at offset 16,
-    /// the body starts at align8(16 + header_length).
+    /// 16 bytes (byte 0 endianness 'l'/'B', 1 type, 2 flags, 3 version,
+    /// 4..7 body_length u32 LE, 8..11 serial u32 LE, 12..15 header-fields
+    /// array length u32 LE), the fields array follows at offset 16, and the
+    /// body starts at align8(16 + header_length). Only little-endian ('l')
+    /// messages are supported; 'B' and any other byte-order marker are
+    /// rejected rather than decoded as little-endian by mistake.
     /// Field codes (D-Bus spec §5.1): 1 PATH, 2 INTERFACE, 3 MEMBER,
     /// 4 ERROR_NAME, 5 REPLY_SERIAL, 6 DESTINATION, 7 SENDER, 8 SIGNATURE.
     /// </summary>
     internal static (ParsedMessageHeader Header, int Consumed) DecodeMessage(ReadOnlySpan<byte> data)
     {
         if (data.Length < 16)
-            throw new InvalidOperationException("D-Bus message shorter than the 16-byte fixed header.");
-        if (data[0] != (byte)'l' && data[0] != (byte)'L')
-            throw new InvalidOperationException($"Unsupported D-Bus byte order byte 0x{data[0]:X2}.");
+            throw new InvalidDataException("D-Bus message shorter than the 16-byte fixed header.");
+        // D-Bus byte order: 'l' = little-endian, 'B' = big-endian (spec §4.1).
+        // This codec is little-endian only: reject 'B' and junk bytes (such
+        // as 'L') explicitly instead of silently misreading the lengths.
+        if (data[0] != (byte)'l')
+            throw new InvalidDataException(data[0] == (byte)'B'
+                ? "D-Bus big-endian ('B') messages are not supported (little-endian 'l' only)."
+                : $"Unsupported D-Bus byte order byte 0x{data[0]:X2} (expected 'l').");
         if (data[3] != 1)
-            throw new InvalidOperationException($"Unsupported D-Bus protocol version {data[3]}.");
+            throw new InvalidDataException($"Unsupported D-Bus protocol version {data[3]}.");
         var type = (DbusMessageType)data[1];
         uint bodyLen = BinaryPrimitives.ReadUInt32LittleEndian(data[4..8]);
         uint serial = BinaryPrimitives.ReadUInt32LittleEndian(data[8..12]);
         uint headerLen = BinaryPrimitives.ReadUInt32LittleEndian(data[12..16]);
+        ValidateWireLengths(headerLen, bodyLen);
         // header_length counts ONLY the fields array (no trailing padding).
         if (data.Length < 16 + (int)headerLen)
-            throw new InvalidOperationException("D-Bus header fields array truncated.");
+            throw new InvalidDataException("D-Bus header fields array truncated.");
         var bytes = data.ToArray();
         var reader = new BodyReader(bytes, 16);
         var fields = new List<HeaderField>();
@@ -246,7 +261,7 @@ internal sealed class DbusConnection : IDisposable
         int bodyStart = (16 + (int)headerLen + 7) & ~7;
         int consumed = bodyStart + (int)bodyLen;
         if (data.Length < consumed)
-            throw new InvalidOperationException("D-Bus message body truncated.");
+            throw new InvalidDataException("D-Bus message body truncated.");
         return (new ParsedMessageHeader
         {
             Type = type,
@@ -259,6 +274,20 @@ internal sealed class DbusConnection : IDisposable
             ReplySerial = replySerial,
             Destination = destination
         }, consumed);
+    }
+
+    // D-Bus spec limits: a message is at most 2^27 bytes (128 MiB) and any
+    // array (the header fields array included) at most 2^26 bytes (64 MiB).
+    // Reject oversized wire lengths before allocating buffers for them.
+    internal const uint MaxMessageLength = 1u << 27;
+    internal const uint MaxArrayLength = 1u << 26;
+
+    private static void ValidateWireLengths(uint headerLen, uint bodyLen)
+    {
+        if (headerLen > MaxArrayLength)
+            throw new InvalidDataException($"D-Bus header fields length {headerLen} exceeds the protocol array limit.");
+        if (bodyLen > MaxMessageLength || (ulong)16 + headerLen + bodyLen > MaxMessageLength)
+            throw new InvalidDataException($"D-Bus message length (header {headerLen} + body {bodyLen}) exceeds the protocol message limit.");
     }
 
     private sealed class MessageHeader
@@ -278,11 +307,16 @@ internal sealed class DbusConnection : IDisposable
         // Fixed header layout (D-Bus spec §4.1): byte 0 endian, 1 type,
         // 2 flags, 3 version, 4..7 body_length u32, 8..11 serial u32,
         // 12..15 header-fields array length u32.
+        if (fixedHeader[0] != (byte)'l')
+            throw new InvalidDataException(fixedHeader[0] == (byte)'B'
+                ? "D-Bus big-endian ('B') messages are not supported (little-endian 'l' only)."
+                : $"Unsupported D-Bus byte order byte 0x{fixedHeader[0]:X2} (expected 'l').");
         var type = (DbusMessageType)fixedHeader[1];
         uint bodyLen = BinaryPrimitives.ReadUInt32LittleEndian(fixedHeader[4..8]);
         uint headerLen = BinaryPrimitives.ReadUInt32LittleEndian(fixedHeader[12..16]);
         if (fixedHeader[3] != 1)
-            throw new InvalidOperationException($"Unsupported D-Bus protocol version {fixedHeader[3]}.");
+            throw new InvalidDataException($"Unsupported D-Bus protocol version {fixedHeader[3]}.");
+        ValidateWireLengths(headerLen, bodyLen);
 
         // Header fields array: STRUCT(BYTE code, VARIANT value)*. Codes per
         // spec §5.1: 1 PATH, 2 INTERFACE, 3 MEMBER, 4 ERROR_NAME,
@@ -543,7 +577,7 @@ internal sealed class DbusConnection : IDisposable
         public int AsInt32() => Unwrapped.Value is int i ? i : 0;
         public IReadOnlyList<DbusValue>? AsArray() => Unwrapped.Value as IReadOnlyList<DbusValue>;
         // Structs are represented as nested DbusValue lists under Signature "(...)".
-        public IReadOnlyList<DbusValue>? AsStruct() => Value as IReadOnlyList<DbusValue>;
+        public IReadOnlyList<DbusValue>? AsStruct() => Unwrapped.Value as IReadOnlyList<DbusValue>;
     }
 
     internal sealed class DbusErrorException : Exception
@@ -630,11 +664,16 @@ internal sealed class DbusConnection : IDisposable
         {
             Align(4);
             if (_pos + 4 > _data.Length) throw new InvalidDataException("D-Bus body underrun (string len).");
-            int len = (int)ReadUInt32NoAlign();
-            if (_pos + len > _data.Length) throw new InvalidDataException("D-Bus body underrun (string).");
+            uint lenU = ReadUInt32NoAlign();
+            // Length + NUL terminator must both fit in the remaining buffer
+            // (also rejects the 0x80000000..0xFFFFFFFF range before any cast).
+            if ((long)lenU + 1 > _data.Length - _pos)
+                throw new InvalidDataException("D-Bus body underrun (string).");
+            int len = (int)lenU;
             var s = Encoding.UTF8.GetString(_data, _pos, len);
             _pos += len;
-            if (_pos < _data.Length) _pos++; // NUL terminator
+            if (_data[_pos] != 0) throw new InvalidDataException("D-Bus string is not NUL-terminated.");
+            _pos++;
             return s;
         }
 
@@ -649,10 +688,11 @@ internal sealed class DbusConnection : IDisposable
             Align(1);
             if (_pos >= _data.Length) throw new InvalidDataException("D-Bus body underrun (signature).");
             int len = _data[_pos++];
-            if (_pos + len > _data.Length) throw new InvalidDataException("D-Bus body underrun (signature data).");
+            if (len + 1 > _data.Length - _pos) throw new InvalidDataException("D-Bus body underrun (signature data).");
             var s = Encoding.ASCII.GetString(_data, _pos, len);
             _pos += len;
-            if (_pos < _data.Length) _pos++; // NUL
+            if (_data[_pos] != 0) throw new InvalidDataException("D-Bus signature is not NUL-terminated.");
+            _pos++;
             return s;
         }
 
@@ -671,9 +711,11 @@ internal sealed class DbusConnection : IDisposable
             }
             if (type[0] == '{' && type[^1] == '}')
             {
+                // A dict entry is a STRUCT(KEY, VALUE): 8-byte aligned.
+                Align(8);
                 string inner = type[1..^1];
                 var parts = SplitSignature(inner);
-                if (parts.Count != 2) return DbusValue.FromRaw(type, Array.Empty<byte>());
+                if (parts.Count != 2) throw new InvalidDataException($"Invalid D-Bus dict-entry type '{type}'.");
                 var k = ReadValue(parts[0]);
                 var v = ReadValue(parts[1]);
                 return new DbusValue { Signature = type, Value = new List<DbusValue> { k, v } };
@@ -682,19 +724,27 @@ internal sealed class DbusConnection : IDisposable
             {
                 Align(4);
                 if (_pos + 4 > _data.Length) throw new InvalidDataException("D-Bus array underrun.");
-                int byteLen = (int)ReadUInt32NoAlign();
-                int end = _pos + byteLen;
+                uint byteLenU = ReadUInt32NoAlign();
                 string elemType = type[1..];
+                if (elemType.Length == 0) throw new InvalidDataException("D-Bus array with empty element type.");
+                // Elements align to their own D-Bus type alignment (8 for
+                // structs and dict entries, 4 for arrays/strings, 2 for
+                // 16-bit ints, 1 for bytes/signatures/variants). Per spec the
+                // length n does NOT include this padding after the length
+                // field, so align FIRST and only then compute the array end.
+                int alignment = AlignmentOf(elemType);
+                if (alignment > 1) Align(alignment);
+                if ((long)byteLenU > _data.Length - _pos)
+                    throw new InvalidDataException("D-Bus array length exceeds message bounds.");
+                int end = _pos + (int)byteLenU;
                 var list = new List<DbusValue>();
-                // Array elements align to their type alignment; struct elements to 8.
-                int alignment = elemType.StartsWith('(') ? 8 : AlignmentOf(elemType);
                 while (_pos < end)
                 {
-                    if (alignment > 1) Align(alignment);
-                    if (_pos >= end) break;
                     list.Add(ReadValue(elemType));
+                    if (_pos < end && alignment > 1) Align(alignment);
                 }
-                _pos = Math.Max(_pos, Math.Min(end, _data.Length));
+                if (_pos != end)
+                    throw new InvalidDataException($"D-Bus array element misaligned or truncated (at {_pos}, array ends at {end}).");
                 return new DbusValue { Signature = type, Value = list };
             }
 
@@ -718,14 +768,18 @@ internal sealed class DbusConnection : IDisposable
             };
         }
 
-        private static int AlignmentOf(string type) => type switch
+        // D-Bus 1.0 alignment table (§1.1.2): VARIANT and SIGNATURE align
+        // to 1 (the contained value realigns itself), 16-bit ints to 2,
+        // 32-bit/string/object-path/array to 4, 64-bit/double/struct/
+        // dict-entry to 8. (The old table aligned variants/16-bit to 4 and
+        // dict entries to 4, corrupting av/a{..} arrays.)
+        private static int AlignmentOf(string type) => type.Length == 0 ? 1 : type[0] switch
         {
-            "y" => 1,
-            "b" or "n" or "q" or "i" or "u" or "h" or "s" or "o" or "g" => 4,
-            "x" or "t" or "d" => 8,
-            _ when type.StartsWith('(') => 8,
-            _ when type.StartsWith('a') => 4,
-            _ => 4
+            'y' or 'g' or 'v' => 1,
+            'n' or 'q' => 2,
+            'b' or 'i' or 'u' or 'h' or 's' or 'o' or 'a' => 4,
+            'x' or 't' or 'd' or '(' or '{' => 8,
+            _ => 1
         };
     }
 

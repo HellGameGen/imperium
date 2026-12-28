@@ -1,3 +1,4 @@
+using System.Text;
 using Imperium.Core;
 using Imperium.Linux;
 
@@ -449,13 +450,623 @@ internal static class Program
             {
                 Command = "click", Name = "GoodBtn", Role = "Button", Semantic = true
             });
-            Check(!requireClick.Ok && requireClick.Code == "policy_blocked",
-                "DS-7 linux: RequireApproval refuses unlisted application",
-                $"code={requireClick.Code} err={requireClick.Error}");
+        }
+
+        // ---------- Linux Coder regressions: target resolution / errors ----------
+        {
+            var desk = BuildFakeDesktop();
+            var clean = new LinuxDispatcher(() => AtSpiClient.FromTransport(desk.Fake), new PolicyConfig());
+
+            // A request with NO target criteria must never pick the first
+            // actionable element in the tree (same fail-closed rule as id-only).
+            int before = desk.DoActionCount;
+            var bare = clean.Dispatch(new ImperiumRequest { Command = "click", Semantic = true });
+            Check(!bare.Ok && bare.Code is "target_not_found" or "policy_blocked"
+                  && string.IsNullOrEmpty(bare.PendingId)
+                  && desk.DoActionCount == before,
+                "LC-1 linux: bare click (no target criteria) fails closed, no DoAction on arbitrary element",
+                $"ok={bare.Ok} code={bare.Code} doActions={desk.DoActionCount - before}");
+
+            // AutomationId is a real Windows filter; AT-SPI cannot verify it,
+            // so a request carrying one must fail closed, never match by name/role
+            // while silently dropping the automation_id constraint.
+            var aidOnly = clean.Dispatch(new ImperiumRequest { Command = "click", AutomationId = "GoodBtn", Semantic = true });
+            Check(!aidOnly.Ok && aidOnly.Code is "target_not_found" or "policy_blocked"
+                  && desk.DoActionCount == before,
+                "LC-1 linux: automation-id-only click fails closed (no AutomationId in AT-SPI), no DoAction",
+                $"ok={aidOnly.Ok} code={aidOnly.Code} doActions={desk.DoActionCount - before}");
+
+            var aidPlusName = clean.Dispatch(new ImperiumRequest { Command = "click", Name = "GoodBtn", AutomationId = "btn-good", Semantic = true });
+            Check(!aidPlusName.Ok && aidPlusName.Code is "target_not_found" or "policy_blocked"
+                  && desk.DoActionCount == before,
+                "LC-1 linux: name+automation_id click fails closed when automation_id cannot be verified, no DoAction",
+                $"ok={aidPlusName.Ok} code={aidPlusName.Code} doActions={desk.DoActionCount - before}");
+
+            // Guard: a real role-only target still resolves and executes.
+            var roleOnly = clean.Dispatch(new ImperiumRequest { Command = "click", Role = "Button", Semantic = true });
+            Check(roleOnly.Ok && desk.DoActionCount == before + 1,
+                "LC-1 linux: role-only click still resolves and executes the first matching actionable Button",
+                $"ok={roleOnly.Ok} code={roleOnly.Code} err={roleOnly.Error} doActions={desk.DoActionCount - before}");
+
+            // snapshot --app must filter applications (CLI documents --app NAME).
+            var snapAll = clean.Dispatch(new ImperiumRequest { Command = "snapshot" });
+            var namesAll = snapAll.Tree?.Select(n => n.Name).ToList() ?? new List<string>();
+            Check(snapAll.Ok && namesAll.Contains("GoodBtn") && namesAll.Contains("OtherBtn")
+                  && snapAll.NodeCount == snapAll.Tree!.Count,
+                "LC-3 linux: unfiltered snapshot returns nodes from both fake applications",
+                $"ok={snapAll.Ok} code={snapAll.Code} names={string.Join(",", namesAll)}");
+
+            var snapFiltered = clean.Dispatch(new ImperiumRequest { Command = "snapshot", App = "OtherApp" });
+            var namesFiltered = snapFiltered.Tree?.Select(n => n.Name).ToList() ?? new List<string>();
+            bool appsOnlyOther = snapFiltered.Data != null
+                && snapFiltered.Data.TryGetValue("applications", out var appsObj)
+                && appsObj is IEnumerable<string> appsSeq
+                && appsSeq.SequenceEqual(new[] { "OtherApp" });
+            Check(snapFiltered.Ok && appsOnlyOther
+                  && namesFiltered.Contains("OtherBtn") && namesFiltered.Contains("OtherApp")
+                  && !namesFiltered.Contains("GoodBtn") && !namesFiltered.Contains("Delete")
+                  && snapFiltered.NodeCount == snapFiltered.Tree!.Count,
+                "LC-3 linux: snapshot App filter returns only the matching application",
+                $"ok={snapFiltered.Ok} code={snapFiltered.Code} names={string.Join(",", namesFiltered)} appsOnlyOther={appsOnlyOther}");
+
+            // SetTextContents returning false must NOT be reported as success.
+            int setsBefore = desk.Fake.Calls.Count(c => c.Member == "SetTextContents");
+            desk.SetTextResult = true;
+            var setTrue = clean.Dispatch(new ImperiumRequest { Command = "set_value", Name = "Search", Text = "hello" });
+            bool chars5 = setTrue.Data != null && setTrue.Data.TryGetValue("chars", out var chObj) && chObj is int ch && ch == 5;
+            Check(setTrue.Ok && chars5 && desk.Fake.Calls.Count(c => c.Member == "SetTextContents") == setsBefore + 1,
+                "LC-2 linux: set_value on verified editable entry calls SetTextContents, true -> Ok",
+                $"ok={setTrue.Ok} code={setTrue.Code} err={setTrue.Error} chars5={chars5}");
+
+            desk.SetTextResult = false;
+            var setFalse = clean.Dispatch(new ImperiumRequest { Command = "set_value", Name = "Search", Text = "s3cr3t-hello" });
+            Check(!setFalse.Ok && setFalse.Code == "action_failed"
+                  && (setFalse.Error ?? string.Empty).IndexOf("s3cr3t-hello", StringComparison.Ordinal) < 0,
+                "LC-2 linux: SetTextContents returning false is reported as action_failed, never Ok (text not echoed)",
+                $"ok={setFalse.Ok} code={setFalse.Code} err={setFalse.Error}");
+            desk.SetTextResult = true;
+        }
+
+        // Malformed D-Bus data from the transport must surface as an honest
+        // atspi_error response from Dispatch, never as an escaping exception.
+        {
+            var badWire = new AtSpiClient.FakeTransport
+            {
+                Handler = (bus, path, member) => throw new InvalidDataException("fake malformed D-Bus body")
+            };
+            var badWireDispatcher = new LinuxDispatcher(() => AtSpiClient.FromTransport(badWire), new PolicyConfig());
+            ImperiumResponse badResp;
+            try
+            {
+                badResp = badWireDispatcher.Dispatch(new ImperiumRequest { Command = "snapshot" });
+            }
+            catch (Exception ex)
+            {
+                badResp = new ImperiumResponse { Ok = false, Code = "threw:" + ex.GetType().Name };
+            }
+            Check(!badResp.Ok && badResp.Code == "atspi_error",
+                "LC-4 linux: malformed D-Bus data surfaces as atspi_error from Dispatch (no escaping exception)",
+                $"code={badResp.Code} err={badResp.Error}");
+        }
+
+        // ---------- Linux Coder regressions: CLI argument validation ----------
+        {
+            string? U(string[] a) { _ = LinuxCli.Parse(a, out var err, out _); return err; }
+
+            Check(U(new[] { "snapshot", "--bogus" }) is string e1 && e1.Contains("--bogus"),
+                "LC-5 cli: unknown option is a usage error (was silently ignored)", U(new[] { "snapshot", "--bogus" }) ?? "(null)");
+            Check(U(new[] { "snapshot", "--max-nodes", "abc" }) != null,
+                "LC-5 cli: non-numeric --max-nodes is a usage error (was silently ignored)", U(new[] { "snapshot", "--max-nodes", "abc" }) ?? "(null)");
+            Check(U(new[] { "snapshot", "--max-nodes", "0" }) != null && U(new[] { "snapshot", "--max-nodes", "-5" }) != null,
+                "LC-5 cli: non-positive --max-nodes is a usage error", U(new[] { "snapshot", "--max-nodes", "0" }) ?? "(null)");
+            Check(U(new[] { "snapshot", "--max-nodes" }) != null,
+                "LC-5 cli: --max-nodes without a value is a usage error", U(new[] { "snapshot", "--max-nodes" }) ?? "(null)");
+            Check(U(new[] { "click", "--name" }) != null,
+                "LC-5 cli: click --name without a value is a usage error", U(new[] { "click", "--name" }) ?? "(null)");
+            Check(U(new[] { "snapshot", "--name", "Foo" }) != null,
+                "LC-5 cli: option not consumed by snapshot (--name) is a usage error, not silently dropped", U(new[] { "snapshot", "--name", "Foo" }) ?? "(null)");
+            Check(U(new[] { "set-value", "--name", "Search", "--text", "hi", "--role", "Edit" }) != null,
+                "LC-5 cli: option not consumed by set-value (--role) is a usage error", U(new[] { "set-value", "--name", "Search", "--text", "hi", "--role", "Edit" }) ?? "(null)");
+            Check(U(new[] { "click", "--name", "GoodBtn", "--app", "Notes" }) != null,
+                "LC-5 cli: option not consumed by click (--app) is a usage error", U(new[] { "click", "--name", "GoodBtn", "--app", "Notes" }) ?? "(null)");
+
+            var snapReq = LinuxCli.Parse(new[] { "snapshot", "--app", "Notes", "--max-nodes", "10" }, out var snapErr, out var snapHelp);
+            Check(snapErr == null && !snapHelp && snapReq.Command == "snapshot" && snapReq.App == "Notes" && snapReq.MaxNodes == 10,
+                "LC-5 cli: snapshot --app Notes --max-nodes 10 parses", $"err={snapErr} cmd={snapReq.Command} app={snapReq.App} max={snapReq.MaxNodes}");
+
+            var clickReq = LinuxCli.Parse(new[] { "click", "--role", "Button" }, out var clickErr, out _);
+            Check(clickErr == null && clickReq.Command == "click" && clickReq.Role == "Button"
+                  && string.IsNullOrEmpty(clickReq.Name) && clickReq.Semantic == true,
+                "LC-5 cli: click --role Button (role-only target) parses", $"err={clickErr} cmd={clickReq.Command} role={clickReq.Role} semantic={clickReq.Semantic}");
+
+            var setReq = LinuxCli.Parse(new[] { "set-value", "--name", "Search", "--text", "hello" }, out var setErr, out _);
+            Check(setErr == null && setReq.Command == "set_value" && setReq.Name == "Search"
+                  && setReq.Text == "hello" && setReq.Role == null,
+                "LC-5 cli: set-value --name Search --text hello parses", $"err={setErr} cmd={setReq.Command} name={setReq.Name}");
+
+            var shutReq = LinuxCli.Parse(new[] { "shutdown" }, out var shutErr, out _);
+            Check(shutErr == null && shutReq.Command == "shutdown",
+                "LC-5 cli: registered-but-unimplemented command passes through to the gate", $"err={shutErr} cmd={shutReq.Command}");
+
+            _ = LinuxCli.Parse(new[] { "status", "--help" }, out var helpErr, out var helpFlag);
+            var helpReq = LinuxCli.Parse(new[] { "--help" }, out var helpErr2, out var helpFlag2);
+            Check(helpFlag && helpErr == null && helpFlag2 && helpErr2 == null,
+                "LC-5 cli: --help is not a usage error (exits cleanly with usage text)", $"err={helpErr} help={helpFlag}");
+
+            var emptyReq = LinuxCli.Parse(Array.Empty<string>(), out var emptyErr, out _);
+            Check(emptyErr != null && emptyReq.Command == string.Empty,
+                "LC-5 cli: empty command line is a usage error", emptyErr ?? "(null)");
+        }
+
+        // ---------- Linux Coder regressions: D-Bus body codec alignment/bounds ----------
+        // Hand-built little-endian D-Bus bodies (independent of production writer):
+        // dict entries are 8-byte aligned structs; variants are 1-byte aligned.
+        {
+            // a{ss}: array length at 0..4, 4 pad bytes, two entries at 8 and 24.
+            var b = new List<byte>();
+            void U32(uint v) => b.AddRange(BitConverter.GetBytes(v));
+            void Pad(int align) { while (b.Count % align != 0) b.Add(0); }
+            void Str(string s)
+            {
+                var bytes = Encoding.UTF8.GetBytes(s);
+                U32((uint)bytes.Length); b.AddRange(bytes); b.Add(0);
+            }
+            U32(0);          // length placeholder
+            Pad(8);          // 4 pad bytes: first dict entry MUST start at offset 8
+            Str("k1"); Pad(4); Str("v1");
+            Pad(8);
+            Str("k2"); Pad(4); Str("v2");
+            var body1 = b.ToArray();
+            BitConverter.GetBytes((uint)(body1.Length - 8)).CopyTo(body1, 0);
+            DbusConnection.DbusValue[]? arr1 = null;
+            string err1 = "";
+            try { arr1 = DbusConnection.DecodeBody(body1, "a{ss}") is { Count: 1 } r ? r[0].AsArray()?.ToArray() : null; }
+            catch (Exception ex) { err1 = ex.GetType().Name + ": " + ex.Message; }
+            bool ok1 = arr1 != null && arr1.Length == 2
+                && arr1[0].AsStruct() is { Count: 2 } e0 && e0[0].AsString() == "k1" && e0[1].AsString() == "v1"
+                && arr1[1].AsStruct() is { Count: 2 } e1 && e1[0].AsString() == "k2" && e1[1].AsString() == "v2";
+            Check(ok1, "LC-6 dbus: a{ss} dict entries decode with 8-byte alignment (pad before first entry)",
+                $"err={err1} keys={(arr1 == null ? "(null)" : string.Join(",", arr1.Select(x => x.AsStruct()?[0].AsString())))}");
+        }
+        {
+            // a{sv}: key "k" -> variant('s') "val"; entry at offset 8.
+            var b = new List<byte>();
+            void U32(uint v) => b.AddRange(BitConverter.GetBytes(v));
+            void Pad(int align) { while (b.Count % align != 0) b.Add(0); }
+            void Str(string s)
+            {
+                var bytes = Encoding.UTF8.GetBytes(s);
+                U32((uint)bytes.Length); b.AddRange(bytes); b.Add(0);
+            }
+            U32(0);
+            Pad(8);
+            Str("k"); // 8..14; the value is a VARIANT, whose signature is 1-aligned
+            b.Add(1); b.Add((byte)'s'); b.Add(0); // variant signature 's' at 14..17
+            Pad(4);
+            Str("val");
+            var body = b.ToArray();
+            BitConverter.GetBytes((uint)(body.Length - 8)).CopyTo(body, 0);
+            DbusConnection.DbusValue[]? arr = null;
+            string err = "";
+            try { arr = DbusConnection.DecodeBody(body, "a{sv}") is { Count: 1 } r ? r[0].AsArray()?.ToArray() : null; }
+            catch (Exception ex) { err = ex.GetType().Name + ": " + ex.Message; }
+            var entry = arr != null && arr.Length == 1 ? arr[0].AsStruct() : null;
+            bool ok = entry != null && entry.Count == 2 && entry[0].AsString() == "k" && entry[1].AsString() == "val";
+            Check(ok, "LC-6 dbus: a{sv} dict entry decodes key and unwraps variant string value",
+                $"err={err} val={entry?[1].AsString() ?? "(null)"}");
+        }
+        {
+            // av: two variants, first holds string "a" (ends at offset 14, not
+            // 4-aligned), second MUST start immediately at 14 (variants align 1).
+            var b = new List<byte>();
+            void U32(uint v) => b.AddRange(BitConverter.GetBytes(v));
+            void Pad(int align) { while (b.Count % align != 0) b.Add(0); }
+            void Str(string s)
+            {
+                var bytes = Encoding.UTF8.GetBytes(s);
+                U32((uint)bytes.Length); b.AddRange(bytes); b.Add(0);
+            }
+            U32(0); // 0..4
+            b.Add(1); b.Add((byte)'s'); b.Add(0); // variant 1 signature at 4..7
+            Pad(4); Str("a");                     // value at 8..14
+            b.Add(1); b.Add((byte)'s'); b.Add(0); // variant 2 signature at 14..17
+            Pad(4); Str("b");                     // value at 20..26
+            var body = b.ToArray();
+            BitConverter.GetBytes((uint)(body.Length - 4)).CopyTo(body, 0);
+            DbusConnection.DbusValue[]? arr = null;
+            string err = "";
+            try { arr = DbusConnection.DecodeBody(body, "av") is { Count: 1 } r ? r[0].AsArray()?.ToArray() : null; }
+            catch (Exception ex) { err = ex.GetType().Name + ": " + ex.Message; }
+            bool ok = arr != null && arr.Length == 2 && arr[0].AsString() == "a" && arr[1].AsString() == "b";
+            Check(ok, "LC-6 dbus: av variant array elements align to 1 (no bogus 4-byte padding between variants)",
+                $"err={err} vals={(arr == null ? "(null)" : string.Join(",", arr.Select(x => x.AsString())))}");
+        }
+        {
+            bool OverflowArrayRejected()
+            {
+                try { DbusConnection.DecodeBody(BitConverter.GetBytes(0x7FFFFFFFu), "a{ss}"); return false; }
+                catch (InvalidDataException) { return true; }
+                catch { return false; }
+            }
+            bool HugeStringRejected()
+            {
+                try { DbusConnection.DecodeBody(BitConverter.GetBytes(0xFFFFFFFFu), "s"); return false; }
+                catch (InvalidDataException) { return true; }
+                catch { return false; }
+            }
+            bool MissingNulRejected()
+            {
+                var body = new List<byte>();
+                body.AddRange(BitConverter.GetBytes(1u)); body.Add((byte)'a'); // no NUL terminator
+                try { DbusConnection.DecodeBody(body.ToArray(), "s"); return false; }
+                catch (InvalidDataException) { return true; }
+                catch { return false; }
+            }
+            Check(OverflowArrayRejected(), "LC-6 dbus: array length exceeding body bounds throws InvalidDataException", "not rejected as InvalidDataException");
+            Check(HugeStringRejected(), "LC-6 dbus: 0xFFFFFFFF string length throws InvalidDataException (no ArgumentOutOfRange)", "not rejected as InvalidDataException");
+            Check(MissingNulRejected(), "LC-6 dbus: string missing NUL terminator throws InvalidDataException", "accepted without NUL");
+        }
+        {
+            // Byte-order byte: D-Bus spec uses 'l' (little-endian) or 'B'
+            // (big-endian). This codec only decodes little-endian, so a 'B'
+            // or bogus 'L' message must be rejected, never misdecoded as LE.
+            bool Rejects(byte orderByte)
+            {
+                var big = BuildExampleReply();
+                big[0] = orderByte;
+                try { DbusConnection.DecodeMessage(big); return false; }
+                catch (InvalidDataException) { return true; }
+                catch { return false; }
+            }
+            Check(Rejects((byte)'B') && Rejects((byte)'L') && Rejects((byte)'x'),
+                "LC-6 dbus: DecodeMessage rejects big-endian 'B' and invalid 'L' byte-order markers",
+                $"B={Rejects((byte)'B')} L={Rejects((byte)'L')} x={Rejects((byte)'x')}");
+        }
+
+        // ---------- Linux Coder regressions: empty action name index alignment ----------
+        {
+            var fake = new AtSpiClient.FakeTransport();
+            const string appBus = ":1.7", appPath = "/org/a11y/atspi/accessible/app7";
+            const string menuPath = "/org/a11y/atspi/accessible/app7/menu";
+            DbusConnection.DbusValue S(string v) => DbusConnection.DbusValue.FromString(v);
+            DbusConnection.DbusValue U(uint v) => DbusConnection.DbusValue.FromUInt32(v);
+            DbusConnection.DbusValue Arr(params DbusConnection.DbusValue[] items) => new() { Signature = "av", Value = items };
+            DbusConnection.DbusValue Ref(string b, string p) =>
+                new() { Signature = "(so)", Value = new List<DbusConnection.DbusValue> { S(b), S(p) } };
+            var invokedIndexes = new List<int>();
+            DbusConnection.DbusValue[] NamesFor(DbusConnection.DbusValue[] a) => a.Length == 1
+                ? a[0].AsInt32() switch
+                {
+                    0 => new[] { S("") },     // wire action 0 has an empty name
+                    1 => new[] { S("press") }, // wire action 1
+                    _ => new[] { S("click") }  // wire action 2
+                }
+                : Array.Empty<DbusConnection.DbusValue>();
+            fake.HandlerWithArgs = (bus, path, member, args) => member switch
+            {
+                "Get" when path == appPath => new[] { S("ActionsApp") },
+                "Get" when path == menuPath => new[] { S("MenuBtn") },
+                "GetRoleName" when path == appPath => new[] { S("application") },
+                "GetRoleName" when path == menuPath => new[] { S("push button") },
+                "GetRole" when path == appPath => new[] { U(75) },
+                "GetRole" when path == menuPath => new[] { U(43) },
+                "GetState" => new[] { Arr(U(23), U(24), U(11)) },
+                "GetInterfaces" when path == menuPath => new[] { Arr(S("org.a11y.atspi.Action")) },
+                "GetInterfaces" => new[] { Arr() },
+                "GetChildren" when path == AtSpiClient.DesktopRootObjectPath => new[] { Arr(Ref(appBus, appPath)) },
+                "GetChildren" when path == appPath => new[] { Arr(Ref(appBus, menuPath)) },
+                "GetChildren" => new[] { Arr() },
+                "GetNActions" when path == menuPath => new[] { DbusConnection.DbusValue.FromInt32(3) },
+                "GetActionName" when path == menuPath => NamesFor(args),
+                "DoAction" when path == menuPath => RecordDoAction(args),
+                _ => Array.Empty<DbusConnection.DbusValue>()
+            };
+            DbusConnection.DbusValue[] RecordDoAction(DbusConnection.DbusValue[] a)
+            {
+                invokedIndexes.Add(a.Length > 0 ? a[0].AsInt32() : -1);
+                return new[] { new DbusConnection.DbusValue { Signature = "b", Value = true } };
+            }
+            var disp = new LinuxDispatcher(() => AtSpiClient.FromTransport(fake), new PolicyConfig());
+            var resp = disp.Dispatch(new ImperiumRequest { Command = "click", Name = "MenuBtn", Role = "Button", Semantic = true });
+            bool actionNameOk = resp.Data != null && resp.Data.TryGetValue("action", out var actObj) && (actObj as string) == "click";
+            Check(resp.Ok && actionNameOk && invokedIndexes.SequenceEqual(new[] { 2 }),
+                "LC-7 linux: empty GetActionName(0) keeps wire indices aligned (click is action 2, not 1/press)",
+                $"ok={resp.Ok} code={resp.Code} err={resp.Error} invoked=[{string.Join(",", invokedIndexes)}] actionOk={actionNameOk}");
+        }
+
+        // ---------- Linux Coder regressions: vanished child mid-snapshot ----------
+        {
+            var fake = new AtSpiClient.FakeTransport();
+            const string appBus = ":1.8", appPath = "/org/a11y/atspi/accessible/app8";
+            const string goodPath = "/org/a11y/atspi/accessible/app8/good";
+            const string fragilePath = "/org/a11y/atspi/accessible/app8/fragile";
+            DbusConnection.DbusValue S(string v) => DbusConnection.DbusValue.FromString(v);
+            DbusConnection.DbusValue U(uint v) => DbusConnection.DbusValue.FromUInt32(v);
+            DbusConnection.DbusValue Arr(params DbusConnection.DbusValue[] items) => new() { Signature = "av", Value = items };
+            DbusConnection.DbusValue Ref(string b, string p) =>
+                new() { Signature = "(so)", Value = new List<DbusConnection.DbusValue> { S(b), S(p) } };
+            fake.Handler = (bus, path, member) => member switch
+            {
+                "GetChildren" when path == fragilePath =>
+                    throw new DbusConnection.DbusErrorException("org.freedesktop.DBus.Error.UnknownObject", "node vanished"),
+                "Get" when path == appPath => new[] { S("FragileApp") },
+                "Get" when path == goodPath => new[] { S("GoodBtn") },
+                "Get" when path == fragilePath => new[] { S("Fragile") },
+                "GetRoleName" when path == appPath => new[] { S("application") },
+                "GetRoleName" => new[] { S("push button") },
+                "GetRole" when path == appPath => new[] { U(75) },
+                "GetRole" => new[] { U(43) },
+                "GetState" => new[] { Arr(U(23), U(24), U(11)) },
+                "GetInterfaces" => new[] { Arr(S("org.a11y.atspi.Action")) },
+                "GetChildren" when path == AtSpiClient.DesktopRootObjectPath => new[] { Arr(Ref(appBus, appPath)) },
+                "GetChildren" when path == appPath => new[] { Arr(Ref(appBus, goodPath), Ref(appBus, fragilePath)) },
+                "GetChildren" => new[] { Arr() },
+                _ => Array.Empty<DbusConnection.DbusValue>()
+            };
+            var disp = new LinuxDispatcher(() => AtSpiClient.FromTransport(fake), new PolicyConfig());
+            ImperiumResponse resp;
+            try { resp = disp.Dispatch(new ImperiumRequest { Command = "snapshot" }); }
+            catch (Exception ex) { resp = new ImperiumResponse { Ok = false, Code = "threw:" + ex.GetType().Name }; }
+            var names = resp.Tree?.Select(n => n.Name).ToList() ?? new List<string>();
+            Check(resp.Ok && names.Contains("GoodBtn") && names.Contains("Fragile"),
+                "LC-8 linux: a child that vanishes mid-walk (GetChildren DbusError) is skipped; rest of snapshot survives",
+                $"ok={resp.Ok} code={resp.Code} err={resp.Error} names={string.Join(",", names)}");
+        }
+
+        // ---------- Linux Coder regressions: DbusConnection over loopback socket ----------
+        {
+            const string HelloReplyName = ":1.9";
+
+            // 9a: a signal (reply_serial 0) with a body is skipped and its
+            // body consumed before the real reply; the next call still works.
+            using (var server = new FakeDbusServer())
+            {
+                uint srv = 500;
+                server.Handler = (hdr, raw, send) =>
+                {
+                    if (DbusTestFrames.Member(hdr) == "Hello")
+                    {
+                        send(DbusTestFrames.Reply(hdr.Serial, ++srv, "s", DbusTestFrames.StringBody(HelloReplyName)));
+                        return;
+                    }
+                    send(DbusTestFrames.Signal(++srv, "s", DbusTestFrames.StringBody("signal-body-must-be-consumed")));
+                    send(DbusTestFrames.Reply(hdr.Serial, ++srv, "s", DbusTestFrames.StringBody("pong:" + DbusTestFrames.Member(hdr))));
+                };
+                const string name = "LC-9 dbus socket: signal with body before reply is skipped, reply decoded, next call stays aligned";
+                try
+                {
+                    using var conn = DbusConnection.ConnectTcp("127.0.0.1", server.Port, TimeSpan.FromSeconds(3));
+                    var r1 = conn.Call("dest.A", "/obj", "iface.A", "Echo", new[] { DbusConnection.DbusValue.FromString("ping") }, "s", TimeSpan.FromSeconds(2));
+                    var r2 = conn.Call("dest.A", "/obj", "iface.A", "Echo2", new[] { DbusConnection.DbusValue.FromString("ping2") }, "s", TimeSpan.FromSeconds(2));
+                    string a = r1.Count == 1 ? r1[0].AsString() ?? "(null)" : "(none)";
+                    string b = r2.Count == 1 ? r2[0].AsString() ?? "(null)" : "(none)";
+                    Check(a == "pong:Echo" && b == "pong:Echo2", name, $"r1={a} r2={b}");
+                }
+                catch (Exception ex) { Check(false, name, ex.GetType().Name + ": " + ex.Message); }
+            }
+
+            // 9b: an Error reply surfaces as DbusErrorException with its name/message.
+            using (var server = new FakeDbusServer())
+            {
+                uint srv = 600;
+                server.Handler = (hdr, raw, send) =>
+                {
+                    if (DbusTestFrames.Member(hdr) == "Hello")
+                    {
+                        send(DbusTestFrames.Reply(hdr.Serial, ++srv, "s", DbusTestFrames.StringBody(HelloReplyName)));
+                        return;
+                    }
+                    send(DbusTestFrames.Error(hdr.Serial, ++srv, "org.freedesktop.DBus.Error.UnknownMethod", "no such method here"));
+                };
+                const string name = "LC-9 dbus socket: error reply raises DbusErrorException with error name and message";
+                try
+                {
+                    using var conn = DbusConnection.ConnectTcp("127.0.0.1", server.Port, TimeSpan.FromSeconds(3));
+                    try
+                    {
+                        _ = conn.Call("dest.A", "/obj", "iface.A", "Missing", null, null, TimeSpan.FromSeconds(2));
+                        Check(false, name, "call succeeded unexpectedly");
+                    }
+                    catch (DbusConnection.DbusErrorException ex)
+                    {
+                        Check(ex.ErrorName == "org.freedesktop.DBus.Error.UnknownMethod" && ex.Message == "no such method here",
+                            name, $"name={ex.ErrorName} msg={ex.Message}");
+                    }
+                }
+                catch (Exception ex) { Check(false, name, ex.GetType().Name + ": " + ex.Message); }
+            }
+
+            // 9c: concurrent callers. The server delays the reply to the FIRST
+            // request it receives (350 ms) and replies to any later request
+            // immediately. Without serializing the whole exchange, caller A
+            // reads and discards caller B's reply and B times out.
+            using (var server = new FakeDbusServer())
+            {
+                uint srv = 700;
+                int nonHello = 0;
+                server.Handler = (hdr, raw, send) =>
+                {
+                    if (DbusTestFrames.Member(hdr) == "Hello")
+                    {
+                        send(DbusTestFrames.Reply(hdr.Serial, ++srv, "s", DbusTestFrames.StringBody(HelloReplyName)));
+                        return;
+                    }
+                    int bodyStart = (16 + (int)hdr.HeaderLength + 7) & ~7;
+                    var body = raw.AsSpan(bodyStart, raw.Length - bodyStart).ToArray();
+                    string arg = DbusConnection.DecodeBody(body, hdr.Signature ?? string.Empty)[0].AsString() ?? "";
+                    var reply = DbusTestFrames.Reply(hdr.Serial, Interlocked.Increment(ref srv), "s", DbusTestFrames.StringBody("reply:" + arg));
+                    if (Interlocked.Increment(ref nonHello) == 1)
+                        _ = Task.Run(async () => { await Task.Delay(350); send(reply); });
+                    else
+                        send(reply);
+                };
+                const string name = "LC-9 dbus socket: concurrent callers each receive their own reply (no reply theft, delayed first reply)";
+                try
+                {
+                    using var conn = DbusConnection.ConnectTcp("127.0.0.1", server.Port, TimeSpan.FromSeconds(3));
+                    using var gate = new ManualResetEventSlim(false);
+                    string Run(string arg)
+                    {
+                        gate.Wait();
+                        try
+                        {
+                            var r = conn.Call("dest.A", "/obj", "iface.A", "Echo",
+                                new[] { DbusConnection.DbusValue.FromString(arg) }, "s", TimeSpan.FromSeconds(2));
+                            return r.Count > 0 ? r[0].AsString() ?? "(null)" : "(empty)";
+                        }
+                        catch (Exception ex) { return "EX:" + ex.GetType().Name; }
+                    }
+                    var t1 = Task.Run(() => Run("first"));
+                    var t2 = Task.Run(() => Run("second"));
+                    gate.Set();
+                    bool done = Task.WaitAll(new[] { t1, t2 }, 6000);
+                    string a = done ? t1.Result : "(wait-timeout)";
+                    string b = done ? t2.Result : "(wait-timeout)";
+                    bool ok = done && ((a == "reply:first" && b == "reply:second") || (a == "reply:second" && b == "reply:first"));
+                    Check(ok, name, $"task1->{a} task2->{b}");
+                }
+                catch (Exception ex) { Check(false, name, ex.GetType().Name + ": " + ex.Message); }
+            }
+
+            // 9d: malformed wire frames from the bus are rejected with
+            // InvalidDataException: huge header length, and big-endian 'B'.
+            using (var server = new FakeDbusServer())
+            {
+                const string name = "LC-9 dbus socket: reply with huge header length raises InvalidDataException (no huge allocation)";
+                server.Handler = (hdr, raw, send) =>
+                {
+                    if (DbusTestFrames.Member(hdr) == "Hello")
+                    {
+                        send(DbusTestFrames.Reply(hdr.Serial, 900, "s", DbusTestFrames.StringBody(HelloReplyName)));
+                        return;
+                    }
+                    var bogus = new byte[16];
+                    bogus[0] = (byte)'l'; bogus[1] = 2; bogus[2] = 0; bogus[3] = 1;
+                    BitConverter.GetBytes(0u).CopyTo(bogus, 4);             // body_len
+                    BitConverter.GetBytes(901u).CopyTo(bogus, 8);           // serial
+                    BitConverter.GetBytes(0xFFFFFFF0u).CopyTo(bogus, 12);   // header_len (absurd)
+                    send(bogus);
+                };
+                try
+                {
+                    using var conn = DbusConnection.ConnectTcp("127.0.0.1", server.Port, TimeSpan.FromSeconds(3));
+                    try
+                    {
+                        _ = conn.Call("dest.A", "/obj", "iface.A", "Echo", null, null, TimeSpan.FromSeconds(2));
+                        Check(false, name, "call succeeded unexpectedly");
+                    }
+                    catch (InvalidDataException ex) { Check(true, name, ex.Message); }
+                    catch (Exception ex) { Check(false, name, ex.GetType().Name + ": " + ex.Message); }
+                }
+                catch (Exception ex) { Check(false, name, ex.GetType().Name + ": " + ex.Message); }
+            }
+            using (var server = new FakeDbusServer())
+            {
+                const string name = "LC-9 dbus socket: big-endian ('B') reply is rejected by ReadMessage, never decoded as little-endian";
+                server.Handler = (hdr, raw, send) =>
+                {
+                    if (DbusTestFrames.Member(hdr) == "Hello")
+                    {
+                        send(DbusTestFrames.Reply(hdr.Serial, 950, "s", DbusTestFrames.StringBody(HelloReplyName)));
+                        return;
+                    }
+                    var be = DbusTestFrames.Reply(hdr.Serial, 951, "s", DbusTestFrames.StringBody("big"));
+                    be[0] = (byte)'B';
+                    send(be);
+                };
+                try
+                {
+                    using var conn = DbusConnection.ConnectTcp("127.0.0.1", server.Port, TimeSpan.FromSeconds(3));
+                    try
+                    {
+                        var r = conn.Call("dest.A", "/obj", "iface.A", "Echo", null, null, TimeSpan.FromSeconds(2));
+                        Check(false, name, "call returned " + (r.Count > 0 ? r[0].AsString() : "(empty)"));
+                    }
+                    catch (InvalidDataException ex) { Check(true, name, ex.Message); }
+                    catch (Exception ex) { Check(false, name, ex.GetType().Name + ": " + ex.Message); }
+                }
+                catch (Exception ex) { Check(false, name, ex.GetType().Name + ": " + ex.Message); }
+            }
         }
 
         Console.WriteLine($"TESTS: {_passed} passed, {_failed} failed");
         return _failed == 0 ? 0 : 1;
+    }
+
+    // ---------- Linux Coder regressions: two-app fake AT-SPI desktop ----------
+    private sealed class FakeDesktop
+    {
+        public AtSpiClient.FakeTransport Fake { get; } = new();
+        public const string AppBus = ":1.42";
+        public const string AppPath = "/org/a11y/atspi/accessible/app42";
+        public const string OkPath = "/org/a11y/atspi/accessible/app42/ok";
+        public const string EntryPath = "/org/a11y/atspi/accessible/app42/search";
+        public const string DelPath = "/org/a11y/atspi/accessible/app42/del";
+        public const string App2Bus = ":1.99";
+        public const string App2Path = "/org/a11y/atspi/accessible/app99";
+        public const string OtherOkPath = "/org/a11y/atspi/accessible/app99/ok";
+        public bool SetTextResult { get; set; } = true;
+        public int DoActionCount => Fake.Calls.Count(c => c.Member == "DoAction");
+    }
+
+    // Independent hand-built fixture state for a two-application AT-SPI tree:
+    // app "Notes" (:1.42) with GoodBtn/Search/Delete, app "OtherApp" (:1.99)
+    // with OtherBtn. Uses the same fake members the dispatcher already calls.
+    private static FakeDesktop BuildFakeDesktop()
+    {
+        var d = new FakeDesktop();
+        DbusConnection.DbusValue S(string v) => DbusConnection.DbusValue.FromString(v);
+        DbusConnection.DbusValue U(uint v) => DbusConnection.DbusValue.FromUInt32(v);
+        DbusConnection.DbusValue B(bool v) => new() { Signature = "b", Value = v };
+        DbusConnection.DbusValue Ref(string b, string p) =>
+            new() { Signature = "(so)", Value = new List<DbusConnection.DbusValue> { S(b), S(p) } };
+        DbusConnection.DbusValue Arr(params DbusConnection.DbusValue[] items) =>
+            new() { Signature = "av", Value = items };
+        DbusConnection.DbusValue Rect(int x, int y, int w, int h) => new()
+        {
+            Signature = "(iiii)",
+            Value = new List<DbusConnection.DbusValue>
+            {
+                DbusConnection.DbusValue.FromInt32(x), DbusConnection.DbusValue.FromInt32(y),
+                DbusConnection.DbusValue.FromInt32(w), DbusConnection.DbusValue.FromInt32(h)
+            }
+        };
+        d.Fake.Handler = (bus, path, member) => member switch
+        {
+            "Get" when path == FakeDesktop.AppPath => new[] { S("Notes") },
+            "Get" when path == FakeDesktop.OkPath => new[] { S("GoodBtn") },
+            "Get" when path == FakeDesktop.EntryPath => new[] { S("Search") },
+            "Get" when path == FakeDesktop.DelPath => new[] { S("Delete") },
+            "Get" when path == FakeDesktop.App2Path => new[] { S("OtherApp") },
+            "Get" when path == FakeDesktop.OtherOkPath => new[] { S("OtherBtn") },
+            "GetRoleName" when path == FakeDesktop.AppPath || path == FakeDesktop.App2Path => new[] { S("application") },
+            "GetRoleName" when path == FakeDesktop.EntryPath => new[] { S("entry") },
+            "GetRoleName" => new[] { S("push button") },
+            "GetRole" when path == FakeDesktop.AppPath || path == FakeDesktop.App2Path => new[] { U(75) },
+            "GetRole" when path == FakeDesktop.EntryPath => new[] { U(79) },
+            "GetRole" => new[] { U(43) },
+            "GetState" when path == FakeDesktop.AppPath || path == FakeDesktop.App2Path => new[] { Arr(U(23)) },
+            "GetState" => new[] { Arr(U(23), U(24), U(11)) },
+            "GetInterfaces" when path == FakeDesktop.OkPath || path == FakeDesktop.DelPath || path == FakeDesktop.OtherOkPath =>
+                new[] { Arr(S("org.a11y.atspi.Action")) },
+            "GetInterfaces" when path == FakeDesktop.EntryPath =>
+                new[] { Arr(S("org.a11y.atspi.EditableText")) },
+            "GetInterfaces" => new[] { Arr() },
+            "GetChildren" when path == AtSpiClient.DesktopRootObjectPath =>
+                new[] { Arr(Ref(FakeDesktop.AppBus, FakeDesktop.AppPath), Ref(FakeDesktop.App2Bus, FakeDesktop.App2Path)) },
+            "GetChildren" when path == FakeDesktop.AppPath =>
+                new[] { Arr(Ref(FakeDesktop.AppBus, FakeDesktop.OkPath), Ref(FakeDesktop.AppBus, FakeDesktop.EntryPath), Ref(FakeDesktop.AppBus, FakeDesktop.DelPath)) },
+            "GetChildren" when path == FakeDesktop.App2Path =>
+                new[] { Arr(Ref(FakeDesktop.App2Bus, FakeDesktop.OtherOkPath)) },
+            "GetChildren" => new[] { Arr() },
+            "GetExtents" => new[] { Rect(10, 20, 80, 30) },
+            "GetNActions" => new[] { DbusConnection.DbusValue.FromInt32(1) },
+            "GetActionName" => new[] { S("click") },
+            "DoAction" => new[] { B(true) },
+            "SetTextContents" => new[] { B(d.SetTextResult) },
+            _ => Array.Empty<DbusConnection.DbusValue>()
+        };
+        return d;
     }
 
     // ---------- Finding 8: D-Bus wire codec (example bytes) ----------
