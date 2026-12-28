@@ -156,6 +156,24 @@ Post-fix measurements with the scoped recipe on daemon pid 7172 (fresh `dist` bu
   subtree (or fresh full window on scope miss) immediately before dispatch and requires one unique
   actionable match. Step 10 has no scope; a scoped call is 0 input on failure (`in_flight_state none`).
 
+#### Final Executor confirmation retest on 37146d6 (scoped recipe)
+
+- Paint: **PASS** — outer wall 1,229 ms, cli_wall_ms 1,007, daemon 379.87 ms, 10/10, drag pixels
+  7097/9270/1984/2384, screenshot confirms house.
+- Brave: **9/11, step 7 fixed** — outer wall 4,288 ms, cli_wall_ms 4,030, daemon 3,255.67 ms;
+  `last_verified_step=9`, `in_flight_state=none`, code `target_not_found` at step 10 after the bounded
+  ~0.86 s retry (Threads daily-limit wall still present, step 11 not reached). Steps: 1 focus 7.32 ms;
+  2 Spotify tab 227.48 (resolve 220.63, scoped=true); 3 Mars tab 148.21 (resolve 140.49, scoped=true);
+  4 type Mars 247.51 (resolve 211.96, dispatch 34.67, scoped=true); 5 Enter 1.04; 6 wait_for 1,165.06
+  (5 polls, 2 events, scoped=true); 7 Threads tab **364.42 (resolve 357.89, scoped=true) PASS**;
+  8 Instagram tab 49.86 scoped=true; 9 Threads tab 153.67 scoped=true; 10 Search link 858.74
+  (resolve 168.55 + 800 ms retry, 15 polls) -> target_not_found. Ledger sum 3,223.32 vs daemon 3,255.67
+  = 32.35 ms batch overhead; no hidden gap. Steps 1–9 = 2,365.07 ms (varies with Wikipedia reload wait:
+  step 6 was 1,165 ms this run vs 697–1,051 ms in other runs).
+- Daemon WS after Executor's runs: 167.1 MB current / 201.0 MB peak (126.1/134.2 before Brave) on the
+  long-lived daemon — still over the 100 MiB budget; scoped snapshots reduced the growth vs unscoped
+  220/240 MB but a memory follow-up is still required.
+
 #### Executor confirmation retest on 1562c9b (scoped recipe applied after this)
 
 - Paint: **PASS** — cli_wall_ms 1,018, daemon 425.48 ms, 10/10, screenshot confirms house.
@@ -229,9 +247,12 @@ Post-fix measurements with the scoped recipe on daemon pid 7172 (fresh `dist` bu
 ## Handoff state
 
 - Branch `work/windows-executor-fixes`: e51c7e0 (fast runner), 34f8b6f (tests/recipes/docs + type focus
-  retry), plus the follow-up wake/memory instrumentation commit. No merge, no push.
-- Executor retest at 34f8b6f returned: Paint PASS, Brave slow 9/11 (same Threads daily-limit block);
-  root cause fixed after that retest (see above), post-fix numbers were measured by Windows Coder.
+  retry), 1562c9b (cached wake/no handler churn/wake_ms/token release/GC trim), 37146d6 (scoped Brave
+  recipe + bounded target retry + scope depth). No merge, no push.
+- Executor retests (all three rounds) returned: Paint PASS every time (cli_wall 1,007–1,020 ms, daemon
+  379.87–425.48 ms, 10/10); Brave steps 1–9 verified in 2.0–2.4 s daemon once the UIA handler stalls and
+  step-7 transient miss were fixed, always stopping fail-closed at step 10 because Threads shows its own
+  daily-limit wall (Search link absent); Threads-search click/submit itself remains unverified live today.
 - Quality Checker review at e4f0305b returned `Billing or credits exhausted: HTTP 402 ... included
   Hermes usage for today is used up` — no QC review was produced; QC remains pending/blocked on billing.
 - Live desktop state after the last Brave run: Brave maximized, active tab Threads showing the daily-limit
