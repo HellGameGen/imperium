@@ -148,6 +148,122 @@ internal sealed class UiaEngine
         return (cache, Math.Round(sw.Elapsed.TotalMilliseconds, 2), usedSubtree, fellBack);
     }
 
+    /// <summary>Fresh CacheRequest snapshot SCOPED to an optional ancestor
+    /// subtree (Round 4 design correction): the one cross-process
+    /// GetUpdatedCache is issued on the scope element (not the whole window)
+    /// and the local walk only descends inside it. When the scope selector is
+    /// absent/ambiguous the walk falls back to the full window (still fresh,
+    /// never stale; target matching must still be unique). The frame token is
+    /// registered in the bounded token cache so Resolve(id, token) works.</summary>
+    public (WindowCache Cache, bool Scoped) SnapshotScoped(
+        long hwndLong,
+        string? scopeRole,
+        string? scopeName,
+        string? scopeAutomationId,
+        int maxNodes = 3000,
+        int maxDepth = 24,
+        int timeoutMs = 2500)
+    {
+        var winBounds = WindowManager.GetWindowBounds(new nint(hwndLong));
+        AutomationElement? root = AutomationElement.FromHandle(new nint(hwndLong));
+        AutomationElement? scopeRoot = root;
+        bool scoped = false;
+        bool hasScope = !string.IsNullOrWhiteSpace(scopeRole) || !string.IsNullOrWhiteSpace(scopeName) || !string.IsNullOrWhiteSpace(scopeAutomationId);
+        if (root != null && hasScope)
+        {
+            try
+            {
+                var walker = TreeWalker.ControlViewWalker;
+                var stack = new Stack<(AutomationElement El, int Depth)>(64);
+                stack.Push((root, 0));
+                int visited = 0;
+                var found = new List<AutomationElement>(2);
+                while (stack.Count > 0 && visited < 350 && found.Count < 2)
+                {
+                    var (el, depth) = stack.Pop();
+                    visited++;
+                    string role = "", name = "", aid = "";
+                    try
+                    {
+                        var cur = el.Current;
+                        role = cur.ControlType?.ProgrammaticName?.Replace("ControlType.", "") ?? string.Empty;
+                        name = (cur.Name ?? string.Empty).Trim();
+                        aid = (cur.AutomationId ?? string.Empty).Trim();
+                    }
+                    catch { continue; }
+                    bool match = (string.IsNullOrWhiteSpace(scopeRole) || string.Equals(role, scopeRole.Trim(), StringComparison.OrdinalIgnoreCase))
+                        && (string.IsNullOrWhiteSpace(scopeAutomationId) || string.Equals(aid, scopeAutomationId.Trim(), StringComparison.OrdinalIgnoreCase))
+                        && (string.IsNullOrWhiteSpace(scopeName) || FastSelectorPolicy.Normalize(name).Contains(scopeName.Trim(), StringComparison.OrdinalIgnoreCase));
+                    if (match)
+                    {
+                        found.Add(el);
+                        if (found.Count >= 2) break;
+                    }
+                    if (depth < 6)
+                    {
+                        try
+                        {
+                            var children = new List<AutomationElement>(16);
+                            var ch = walker.GetFirstChild(el);
+                            while (ch != null && children.Count < 80)
+                            {
+                                children.Add(ch);
+                                ch = walker.GetNextSibling(ch);
+                            }
+                            for (int i = children.Count - 1; i >= 0; i--)
+                                stack.Push((children[i], depth + 1));
+                        }
+                        catch { }
+                    }
+                }
+                if (found.Count == 1)
+                {
+                    scopeRoot = found[0];
+                    scoped = true;
+                }
+            }
+            catch { scoped = false; scopeRoot = root; }
+        }
+
+        var nodes = new List<UiNode>(Math.Min(maxNodes, 128));
+        var byId = new Dictionary<int, CachedEntry>(Math.Min(maxNodes, 128));
+        bool complete = false;
+        if (scopeRoot != null)
+        {
+            try
+            {
+                (nodes, byId, complete) = BuildViaSubtree(scopeRoot, hwndLong, string.Empty, maxNodes, maxDepth, timeoutMs);
+            }
+            catch
+            {
+                nodes = new List<UiNode>();
+                byId = new Dictionary<int, CachedEntry>();
+                complete = false;
+            }
+        }
+
+        var token = $"f{Environment.TickCount64:x}-{Guid.NewGuid().ToString("N")[..6]}";
+        var cache = new WindowCache
+        {
+            Hwnd = hwndLong,
+            FrameToken = token,
+            CreatedUtc = DateTime.UtcNow,
+            Nodes = nodes,
+            ById = byId,
+            WindowBounds = winBounds,
+            Complete = complete
+        };
+        // Scoped frames are token-addressable only; they do not overwrite the
+        // window-level name cache `_caches`.
+        lock (_tokenLock)
+        {
+            _tokenCaches[token] = cache;
+            _tokenOrder.Enqueue(token);
+            TrimTokenCacheLocked(DateTime.UtcNow);
+        }
+        return (cache, scoped);
+    }
+
     private (WindowCache Cache, bool UsedSubtree, bool FellBackToWalker) SnapshotCore(
         long hwndLong,
         string? query,

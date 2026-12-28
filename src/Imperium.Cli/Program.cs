@@ -56,6 +56,7 @@ internal static class Program
                     case "--steps": breq.Steps = JsonSerializer.Deserialize<List<ImperiumRequest>>(NextA(), ImperiumDefaults.JsonOptions); break;
                     case "--hwnd": breq.Hwnd = long.TryParse(NextA(), out var bh) ? bh : null; break;
                     case "--app": breq.App = NextA(); break;
+                    case "--fast": breq.Fast = true; break;
                     case "--timing": breq.ShowTiming = true; break;
                 }
             }

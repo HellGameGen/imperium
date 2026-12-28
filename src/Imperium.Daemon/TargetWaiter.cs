@@ -28,13 +28,15 @@ internal sealed class TargetWaiter
 
     public static int ClampExpectTimeoutMs(int? value) => Math.Clamp(value ?? DefaultExpectTimeoutMs, 0, MaxWaitMs);
 
-    /// <summary>An expect needs at least one node criterion (gone alone matches everything).</summary>
+    /// <summary>An expect needs at least one node criterion (gone alone matches everything);
+    /// a window-title criterion (title_contains) alone is also valid.</summary>
     public static bool HasCriteria(ExpectSpec? expect) =>
         expect != null
         && (!string.IsNullOrEmpty(expect.Name)
             || !string.IsNullOrEmpty(expect.Role)
             || !string.IsNullOrEmpty(expect.AutomationId)
-            || !string.IsNullOrEmpty(expect.ValueContains));
+            || !string.IsNullOrEmpty(expect.ValueContains)
+            || !string.IsNullOrWhiteSpace(expect.WindowTitleContains));
 
     /// <summary>Actionable for click/type/set_value: enabled with a non-empty rectangle.</summary>
     public static bool IsActionable(UiNode node) =>
@@ -153,6 +155,12 @@ internal sealed class TargetWaiter
     /// <summary>One check before acting, so callers can tell "became true" from "was already true".</summary>
     public bool IsAlreadyMet(long hwnd, ExpectSpec expect)
     {
+        if (FastWaitPolicy.HasTitleCriteria(expect))
+        {
+            bool titleOk = FastWaitPolicy.TitleSatisfied(WindowManager.GetWindowTitle(hwnd), expect);
+            if (!titleOk) return false;
+            if (!FastWaitPolicy.HasNodeCriteria(expect)) return true;
+        }
         var (cache, _, _) = _uia.Snapshot(hwnd, maxNodes: SnapshotMaxNodes, maxDepth: 24, timeoutMs: 2000, forceRefresh: true);
         return IsConclusive(cache.Complete, expect) && ExpectSatisfied(cache.Nodes, expect);
     }
@@ -182,6 +190,17 @@ internal sealed class TargetWaiter
         while (true)
         {
             ct.ThrowIfCancellationRequested();
+            // Title predicate is checked from the OS window title first:
+            // title-only waits never scan UIA at all.
+            if (FastWaitPolicy.HasTitleCriteria(expect)
+                && !FastWaitPolicy.TitleSatisfied(WindowManager.GetWindowTitle(hwnd), expect))
+            {
+                if (sw.ElapsedMilliseconds >= clamped) return false;
+                Thread.Sleep(PollIntervalMs);
+                continue;
+            }
+            if (FastWaitPolicy.HasTitleCriteria(expect) && !FastWaitPolicy.HasNodeCriteria(expect))
+                return true;
             var (cache, _, _) = _uia.Snapshot(hwnd, maxNodes: 3000, maxDepth: 24, timeoutMs: 2500, forceRefresh: true);
             if (expect.Gone == true && !NativeMethods.IsWindow(new nint(hwnd)))
                 return true;
@@ -200,11 +219,20 @@ internal sealed class TargetWaiter
     /// </summary>
     public bool WaitForExpect(long hwnd, ExpectSpec expect, CancellationToken ct)
     {
+        if (FastWaitPolicy.HasTitleCriteria(expect) && !FastWaitPolicy.HasNodeCriteria(expect))
+            return WaitForExpectWide(hwnd, expect, ClampExpectTimeoutMs(expect.TimeoutMs), ct);
         int timeoutMs = ClampExpectTimeoutMs(expect.TimeoutMs);
         var sw = Stopwatch.StartNew();
         while (true)
         {
             ct.ThrowIfCancellationRequested();
+            if (FastWaitPolicy.HasTitleCriteria(expect)
+                && !FastWaitPolicy.TitleSatisfied(WindowManager.GetWindowTitle(hwnd), expect))
+            {
+                if (sw.ElapsedMilliseconds >= timeoutMs) return false;
+                Thread.Sleep(PollIntervalMs);
+                continue;
+            }
             var (cache, _, _) = _uia.Snapshot(hwnd, maxNodes: SnapshotMaxNodes, maxDepth: 24, timeoutMs: 2000, forceRefresh: true);
             if (expect.Gone == true && !NativeMethods.IsWindow(new nint(hwnd)))
                 return true;

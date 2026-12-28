@@ -63,6 +63,21 @@ internal static class WindowManager
         return list;
     }
 
+    /// <summary>Cheap OS window title read (GetWindowText, no UIA scan) used
+    /// as the title predicate in fast waits. Null when the hwnd is gone.</summary>
+    public static string? GetWindowTitle(long hwndLong)
+    {
+        var hwnd = new nint(hwndLong);
+        if (hwndLong == 0 || !NativeMethods.IsWindow(hwnd)) return null;
+        var sb = new StringBuilder(512);
+        try
+        {
+            NativeMethods.GetWindowText(hwnd, sb, sb.Capacity);
+            return sb.ToString();
+        }
+        catch { return null; }
+    }
+
     public static WindowInfo? GetWindowInfo(long hwndLong)
     {
         var hwnd = new nint(hwndLong);

@@ -4,7 +4,7 @@ using Imperium.Core;
 
 namespace Imperium.Daemon;
 
-internal sealed class CommandDispatcher
+internal sealed partial class CommandDispatcher
 {
     private readonly FastCapture _capture;
     private readonly UiaEngine _uia;
@@ -267,6 +267,8 @@ internal sealed class CommandDispatcher
             // focused element bound into the approval fingerprint below and
             // stamped for ExecuteCore's pre-input re-check.
             StampApprovalFocusIdentity(req);
+            if (req.Fast == true)
+                req.FastPlanHash = FastPlanHash.Compute(req, ResolveWindow(req.Hwnd, req.App));
             var (targetHwnd, fingerprint) = CaptureTargetIdentity(req, includeFocus: true);
             // Capture per-step baseline risk NOW (finding 5/9), bound to
             // step identities (finding 8): at approved execution the batch
@@ -277,7 +279,10 @@ internal sealed class CommandDispatcher
                     targetHwnd, fingerprint, now, out var created, out var blocking))
             {
                 if (created != null)
+                {
                     created.BatchStepBaselines = baselines;
+                    if (req.Fast == true) created.Request.FastPlanHash = req.FastPlanHash;
+                }
                 var detail = RiskClassifier.BuildConfirmDetail(req, verdict.Summary);
                 ShowPendingOverlay(created!, detail);
                 return Done(new ImperiumResponse
@@ -513,6 +518,20 @@ internal sealed class CommandDispatcher
                             ["requires"] = reVerdict.Level == RiskLevel.Block ? "never_for_agent" : "physical_confirmation"
                         }
                     }, executeMs: RoundMs(MsSince(sw) - executeStartMs));
+            }
+            // Fast-sequence batch (Round 4, design-corrected): one batch call
+            // whose steps compile selectors once and resolve each FRESH just
+            // before dispatch (never pre-bound across steps), wait on state
+            // predicates woken by UIA events / ~50 ms poll fallback, verify
+            // canvas geometry+pixels before/after drags, bind approval to the
+            // exact action list + window/rect/DPI hash, and report spans /
+            // last-verified step / in-flight-unknown on failure. Same gate and
+            // destination-proof checks as every other path (it calls the same
+            // GateStepAtExecution + ExecuteCore).
+            if ((cmd is "batch" or "run") && req.Fast == true && req.Steps is { Count: > 0 })
+            {
+                return Done(RunFastBatch(req),
+                    executeMs: RoundMs(MsSince(sw) - executeStartMs));
             }
             // In-daemon batch fast path (recipes/next-task-batch.md): a
             // batch whose FIRST step is 'find' runs entirely under
@@ -1697,7 +1716,10 @@ internal sealed class CommandDispatcher
         var baselines = step.InternalBatchBaselinesByIdentity;
         if (baselines != null && baselines.Count > 0)
         {
-            var identity = RiskClassifier.StepIdentity(step);
+            // Fast-batch fresh resolution stamps an id/frame token, but the
+            // approved baseline was captured under the ORIGINAL selector
+            // identity; use that override when present (never for wire input).
+            var identity = step.InternalBaselineIdentity ?? RiskClassifier.StepIdentity(step);
             if (baselines.TryGetValue(identity, out var approvedName))
             {
                 var approvedLevel = ParseLevel(approvedName);
@@ -1969,6 +1991,12 @@ internal sealed class CommandDispatcher
     // batch steps, propagating hwnd/frame_token like ExecuteCore does.
     private void EnrichResolvedTargets(ImperiumRequest req, long? inheritedHwnd, string? inheritedFrameToken)
     {
+        // Fast batch with the panel OFF: steps resolve fresh right before
+        // their own dispatch; pre-enriching every step here would scan the UI
+        // per step for a classification that is downgraded to safe anyway.
+        // With the panel ON, keep the full pre-classification so the pending
+        // detail and per-step baselines reflect resolved labels.
+        if (req.Fast == true && !_policy.Policy.RequireConfirmation) return;
         var cmd = (req.Command ?? string.Empty).Trim().ToLowerInvariant();
         long? hwnd = req.Hwnd ?? inheritedHwnd;
         string? frameToken = req.FrameToken ?? inheritedFrameToken;
@@ -2443,6 +2471,12 @@ internal sealed class CommandDispatcher
                         fp += $";elem={entry.Node.Name}|{entry.Node.Role}|{entry.Node.AutomationId}";
                 }
             }
+            // Fast batch approval binding: hash of the exact action list plus
+            // the bound canvas window hwnd/process/rect/DPI. Recomputed fresh
+            // here at creation and again before approved execution; any change
+            // (step list, selector, coord, window rect, DPI) voids approval.
+            if (req.Fast == true)
+                fp = (fp ?? "no-window") + ";fastplan=" + FastPlanHash.Compute(req, win);
             // B5: focus-dependent writes bind the exact focused element into
             // the approval fingerprint, so a focus move during the pending
             // cancels approval (target_changed) instead of redirecting text.
@@ -2705,6 +2739,8 @@ internal sealed class CommandDispatcher
         var cmd = (req.Command ?? string.Empty).Trim().ToLowerInvariant();
         if (_policy.IsStopped && StateChangingCommands.Contains(cmd))
             return Error("stopped", "Imperium is stopped by the kill-switch; approved pending tidak dijalankan.");
+        if ((cmd is "batch" or "run") && req.Fast == true && req.Steps is { Count: > 0 })
+            return RunFastBatch(req);
         return ExecuteCore(req, cmd);
     }
 
@@ -2993,6 +3029,13 @@ internal sealed class CommandDispatcher
 
         UiaEngine.WindowCache Snap(long hwnd)
         {
+            // Round 4 design correction: when the step carries a scope/ancestor
+            // selector, the subtree CacheRequest walk is scoped to that
+            // ancestor instead of the whole window.
+            if (!string.IsNullOrWhiteSpace(step.ScopeRole) || !string.IsNullOrWhiteSpace(step.ScopeName)
+                || !string.IsNullOrWhiteSpace(step.ScopeAutomationId))
+                return _uia.SnapshotScoped(hwnd, step.ScopeRole, step.ScopeName, step.ScopeAutomationId,
+                    maxNodes: 3000, maxDepth: 24, timeoutMs: 2500).Cache;
             var (c, _, _) = _uia.Snapshot(hwnd, maxNodes: 3000, maxDepth: 24, timeoutMs: 2500, forceRefresh: true);
             return c;
         }
@@ -3040,7 +3083,7 @@ internal sealed class CommandDispatcher
                 var pollSw = Stopwatch.StartNew();
                 while (pollSw.ElapsedMilliseconds < 2500)
                 {
-                    Thread.Sleep(150);
+                    Thread.Sleep(25);
                     if (_policy.IsStopped)
                         return Error("stopped", "Imperium is stopped by the kill-switch; search halted.");
                     cache = Snap(win.Hwnd);
@@ -3057,7 +3100,7 @@ internal sealed class CommandDispatcher
             // Page may still be rendering (launch/find just returned): poll
             // briefly for either the input or an opener to appear.
             if (resolveSw.ElapsedMilliseconds >= 1200) break;
-            Thread.Sleep(150);
+            Thread.Sleep(25);
         }
         if (input == null)
             return Error("search_box_not_found", "No search input and no search opener button on this page.");
@@ -3455,6 +3498,7 @@ internal sealed class CommandDispatcher
             ValueContains = raw.ValueContains,
             PickLast = raw.PickLast,
             ShowTiming = raw.ShowTiming ?? parent.ShowTiming,
+            ScopeRole = raw.ScopeRole, ScopeName = raw.ScopeName, ScopeAutomationId = raw.ScopeAutomationId,
             ApprovedFocusIdentity = raw.ApprovedFocusIdentity,
             WaitTargetMs = raw.WaitTargetMs, Steps = raw.Steps, StopOnError = raw.StopOnError,
             Reason = raw.Reason, Mode = raw.Mode, Enabled = raw.Enabled, Animate = raw.Animate,

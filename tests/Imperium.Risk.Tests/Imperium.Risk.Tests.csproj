@@ -18,6 +18,7 @@
     <Compile Include="..\..\src\Imperium.Core\FocusProofPolicy.cs" Link="Core\FocusProofPolicy.cs" />
     <Compile Include="..\..\src\Imperium.Core\TargetWaiterRules.cs" Link="Core\TargetWaiterRules.cs" />
     <Compile Include="..\..\src\Imperium.Core\AttachEvidence.cs" Link="Core\AttachEvidence.cs" />
+    <Compile Include="..\..\src\Imperium.Core\FastSequencePolicy.cs" Link="Core\FastSequencePolicy.cs" />
     <Compile Include="..\..\src\Imperium.Core\CompactView.cs" Link="Core\CompactView.cs" />
     <Compile Include="..\..\src\Imperium.Core\DaemonRequestGuard.cs" Link="Core\DaemonRequestGuard.cs" />
     <Compile Include="..\..\src\Imperium.Core\PendingConfirmation.cs" Link="Core\PendingConfirmation.cs" />

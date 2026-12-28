@@ -20,6 +20,8 @@
        exercise the real dispatcher / wire guard, not a re-implementation. -->
   <ItemGroup>
     <Compile Include="..\..\src\Imperium.Daemon\CommandDispatcher.cs" Link="Daemon\CommandDispatcher.cs" />
+    <Compile Include="..\..\src\Imperium.Daemon\CommandDispatcher.FastSequence.cs" Link="Daemon\CommandDispatcher.FastSequence.cs" />
+    <Compile Include="..\..\src\Imperium.Daemon\FastSequenceRunner.cs" Link="Daemon\FastSequenceRunner.cs" />
     <Compile Include="..\..\src\Imperium.Daemon\ConfirmHook.cs" Link="Daemon\ConfirmHook.cs" />
     <Compile Include="..\..\src\Imperium.Daemon\FastCapture.cs" Link="Daemon\FastCapture.cs" />
     <Compile Include="..\..\src\Imperium.Daemon\FastIntentRunner.cs" Link="Daemon\FastIntentRunner.cs" />

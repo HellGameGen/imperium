@@ -289,6 +289,19 @@ public sealed class ImperiumRequest
     public bool? Compact { get; set; }
     public bool? DiffAfter { get; set; }
     public bool? ShowTiming { get; set; }
+    // Fast-sequence batch mode (Round 4): on the parent batch/run request,
+    // `fast: true` selects the selector-fresh, event-woken, canvas-guarded
+    // runner. It is NOT a safety bypass: the batch and every step still pass
+    // the same classifiers/gates/destination-proof checks; the fast runner
+    // resolves compiled selectors fresh right before each dispatch (nothing
+    // pre-bound across steps), waits on state predicates with a ~50 ms poll
+    // fallback, verifies canvas geometry + pixels before/after drags, and
+    // binds approval to a hash of the exact action list + window/rect/DPI.
+    public bool? Fast { get; set; }
+    // Optional ancestor/scope selector for a step's fresh scoped snapshot.
+    public string? ScopeRole { get; set; }
+    public string? ScopeName { get; set; }
+    public string? ScopeAutomationId { get; set; }
     public string? Source { get; set; } // for policy/voice
     public List<OverlayItem>? Items { get; set; }
     public List<ImperiumRequest>? Steps { get; set; }
@@ -312,6 +325,14 @@ public sealed class ImperiumRequest
     // re-checks this exact runtime-id expectation instead.
     [JsonIgnore] public bool InternalFocusVerified { get; set; }
     [JsonIgnore] public string? InternalExpectedFocusRuntimeId { get; set; }
+    // Fast-batch approval binding: SHA-256 of the exact action list + bound
+    // canvas window hwnd/process/rect/DPI stamped at pending creation and
+    // re-verified before approved execution. Any change voids the approval.
+    [JsonIgnore] public string? FastPlanHash { get; set; }
+    // Fast-batch per-step baseline identity override: the pre-dispatch fresh
+    // resolution stamps an element id/frame token, but the approved baseline
+    // is keyed by the ORIGINAL selector identity. Never deserialized.
+    [JsonIgnore] public string? InternalBaselineIdentity { get; set; }
     // Daemon-internal per-step baseline risk levels (step identity -> named
     // level) captured when a batch pending was created, injected onto the
     // stored clone at approved execution so the per-step gate only halts
@@ -391,6 +412,15 @@ public sealed class ExpectSpec
     public string? ValueContains { get; set; }
     public bool? Gone { get; set; }
     public int? TimeoutMs { get; set; }
+    /// <summary>Optional window-title predicate (substring; with Gone=true the
+    /// title must not contain it). Satisfied from the OS window title, so a
+    /// UIA event OR the title change can wake a fast wait before any scan.</summary>
+    public string? WindowTitleContains { get; set; }
+    // Optional ancestor/scope selector for a node-predicate wait (fresh
+    // CacheRequest snapshot scoped to that subtree).
+    public string? ScopeRole { get; set; }
+    public string? ScopeName { get; set; }
+    public string? ScopeAutomationId { get; set; }
 }
 
 public sealed class ImperiumResponse
@@ -428,6 +458,16 @@ public sealed class ImperiumResponse
     public int? ExpiresInMs { get; set; }
     public int? CompletedSteps { get; set; }
     public List<ImperiumResponse>? StepResults { get; set; }
+    // Fast-sequence batch result (Round 4): non-atomic batch contract. The
+    // caller gets the last fully verified step; a step that was dispatched
+    // but whose postcondition could not be verified is marked in-flight
+    // UNKNOWN (reobserve the UI before deciding; never auto-replay
+    // non-idempotent steps).
+    public bool? Fast { get; set; }
+    public int? LastVerifiedStep { get; set; }
+    public int? InFlightStep { get; set; }
+    public string? InFlightState { get; set; } // none | verified | unknown | not_dispatched
+    public bool? ReobserveRequired { get; set; }
     public PolicyConfig? Policy { get; set; }
     public Dictionary<string, object?>? Data { get; set; }
 }
