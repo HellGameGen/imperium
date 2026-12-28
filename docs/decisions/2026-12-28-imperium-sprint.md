@@ -22,7 +22,7 @@ Verified by direct inspection of `.`:
   UTF-8 mojibake in comments and string literals.
 
 **Decision:** the dirty shared `main` tree is left **untouched**. All sprint work
-happens in dedicated worktrees/branches (Section 3). *Why:* the WIP is not yet
+happens in dedicated worktrees/branches (Section 4). *Why:* the WIP is not yet
 reviewed or committed, it already contains a known mojibake defect, and other
 agents need a stable clean base (`e349ca5`) to measure against. Editing the
 shared tree would risk mixing unverified changes into everyone's baseline.
@@ -72,24 +72,330 @@ keeps the safety/test verdicts independent of the people whose code is reviewed.
 These are background context for the target in Section 3. They are not results.
 No latency or memory figure from these files is claimed as measured here.
 
-## 6. To be updated after results (pending — do not treat as decided)
+## 6. Round 1 results (appended 2026-12-28, UTC) — verified reports, with scope limits
 
-The following will be appended only when the responsible agent reports verified
-results. Until then they are **open**, not decisions:
+All entries below are from the responsible agent's own reported runs against
+pinned commits. Each entry states its own limits; nothing here is re-measured
+by the Documenter. A note on method: Round 1 numbers were measured on each
+branch *before* the fixes of other branches were integrated, so totals across
+branches are not additive.
 
-- Windows Coder: defects fixed, commits, before/after test counts.
-- Linux Coder: defects fixed, commits, before/after Linux/Risk test counts;
-  live AT-SPI validation status.
-- Tester: baseline and final measurements — test totals per suite, safe-demo
-  latency (mechanical vs. human approval time stated separately), daemon working
-  set idle and under load vs. the 100 MB target.
-- PenTester: adversarial findings and any failing tests committed.
-- Quality Checker: Pass/Revise verdicts for diff A and diff B, then per-branch verdicts.
-- Integration decision: which branches merge, in what order, and any follow-up fixes.
+### 6.1 Windows Coder — commit `5990393` on `work/windows-executor-fixes` (not pushed)
+
+Files (9): `src/Imperium.Core/{RiskClassifier.cs, LaunchHandoff.cs (new),
+SearchPlanner.cs (new)}`, `src/Imperium.Daemon/{CommandDispatcher.cs,
+WindowManager.cs}`, `tests/Imperium.Risk.Tests/{Program.cs, .csproj}`,
+`tests/Imperium.Loop.Tests/Program.cs`, `tests/Imperium.Uia.Tests/Program.cs`.
+
+What was fixed, per the report:
+
+- `search` composite ported as clean UTF-8 and gated: submitting search is
+  Confirm like `key enter`; fill-only is gated; only actionable search-semantic
+  `Edit`/`ComboBox`/`SearchBox` nodes qualify; unique opener only with live
+  re-resolve/re-gate; physical focus click before `set_value` then Enter;
+  single-line queries; `Expect` evaluated after submit; policy precheck;
+  approved-pending marker propagated to inner requests; reachable standalone,
+  approved, and in batch.
+- `attach_file`: missing `ExecuteCore` case added; inner requests now carry the
+  approved marker.
+- Find-first daemon batch now enforces `max_batch_steps`.
+- `CloneStepForBatch` propagates `ShowTiming`.
+- Single-instance `LaunchAndFind` hand-off: requires exited launcher and same-process
+  foreground window evidence (changed foreground/title, or 1.5 s grace), new
+  windows win; test seam added.
+- `StepIdentity` includes `Mode` so a fill approval cannot match a submit step.
+
+Reported results: Daemon and CLI Release builds 0 warnings/0 errors; Loop and
+Uia test projects build clean; Risk tests **693 passed, 0 failed** (baseline
+635/0); Uia **38 checks passed**; Loop **115 passed, 0 failed**; Linux sanity
+69 passed, 0 failed.
+
+Not run on this branch: real-app demo, live mouse-hook physical approval, daemon
+memory (Tester's job), live Linux AT-SPI. Residual risks stated by the author:
+with `require_confirmation=true`, submitting `search` needs physical approval
+(default `false` executes immediately); `search` only covers the target
+window's subtree (no separate popup) and rejects `Custom`-role inputs;
+hand-off relies on launcher exit plus title/foreground change and was only
+exercised on the WinForms test window.
+
+**Decision recorded:** the Round 1 Windows branch is kept as the base for the
+Round 2 gate fixes (Section 7). *Why:* its search-submit gating and batch-limit
+fixes address verified bypasses W1–W4/B2 (Section 6.4) without weakening tests,
+and its author disclosed the limits above rather than claiming more.
+
+### 6.2 Linux Coder — commits `c916ce7` + QC follow-up `6f3de48` on `work/linux-executor-fixes` (not pushed)
+
+Round 1 files (`c916ce7`): `src/Imperium.Linux/{LinuxDispatcher.cs,
+AtSpiClient.cs, AtSpiModel.cs, Dbus.cs, Program.cs, CliArgs.cs (new)}`,
+`tests/Imperium.Linux.Tests/{Program.cs, Imperium.Linux.Tests.csproj,
+FakeDbusServer.cs (new)}`.
+
+Nine defects fixed, each with a regression test that failed before the fix:
+
+1. Target resolution fail-open: bare `click`/`set_value` without name/role/
+   `automation_id` matched the first actionable element and executed `DoAction`;
+   the `automation_id` filter was silently ignored. Now fails closed.
+2. `snapshot --app` was parsed then ignored; now filters apps by root or bus name.
+3. `EditableText.SetTextContents` false reply reported Ok; now `action_failed`.
+4. Empty `GetActionName` entries were dropped, shifting action indices so a
+   click invoked the wrong action; placeholders kept, snapshot hides unnamed.
+5. A child vanishing mid-walk aborted the whole snapshot; now skipped.
+6. D-Bus body codec alignment/length bugs (dict entries, variants, array
+   padding, length overflow, missing NUL) fixed with hand-built fixtures.
+7. Byte-order: `'L'` accepted and big-endian `'B'` misdecoded; only `'l'`
+   accepted, oversized lengths rejected as invalid data (`atspi_error`).
+8. `DbusConnection.Call` locked only serial+write, so concurrent callers could
+   steal each other's replies. Fixed.
+9. CLI silently ignored unknown options, bad `--max-nodes`, missing values;
+   now usage errors, `--help` exits 0.
+
+Reported results (`c916ce7`): `Imperium.Linux` Release build 0 warnings/0
+errors; Linux tests **105 passed, 0 failed** (baseline 69/0); Risk tests
+**635 passed, 0 failed**; `linux-x64` publish succeeded. No tests weakened;
+core/daemon files untouched. Live AT-SPI2 on a Linux desktop was **not**
+verified (host is Windows; fake fixtures do not prove real at-spi2-core
+compatibility).
+
+QC follow-up (`6f3de48`, test-only files `tests/Imperium.Linux.Tests/Program.cs`,
+`FakeDbusServer.cs`): the panel-off dangerous-click test that only asserted
+"didn't pend" now requires the exact downstream failure (`policy_blocked` plus
+reason, empty pending, no active pending); lockstep panel-on/panel-off parity
+added; the `ClickOnlyApps` test now requires `policy_blocked`, zero
+`SetTextContents`/`DoAction` calls, plus a separate check that a click on the
+same app still executes exactly once; other permissive alternatives tightened.
+Disclosure recorded: an earlier commit had accidentally dropped an existing
+`RequireApproval` check (3 lines); restored and strengthened in this commit,
+and a diff audit confirmed every base check remains or is stricter. Mutation
+check reported: forcing always-downgrade failed 13 Linux checks; never
+downgrading failed 10. Reported results: build 0 warnings/0 errors; Linux
+tests **109 passed, 0 failed** (before this commit 105/0; base `e349ca5`
+69/0). No production files changed in this commit. Live AT-SPI2 still
+unverified.
+
+**Decision recorded:** Linux fixes are accepted for Round 1 on the strength of
+fail-before/pass-after regression tests and the disclosed mutation check.
+*Why:* each defect was demonstrated against the old code before the fix, and
+the accidental assertion drop was found by the author, disclosed, and repaired
+stricter — the opposite of gaming the count.
+
+### 6.3 Tester — commit `87d5c99` on `work/tester-metrics` (not pushed); baseline artifact `docs/metrics/2026-12-28-baseline.md`
+
+Measured read-only from a temp snapshot whose 4 file hashes matched the shared
+WIP (shared tree unchanged), plus the clean `e349ca5` worktree. Release daemon/
+CLI builds: 0 warnings, 0 errors on both.
+
+Tests (0 failures): Risk 636 passed (WIP) / 635 (clean); Linux 69/69; UIA 34
+passed (WIP only); Loop 106 passed (WIP only); total **845 passed** (WIP) /
+704 passed (clean, portable suites only). UIA synthetic bench: walker median
+196.23 ms, subtree 241.03 ms (96 nodes, 15 runs) — a synthetic figure, not a
+real-app benchmark.
+
+Safe demo latency (ms, n=20 plus 3 warmup, local WinForms Send counter only, no
+real email/transactions, no physical approval): gate-off click CLI wall median
+∼148–149, p95 ∼159–163; daemon median ∼2.4, p95 ∼2.8–2.9. Gate-on: 20/20
+pending and 20/20 owner-cancelled, 0 clicks delivered, CLI wall median ∼146–152.
+Snapshot CLI median ∼157–171. Human approval time was **not measured**; no
+approve path was invoked. These are mechanical round trips on a test window,
+well under the under-3-second batch *context* target — not a real-app demo.
+
+Daemon working set (MiB, budget 100): idle medians ∼82.5–84.7. Gate-off workload
+OS peaks 97.39 (WIP) / 97.46 (clean) — under budget. Gate-on workload OS peaks
+**100.82 (WIP) / 100.69 (clean) — over budget**, and the over-budget peak
+reproduces on clean `e349ca5`, so it is not WIP-specific. `imperium status`
+reports only the final ∼94 MB with `over_limit=false`, so it missed the peak;
+this is a real reporting gap, not a measurement artifact (see Section 7).
+
+Doc bug found: `docs/windows-gate-demo.md` filters `$view.nodes`, but snapshot
+JSON returns `tree`.
+
+Not measured: human approval time, physical reject/expiry, real
+Gmail/email/transaction workflow, live Linux AT-SPI, clean UIA/Loop, long
+soak/multi-app. Side effects were restored: `%LOCALAPPDATA%\Imperium`
+policy restored byte-for-byte (SHA-256 verified), temp snapshot/logs under
+`%TEMP%\opencode`, no Imperium processes remain, shared repo untouched.
+
+**Decision recorded:** the baseline is accepted as the reference point for the
+final re-measurement. *Why:* it covers both the dirty WIP and clean `e349ca5`,
+states exactly what was not measured, and its one target miss (gate-on peak
+100.69–100.82 MiB vs. 100 MiB budget) is reproducible on clean code, which
+makes it a genuine pre-existing defect to fix — not noise.
+
+### 6.4 PenTester — commit `f62fcc7` on `work/pentester-gate` (not pushed); report `docs/security/2026-12-28-gate-attack-report.md`
+
+Adversarial suite `tests/Imperium.GateAttack.Tests/`, production code untouched.
+Repro command: `dotnet run -c Release --project
+tests/Imperium.GateAttack.Tests/Imperium.GateAttack.Tests.csproj`.
+Counts: base `e349ca5` — **12 held, 7 bypass findings**; shared dirty WIP
+(3 dirty source files in a temp snapshot) — **8 held, 11 bypass findings**.
+
+Verified bypasses, ranked by the author:
+
+1. CRITICAL (WIP only): `search` submit classified Safe and ran unconfirmed —
+   `batch [find, search text="hello"]` delivered Enter with no pending. On base
+   this was `Block` (held).
+2. CRITICAL (WIP only): `search` with a name hint wrote an arbitrary Edit (e.g.
+   a `Message` field) and pressed Enter, unconfirmed.
+3. HIGH (WIP only): `search` opener clicked a destructive-labelled button
+   (e.g. `Delete search history`) with no re-gate.
+4. HIGH (base + WIP): batch per-step re-gate races click-induced focus —
+   `batch [click NotesBox, click PasswordBox, type "SECRET-MUST-NOT-LAND"]`
+   leaked into the password box in 5/5 trials, no pending.
+5. HIGH (base + WIP): 6-deep nested batch hid the destructive step from the
+   summary and confirmation prompt, then executed it after approval.
+6. MEDIUM (base + WIP): approved untargeted `type` follows focus into a
+   password field.
+7. MEDIUM (base + WIP): invisible Unicode format characters in destructive
+   labels (`De\u200Blete`, `Del\u00ADete`, `Sign\u200B out`, `De\u202Elete`,
+   `Dele\u0301te`) classified Safe; live click executed.
+8. MEDIUM (base + WIP): dialog-safe-close whitelist classified `Remove & close`,
+   `Erase & close`, `Sign out & close`, `Overwrite & close`, `Uninstall &
+   close`, `Exit & close`, `Quit & close` as Safe.
+9. MEDIUM/LOW (base + WIP): `BlockedApps`/`RequireApproval`/`ClickOnlyApps` not
+   enforced by `close`/`launch`/`do`.
+10. LOW (base + WIP): find-first daemon batch ignored `max_batch_steps`. (Fixed
+    on Windows Coder `5990393`; cross-check there: B2 and W1–W4 held, B1 and
+    B3–B7 still bypass — see Section 7.)
+
+Tested-but-held includes direct dangerous clicks, plain destructive labels,
+`batch [find, click DeleteBtn]` pending, dangerous key chords, `cancel_pending`
+ownership, blocked-app focus/click, refused approved pick of a Delete button,
+and password-focused untargeted typing held. Explicitly **not verified**:
+Chrome/Firefox omnibox heuristics, `attach_file` classified Safe, `StepIdentity`
+missing `Mode`, approved safe pick returning `pending_active`, WIP singleton
+hand-off false positives, and no real browser/Gmail/Spotify, live approval
+hook, or Linux run. Side effects disclosed and restored (policy/local-model
+hashes identical to backup, telemetry restored).
+
+**Decision recorded:** integration stays on hold until the verified bypasses are
+fixed and re-tested. *Why:* findings 1–3 exist only in the dirty WIP (the
+reason it was never merged), while 4–10 reproduce on committed base code, so
+"green tests" alone do not prove the gate holds — the attack suite is the
+evidence, and its bypasses must be closed with regression tests, not believed
+fixed.
+
+### 6.5 Quality Checker — read-only verdicts on diff A and diff B (posted in channel; result action was unavailable)
+
+**Diff A (dirty 4-file WIP): Revise. Diff B (`ae8b4d3..e349ca5`): Revise.**
+Both held from integration. Verified by the checker: local refs, all six commit
+diffs, the cumulative diff, and the four dirty files; both diffs passed
+`git diff --check`. Unverified: GitHub remote tip, live UI behavior, physical
+approval, historical test totals and Gmail timings. No builds/tests/recipes
+were run; no repo or Git state changed.
+
+Diff A required fixes: submitting `search` treated as Safe despite default
+submit; opener not required unique and called directly; `Expect` evaluated
+during the fill; Enter sent without verifying focus; `search` wired only into
+the find-first runner; singleton launch accepted ambiguous title/foreground
+churn; 49 mojibake sequences (one corrupting user-facing approval text);
+`ShowTiming` copied while the model states the daemon ignores it. The dirty
+test change itself was judged **Pass** (adds `search` to the expected command
+set without touching the assertion — a registration check, not behavior).
+
+Diff B, per commit (all Revise): `46979af` — Loop tests write the live policy
+despite calling setup in-memory, and a Linux assertion was too weak;
+`bf2b133` — README implies risky actions always pause (confirmation defaults
+off), demo doc `nodes` vs `tree` bug and pending expectation without enabling
+confirmation, CI builds but does not run desktop suites; `387c38c` —
+duplicate-control diff compares against one prior node and `firstForKey` is
+always true, CLI output format changes on zero hits and omits timing for
+`find`; `e1377e8` — gmail recipe defaults to a real recipient, picks the first
+title-matched picker, verifies fields across the whole window; `be62c3d` —
+find-first batch skips `max_batch_steps`, named write can be rejected before
+the resolver runs, `TargetWaiter` treats a below-cap snapshot as complete even
+if depth/time cut the scan, recipe auto-discards drafts; `e349ca5` — attach
+defaults to the last Attach control and accepts title-matched pickers/existing
+chips, approved path lacks an `attach_file` case, single-call recipe's four
+pre-send checks were weakened to subject-only.
+
+Test verdict: no existing assertion was removed or relaxed; command-list edits
+are registration checks, not behavioral coverage; the single-call recipe did
+weaken its live pre-send verification.
+
+**Decision recorded:** both diffs are held from integration, and ownership of
+the diff-B fixes is assigned in Round 2 (Section 7) rather than assumed.
+*Why:* diff A would submit unconfirmed and is WIP-only, so it cannot land;
+diff B is committed history six ahead of GitHub, so its defects (batch limits,
+attach binding, live-policy writes, recipe defaults) must be fixed forward on
+branches and reviewed — they cannot be un-committed without rewriting the
+shared history the sprint forbade touching.
+
+### 6.6 Documenter — commit `bf50ed5` on `work/documenter-decisions` (not pushed)
+
+This file, initial version (96 lines): verified initial state, rules, target,
+assignments, context pointers, and the pending section that Sections 6–8 now
+replace. No measurements were claimed and no tests were run (documentation-only
+change). Shared main tree untouched.
+
+## 7. Round 2 assignments and standing decisions (appended 2026-12-28, UTC)
+
+Issued by the channel lead/orchestrator after the Round 1 results above.
+Standing rule from the user, recorded verbatim in substance: *Coders fix every
+QC finding — search submit without confirmation, batch exceeding
+`max_batch_steps`, Loop tests writing live `policy.json`, daemon peak memory
+over 100 MiB not reported by `status`. Re-run tests, report real numbers, do
+not merge until QC passes.*
+
+- **Windows Coder (Round 2):** fix the PenTester-verified bypasses that still
+  reproduce on `5990393`, highest severity first — B7 (batch re-gate race on
+  click-induced focus; refused batch must deliver zero input), B1 (nested
+  batch hiding the destructive step from summary/prompt), B5 (approved
+  untargeted `type` following focus into a password field), B3 (invisible
+  Unicode format chars in destructive labels), B4 (dialog-safe-close
+  whitelist), B6 (`BlockedApps`/`RequireApproval`/`ClickOnlyApps` enforcement
+  in `close`/`launch`/`do`) — with real regression tests. **Plus the four
+  named QC items:** (1) search submit classifies Confirm, returns
+  `confirmation_required` with zero input when confirmation is required, and
+  `Expect`/pending/approved/batch paths covered by tests (default-policy
+  opt-out preserved, since that is the existing documented behavior); (2) both
+  legacy and find-first batches enforce `MaxBatchSteps` returning
+  `batch_too_large` with zero input; (3) Loop tests use an isolated
+  in-memory/non-persistent policy seam and never read or write the live
+  `policy.json` (production default unchanged), proven by before/after
+  SHA-256 + LastWriteTime of the live file across a full Loop run; (4) `status`
+  reports lifetime peak working set (e.g. `peak_working_set_bytes`,
+  `peak_working_set_mb`, over-limit/warning flags) and CLI shows/flags the
+  peak against 100 MiB, plus a focused peak trim if a low-risk one exists
+  (never hide/reset the peak or weaken the gate). Run Release daemon+CLI
+  builds and Risk, Uia, Loop, Linux suites; report exact counts, policy-hash
+  evidence, and residual items. Unfixed bypasses must not be claimed fixed.
+- **Linux Coder (Round 2):** strengthen the weak Linux gate assertion
+  identified by QC (done in `6f3de48`, Section 6.2) — recorded here as issued
+  and completed.
+- **Quality Checker (Round 2):** read-only review of all five pinned Round 1
+  branch commits (`5990393`, `c916ce7`, `87d5c99`, `f62fcc7`, `bf50ed5`)
+  against `e349ca5`, Pass or Revise per branch with file:line evidence —
+  including whether `5990393` genuinely fixes W1–W4 and B2 with meaningful
+  coverage — and later review of the Round 2 fix commits before any merge.
+  **No integration until QC passes** (standing decision, above).
+- **Tester (Round 2):** re-measure after the Windows fixes land (tests, demo
+  latency, daemon peak), and the final measurement supersedes the baseline.
+
+**Decision recorded:** fixes are routed to the branch owners, not done
+cross-worktree. *Why:* each verified defect sits in code its owner already
+changed and re-tested; single ownership keeps the fix, its regression tests,
+and its numbers under one accountable commit, which is what QC reviews.
+
+## 8. To be updated after Round 2 (still pending — do not treat as decided)
+
+- Windows Coder Round 2: which of B1/B3/B4/B5/B6/B7 and the four named QC items
+  are fixed, with commit hashes, regression-test counts, policy-hash evidence,
+  and peak-reporting/trim details; anything left unfixed, stated as such.
+- Quality Checker: per-branch Pass/Revise verdicts on the five pinned commits,
+  then verdicts on the Round 2 fix commits; explicit determination on W1–W4/B2.
+- Tester: final re-measurement (suites, safe-demo latency, daemon working set
+  including gate-on peak vs. 100 MiB) superseding the Section 6.3 baseline.
+- PenTester: re-run of the GateAttack suite against fixed branches (bypass
+  counts before/after, per finding).
+- Integration decision: which branches merge, in what order — only after QC
+  passes, per Section 7.
 - Final verdict against the Section 3 target: green tests, demo speed, daemon
-  memory — each stated with its measured number or explicitly marked unmeasured.
+  memory — each with its measured number or explicitly marked unmeasured.
+- Still unverified (carried from Round 1): live AT-SPI2 on a Linux desktop;
+  real-app demo (Brave/Wikipedia/GitHub/Spotify/Gmail); live mouse-hook
+  physical approval and human approval time; physical reject/expiry; clean-tree
+  UIA/Loop runs; long soak.
 
-## 7. How this document is maintained
+## 9. How this document is maintained
 
 - Append facts and the *why* behind each decision; do not rewrite history here.
 - Dates in UTC. Numbers only from executed commands, with the command named.
