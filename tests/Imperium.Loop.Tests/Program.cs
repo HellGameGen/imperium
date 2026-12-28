@@ -29,13 +29,14 @@ internal static class Program
         // here. Tests must never call UpdatePolicy/ApproveApp/RevokeApp.
         _policy = new PolicyGuard();
         // Opt-in panel gate: these legacy scenarios exercise the panel-ON
-        // path, so force it in memory (never persisted; the user's
-        // policy.json keeps require_confirmation=false). The panel-OFF
-        // path has its own scenario (RunConfirmationOptOutTests).
+        // path, so force it IN MEMORY ONLY (never persisted; the user's
+        // policy.json stays byte-identical). The panel-OFF path has its own
+        // scenario (RunConfirmationOptOutTests). QC finding: this harness used
+        // to call UpdatePolicy, which rewrote the user's live policy.json.
         var originalPolicy = CloneTestPolicy(_policy.Policy);
         var gatePolicy = CloneTestPolicy(_policy.Policy);
         gatePolicy.RequireConfirmation = true;
-        _policy.UpdatePolicy(gatePolicy);
+        _policy.SetPolicyInMemory(gatePolicy);
         var capture = new FastCapture();
         var uia = new UiaEngine();
         var watch = new WatchEngine(capture, uia);
@@ -60,10 +61,10 @@ internal static class Program
         }
         finally
         {
-            // UpdatePolicy persists, so put the file back exactly as found
-            // (the in-memory force-true above must not flip the user's
-            // real require_confirmation on disk after a test run).
-            try { _policy.UpdatePolicy(originalPolicy); } catch { }
+            // In-memory seam only: policy.json was never written by this suite
+            // (SetPolicyInMemory), so restoring the in-memory snapshot is all
+            // that is needed.
+            try { _policy.SetPolicyInMemory(originalPolicy); } catch { }
             try { _policy.Resume(); } catch { }
             _window.Dispose();
             capture.Dispose();
@@ -1357,7 +1358,7 @@ internal static class Program
         {
             var off = CloneTestPolicy(saved);
             off.RequireConfirmation = false;
-            _policy.UpdatePolicy(off);
+            _policy.SetPolicyInMemory(off);
 
             var delBtn = _window.AddCounterButton("OptOutDeleteBtn");
             int before = delBtn.Count;
@@ -1374,7 +1375,7 @@ internal static class Program
         }
         finally
         {
-            _policy.UpdatePolicy(saved);
+            _policy.SetPolicyInMemory(saved);
             try { _dispatcher.PendingStore.CancelActive(DateTimeOffset.UtcNow, "test_cleanup"); } catch { }
             _overlayForTestHide?.HideConfirmation();
         }
@@ -1485,13 +1486,51 @@ internal static class Program
             }
         }
 
+        // --- approved batch: an untargeted type after clicking a benign input
+        // follows that focus legitimately (identity-bound baseline allows it) ---
+        {
+            using var fw = new TestWindow();
+            var payDummy = fw.AddCounterButton("PayDummyBtn");
+            var followBox = fw.AddTextBox("FollowInput");
+            fw.Invoke(() => { followBox.Text = ""; });
+            var followBatch = Send(new ImperiumRequest
+            {
+                Command = "batch", Hwnd = fw.Hwnd,
+                Steps = new List<ImperiumRequest>
+                {
+                    new() { Command = "click", Hwnd = fw.Hwnd, Name = "PayDummyBtn", Role = "Button", Semantic = true },
+                    new() { Command = "click", Hwnd = fw.Hwnd, Name = "FollowInput", Role = "Edit" },
+                    new() { Command = "type", Hwnd = fw.Hwnd, Text = "followed" }
+                }
+            });
+            string followPid = followBatch.PendingId ?? "";
+            ImperiumResponse? followExec = null;
+            if (followBatch.Code == "confirmation_required" && followPid.Length > 0)
+            {
+                Thread.Sleep(1100);
+                followExec = _dispatcher.ApproveAndExecuteAsync(followPid).GetAwaiter().GetResult();
+                Thread.Sleep(250);
+            }
+            bool followOk = followBatch.Code == "confirmation_required"
+                && followExec != null && followExec.Ok && followExec.CompletedSteps == 3
+                && fw.ReadText(followBox) == "followed";
+            Check(followOk,
+                "batch: approved click benign input + untargeted type follows that focus and types",
+                $"create={followBatch.Code} pending={(followPid.Length > 0)} execOk={followExec?.Ok} code={followExec?.Code} err={followExec?.Error} text='{fw.ReadText(followBox)}'");
+            if (!followOk)
+            {
+                _dispatcher.PendingStore.CancelActive(DateTimeOffset.UtcNow, "test_cleanup");
+                _overlayForTestHide?.HideConfirmation();
+            }
+        }
+
         // --- panel OFF: find-first batch with submit-search executes
         // immediately through the RunDaemonBatch fast path (no pending) ---
         {
             var savedForOff = CloneTestPolicy(_policy.Policy);
             var offPolicy = CloneTestPolicy(savedForOff);
             offPolicy.RequireConfirmation = false;
-            _policy.UpdatePolicy(offPolicy);
+            _policy.SetPolicyInMemory(offPolicy);
             try
             {
                 _window.Invoke(() => searchBox.Text = "orig-off");
@@ -1510,10 +1549,26 @@ internal static class Program
             }
             finally
             {
-                _policy.UpdatePolicy(savedForOff);
+                _policy.SetPolicyInMemory(savedForOff);
                 _dispatcher.PendingStore.CancelActive(DateTimeOffset.UtcNow, "test_cleanup");
                 _overlayForTestHide?.HideConfirmation();
             }
+        }
+
+        // --- status reports the OS peak working set too, not only the current
+        // working set (QC: peak 100.x MiB was invisible to `imperium status`) ---
+        {
+            var st = Send(new ImperiumRequest { Command = "status" });
+            bool ok = st.Ok && st.Data != null
+                && st.Data.TryGetValue("peak_working_set_bytes", out var pObj) && pObj is long peak && peak > 0
+                && st.Data.TryGetValue("working_set_bytes", out var cObj) && cObj is long cur && peak >= cur
+                && st.Data.ContainsKey("peak_working_set_mb")
+                && st.Data.TryGetValue("peak_over_limit", out var poObj) && poObj is bool peakOver
+                && st.Data.TryGetValue("memory_over_limit", out var moObj) && moObj is bool memOver
+                && memOver == (peakOver || cur > DaemonMemoryBudget.LimitBytes);
+            Check(ok,
+                "status: reports peak working set and bases memory_over_limit on max(current, peak)",
+                $"ok={st.Ok} peak={st.Data?.GetValueOrDefault("peak_working_set_mb")} cur={st.Data?.GetValueOrDefault("working_set_mb")} over={st.Data?.GetValueOrDefault("memory_over_limit")} peakOver={st.Data?.GetValueOrDefault("peak_over_limit")}");
         }
 
         // --- max_batch_steps cannot be bypassed through the find-first
@@ -1523,7 +1578,7 @@ internal static class Program
             var tight = CloneTestPolicy(savedPolicy);
             tight.RequireConfirmation = false;
             tight.MaxBatchSteps = 2;
-            _policy.UpdatePolicy(tight);
+            _policy.SetPolicyInMemory(tight);
             try
             {
                 var overLimit = Send(new ImperiumRequest
@@ -1542,7 +1597,7 @@ internal static class Program
             }
             finally
             {
-                _policy.UpdatePolicy(savedPolicy);
+                _policy.SetPolicyInMemory(savedPolicy);
                 _dispatcher.PendingStore.CancelActive(DateTimeOffset.UtcNow, "test_cleanup");
                 _overlayForTestHide?.HideConfirmation();
             }

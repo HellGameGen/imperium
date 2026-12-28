@@ -289,6 +289,11 @@ public sealed class ImperiumRequest
     // pending re-enters DispatchAsync for execution. Agents cannot set it
     // (JsonIgnore: never deserialized from the wire).
     [JsonIgnore] public string? PendingExecutionMarker { get; set; }
+    // Daemon-internal approval binding for untargeted keyboard writes
+    // (type/key/hotkey/paste): the focused-element identity captured at
+    // approval time. ExecuteCore refuses when focus moved away before input
+    // is delivered (adversarial B5). JsonIgnore: never deserialized from wire.
+    [JsonIgnore] public string? ApprovedFocusIdentity { get; set; }
     // Daemon-internal per-step baseline risk levels (step identity -> named
     // level) captured when a batch pending was created, injected onto the
     // stored clone at approved execution so the per-step gate only halts

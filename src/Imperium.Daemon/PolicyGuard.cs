@@ -35,6 +35,14 @@ internal sealed class PolicyGuard
         }
     }
 
+    /// <summary>Test seam: replace the in-memory policy WITHOUT writing
+    /// %LOCALAPPDATA%/Imperium/policy.json. Loop/GateAttack tests use this so
+    /// a test run never rewrites the user's live policy file (QC finding).</summary>
+    internal void SetPolicyInMemory(PolicyConfig updated)
+    {
+        lock (_lock) _policy = updated;
+    }
+
     public void ApproveApp(string appName)
     {
         lock (_lock)

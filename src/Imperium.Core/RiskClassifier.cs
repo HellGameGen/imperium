@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 using System.Text.RegularExpressions;
 
@@ -149,6 +150,41 @@ public static class RiskClassifier
         "password", "passwd", "sandi", "katasandi", "pin"
     };
 
+    // DangerousWords that are still allowed inside a dialog-proven close
+    // label: the close/cancel/discard tail itself plus the explicit "Save" /
+    // "Simpan" commit the Gmail compose UX whitelist covers. Every other
+    // DangerousWords entry (remove, erase, overwrite, uninstall, exit, quit,
+    // delete, send, pay, ...) keeps the click Confirm (adversarial B4).
+    private static readonly HashSet<string> DialogSafeCloseWords = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "save", "simpan", "close", "tutup", "cancel", "batal", "discard", "buang"
+    };
+
+    /// <summary>Folds invisible/format characters out of a label (zero-width
+    /// space/joiner, soft hyphen, bidi overrides, control chars, combining
+    /// marks) and applies Unicode compatibility normalization (NFKC) so
+    /// fullwidth/mathematical lookalikes fold to their plain forms. Every
+    /// dangerous/password label check and SplitLabelWords runs on this form:
+    /// "De\u200Blete", "Del\u00ADete", "Dele\u0301te" and "Ｄｅｌｅｔｅ" all read
+    /// as Delete (adversarial B3).</summary>
+    internal static string NormalizeLabelForMatch(string? label)
+    {
+        if (string.IsNullOrEmpty(label)) return string.Empty;
+        var sb = new StringBuilder(label.Length);
+        foreach (var ch in label)
+        {
+            var cat = CharUnicodeInfo.GetUnicodeCategory(ch);
+            if (cat is UnicodeCategory.Format or UnicodeCategory.Control
+                or UnicodeCategory.NonSpacingMark or UnicodeCategory.EnclosingMark
+                or UnicodeCategory.SpacingCombiningMark)
+                continue;
+            sb.Append(ch);
+        }
+        var stripped = sb.ToString();
+        try { return stripped.Normalize(NormalizationForm.FormKC); }
+        catch { return stripped; }
+    }
+
     // Dialog-safe endings (UX fix): a click whose RESOLVED label's final
     // word is a close/cancel/discard ending AND whose daemon-filled
     // container facts prove the element lives inside a dialog pane that is
@@ -174,8 +210,9 @@ public static class RiskClassifier
     /// forms only; prefix words like "CloseAllTabs" fail (word boundary).</summary>
     internal static bool HasDialogCloseTail(string? label)
     {
-        if (string.IsNullOrWhiteSpace(label)) return false;
-        var words = SplitLabelWords(label);
+        var norm = NormalizeLabelForMatch(label);
+        if (string.IsNullOrWhiteSpace(norm)) return false;
+        var words = SplitLabelWords(norm);
         if (words.Count == 0) return false;
         string last = words[^1];
         if (last.Equals("close", StringComparison.OrdinalIgnoreCase)
@@ -198,11 +235,11 @@ public static class RiskClassifier
                     || last.Equals("batal", StringComparison.OrdinalIgnoreCase)
                     || last.Equals("discard", StringComparison.OrdinalIgnoreCase)
                     || last.Equals("buang", StringComparison.OrdinalIgnoreCase))
-                && (SplitLabelWords(label).Count >= 2))
+                && words.Count >= 2)
                 return true;
         }
         // Legacy regex keeps spaced forms ("sign out" style) covered.
-        return DialogCloseTail.IsMatch(label.Trim());
+        return DialogCloseTail.IsMatch(norm.Trim());
     }
 
     /// <summary>Whether gathering dialog ancestry could affect a click verdict.</summary>
@@ -243,20 +280,23 @@ public static class RiskClassifier
         // dangerous-label rule below would also catch it, but the dialog
         // exemption must never pre-empt it — fail-closed composition).
         if (IsDangerousLabel(req.ResolvedAutomationId)) return false;
-        // A label that is ALSO a bare destructive commit anywhere else
-        // (delete/send/pay/submit/…) never qualifies: HasDialogCloseTail is
-        // end-anchored, but guard the explicit kill words too.
-        foreach (var w in SplitLabelWords(nameLabel))
+        // Any dangerous word besides the close/cancel/discard tail itself and
+        // the explicit Save/Simpan UX whitelist keeps the click Confirm:
+        // "Remove & close", "Erase & close", "Sign out & close", "Overwrite &
+        // close", "Uninstall & close", "Exit & close", "Quit & close", "Delete
+        // & close", "Send & close" all fail here (adversarial B4).
+        var safeWords = SplitLabelWords(nameLabel);
+        for (int i = 0; i < safeWords.Count; i++)
         {
-            if (w.Equals("delete", StringComparison.OrdinalIgnoreCase)
-                || w.Equals("hapus", StringComparison.OrdinalIgnoreCase)
-                || w.Equals("send", StringComparison.OrdinalIgnoreCase)
-                || w.Equals("kirim", StringComparison.OrdinalIgnoreCase)
-                || w.Equals("pay", StringComparison.OrdinalIgnoreCase)
-                || w.Equals("bayar", StringComparison.OrdinalIgnoreCase)
-                || w.Equals("submit", StringComparison.OrdinalIgnoreCase)
-                || w.Equals("checkout", StringComparison.OrdinalIgnoreCase)
-                || w.Equals("transfer", StringComparison.OrdinalIgnoreCase))
+            var w = safeWords[i];
+            if (DialogSafeCloseWords.Contains(w)) continue;
+            if (DangerousWords.Contains(w)) return false;
+            // Two-word destructive phrases the word set stores joined
+            // ("sign out", "log out").
+            if (i + 1 < safeWords.Count
+                && (w.Equals("sign", StringComparison.OrdinalIgnoreCase)
+                    || w.Equals("log", StringComparison.OrdinalIgnoreCase))
+                && safeWords[i + 1].Equals("out", StringComparison.OrdinalIgnoreCase))
                 return false;
         }
         return true;
@@ -272,6 +312,8 @@ public static class RiskClassifier
     {
         var words = new List<string>();
         if (string.IsNullOrEmpty(label)) return words;
+        label = NormalizeLabelForMatch(label);
+        if (label.Length == 0) return words;
         var cur = new StringBuilder();
         void Flush() { if (cur.Length > 0) { words.Add(cur.ToString()); cur.Clear(); } }
         for (int i = 0; i < label.Length; i++)
@@ -297,7 +339,7 @@ public static class RiskClassifier
     // but the phrase regexes keep the old behavior for spaced forms).
     private static bool LabelRegexDangerous(string? label, bool password = false) =>
         !string.IsNullOrEmpty(label)
-        && (password ? PasswordLabel : DangerousLabel).IsMatch(label);
+        && (password ? PasswordLabel : DangerousLabel).IsMatch(NormalizeLabelForMatch(label));
 
     internal static bool IsDangerousLabel(string? label) =>
         !string.IsNullOrEmpty(label)
@@ -717,8 +759,14 @@ public static class RiskClassifier
             {
                 if (req.Steps == null || req.Steps.Count == 0)
                     return Safe("Batch kosong ditolak validasi downstream.", "batch (empty)");
+                // Too deep to inspect safely: BLOCK (never approvable), not
+                // Confirm. A Confirm here used to hide the inner destructive
+                // steps from the prompt and baseline map, then approve-execute
+                // them (adversarial B1); Block guarantees zero execution and
+                // no pending can be created for hidden steps.
                 if (depth >= MaxBatchDepth)
-                    return Confirm("Batch bersarang terlalu dalam untuk diverifikasi.", "batch (nested too deep)");
+                    return Block("Batch bersarang terlalu dalam untuk diverifikasi (fail-closed; tidak bisa di-approve).",
+                        "batch (nested too deep)");
 
                 RiskVerdict worst = Safe("Semua step aman.", $"batch ({req.Steps.Count} steps)");
                 var confirmSteps = new List<string>();

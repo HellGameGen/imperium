@@ -16,6 +16,7 @@ internal sealed class FastIntentRunner
     private readonly FastCapture _capture;
     private readonly WatchEngine _watch;
     private readonly OverlayEngine _overlay;
+    private readonly PolicyGuard? _policy;
 
     private static readonly Dictionary<string, string> KnownSites = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -57,12 +58,25 @@ internal sealed class FastIntentRunner
         ["spotify"] = "https://open.spotify.com"
     };
 
-    public FastIntentRunner(UiaEngine uia, FastCapture capture, WatchEngine watch, OverlayEngine overlay)
+    public FastIntentRunner(UiaEngine uia, FastCapture capture, WatchEngine watch, OverlayEngine overlay, PolicyGuard? policy = null)
     {
         _uia = uia;
         _capture = capture;
         _watch = watch;
         _overlay = overlay;
+        _policy = policy;
+    }
+
+    // Policy check for the real process a local intent would act on
+    // (adversarial B6): folder writes require RequireApproval/BlockedApps to
+    // allow the shell process; app/URL opens require the launched browser /
+    // target image to be allowed (text-level check: launching is stronger than
+    // typing, so ClickOnlyApps also refuses). Null policy fails closed.
+    private string? PolicyRefusal(string? processName, bool isTextOrKeyInput)
+    {
+        if (_policy == null) return "Policy guard unavailable; refusing local intent.";
+        var check = _policy.CheckApp(processName, isTextOrKeyInput);
+        return check.Allowed ? null : check.Reason;
     }
 
     public ImperiumResponse Execute(string prompt, string? defaultBrowser = null, CancellationToken ct = default)
@@ -87,6 +101,16 @@ internal sealed class FastIntentRunner
             string drive = (folderMatch.Success ? folderMatch.Groups[2].Value : folderMatchAlt.Groups[1].Value).ToUpperInvariant();
             string name = (folderMatch.Success ? folderMatch.Groups[1].Value : folderMatchAlt.Groups[2].Value).Trim();
             var fullPath = $"{drive}:\\{name}";
+            // Directory.CreateDirectory is performed by the daemon process
+            // itself; enforce the policy on that acting process before touching
+            // the filesystem (BlockedApps=[daemon] or RequireApproval without
+            // allowance refuses).
+            string actingProc;
+            try { actingProc = System.Diagnostics.Process.GetCurrentProcess().ProcessName; }
+            catch { actingProc = string.Empty; }
+            var folderCheck = PolicyRefusal(actingProc, isTextOrKeyInput: true);
+            if (folderCheck != null)
+                return new ImperiumResponse { Ok = false, Code = "policy_blocked", Error = folderCheck, ElapsedMs = Math.Round(sw.Elapsed.TotalMilliseconds, 2) };
             Directory.CreateDirectory(fullPath);
             var exists = Directory.Exists(fullPath);
             _overlay.SetStatus("READY", $"Created {fullPath}");
@@ -99,9 +123,14 @@ internal sealed class FastIntentRunner
             };
         }
 
-        // 3. Spotify play/pause/next in Brave/Chrome
+        // 3. Spotify play/pause/next in Brave/Chrome: policy on the real
+        // browser process before any focus/key input is sent to it.
         if (lower.Contains("spotify") && (lower.Contains("play") || lower.Contains("putar") || lower.Contains("pause") || lower.Contains("jeda") || lower.Contains("next")))
         {
+            var spKey = LaunchHandoff.ProcessKey(DetectBrowser(lower, defaultBrowser));
+            var spCheck = PolicyRefusal(spKey, isTextOrKeyInput: true);
+            if (spCheck != null)
+                return new ImperiumResponse { Ok = false, Code = "policy_blocked", Error = spCheck, ElapsedMs = Math.Round(sw.Elapsed.TotalMilliseconds, 2) };
             return RunSpotifyIntent(lower, sw, ct);
         }
 
@@ -112,6 +141,11 @@ internal sealed class FastIntentRunner
             var urls = ExtractSitesAndUrls(raw);
             if (urls.Count > 0)
             {
+                // URL opens focus the browser and inject Ctrl+T / URL / Enter:
+                // enforce policy on that browser process before any input.
+                var urlCheck = PolicyRefusal(LaunchHandoff.ProcessKey(browser), isTextOrKeyInput: true);
+                if (urlCheck != null)
+                    return new ImperiumResponse { Ok = false, Code = "policy_blocked", Error = urlCheck, ElapsedMs = Math.Round(sw.Elapsed.TotalMilliseconds, 2) };
                 var win = OpenUrlsSmart(browser, urls, ct);
                 _overlay.SetStatus("READY", $"Opened {urls.Count} tab(s)");
                 return new ImperiumResponse
@@ -129,6 +163,14 @@ internal sealed class FastIntentRunner
             {
                 if (Regex.IsMatch(lower, $@"\b{Regex.Escape(alias)}\b"))
                 {
+                    // Check the actual target image/URI, not the alias, under
+                    // policy before launching it. Shell verbs/URIs (ms-settings:)
+                    // map to null and are refused by CheckApp; known apps map
+                    // to "<exe>" which is what WindowInfo.Process reports.
+                    var key = LaunchHandoff.ProcessKey(target) ?? LaunchHandoff.ProcessKey(target + ".exe") ?? target;
+                    var appCheck = PolicyRefusal(key, isTextOrKeyInput: true);
+                    if (appCheck != null)
+                        return new ImperiumResponse { Ok = false, Code = "policy_blocked", Error = appCheck, ElapsedMs = Math.Round(sw.Elapsed.TotalMilliseconds, 2) };
                     var win = WindowManager.LaunchAndFind(target, null, 8000);
                     return new ImperiumResponse
                     {
@@ -154,6 +196,9 @@ internal sealed class FastIntentRunner
     private ImperiumResponse RunGitHubIssuesIntent(string raw, string lower, string? defaultBrowser, Stopwatch sw, CancellationToken ct)
     {
         var browser = DetectBrowser(lower, defaultBrowser ?? "chrome.exe");
+        var browserCheck = PolicyRefusal(LaunchHandoff.ProcessKey(browser), isTextOrKeyInput: true);
+        if (browserCheck != null)
+            return new ImperiumResponse { Ok = false, Code = "policy_blocked", Error = browserCheck, ElapsedMs = Math.Round(sw.Elapsed.TotalMilliseconds, 2) };
 
         // Extract repo name (supports "owner/repo" or "repo <name>")
         string repo = "";
@@ -283,6 +328,12 @@ internal sealed class FastIntentRunner
                  ?? wins.FirstOrDefault(w => w.Process.Equals("brave", StringComparison.OrdinalIgnoreCase) || w.Process.Equals("chrome", StringComparison.OrdinalIgnoreCase));
         if (spWin == null)
             return new ImperiumResponse { Ok = false, Code = "window_not_found", Error = "No Spotify/browser window found." };
+
+        // The window actually found may be Spotify desktop instead of the
+        // detected browser: enforce policy on its real process too.
+        var realProcCheck = PolicyRefusal(spWin.Process, isTextOrKeyInput: true);
+        if (realProcCheck != null)
+            return new ImperiumResponse { Ok = false, Code = "policy_blocked", Error = realProcCheck, Window = spWin };
 
         WindowManager.FocusWindow(spWin.Hwnd);
         var (cache, _, _) = _uia.Snapshot(spWin.Hwnd, query: action, maxNodes: 20, maxDepth: 22, timeoutMs: 1800, forceRefresh: true);

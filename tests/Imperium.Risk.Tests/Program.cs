@@ -1484,9 +1484,104 @@ internal static class Program
         RunDeepSeekReviewTests();
         RunLaunchHandoffTests();
         RunSearchPlannerTests();
+        RunRound2GateRegressionTests();
 
         Console.WriteLine($"TESTS: {_passed} passed, {_failed} failed");
         return _failed == 0 ? 0 : 1;
+    }
+
+    // Round 2 adversarial gate regressions (PenTester B1/B3/B4 + label
+    // normalization). Pure classifier checks; live dispatcher repros live in
+    // tests/Imperium.GateAttack.Tests.
+    private static void RunRound2GateRegressionTests()
+    {
+        ImperiumRequest Nest(ImperiumRequest inner, int wraps)
+        {
+            var cur = inner;
+            for (int i = 0; i < wraps; i++)
+                cur = new ImperiumRequest { Command = "batch", Steps = new() { cur } };
+            return cur;
+        }
+        var deleteLeaf = new ImperiumRequest { Command = "click", Id = 7, ResolvedName = "Delete", ResolvedRole = "Button" };
+
+        // --- B1: too-deep nesting is Blocked (never approvable), depth <=4 still inspected ---
+        Expect(RiskLevel.Confirm, Nest(deleteLeaf, 4), "B1: 4-deep nested Delete stays Confirm (within MaxBatchDepth)");
+        Expect(RiskLevel.Block, Nest(deleteLeaf, 5), "B1: 5-deep nested batch Blocked fail-closed (not approvable)");
+        Expect(RiskLevel.Block, Nest(deleteLeaf, 6), "B1: 6-deep nested Delete Blocked (hidden step can never execute)");
+        var deepBlock = RiskClassifier.Classify(Nest(deleteLeaf, 6));
+        Check(deepBlock.Level == RiskLevel.Block && !deepBlock.Summary.Contains("Delete", StringComparison.OrdinalIgnoreCase),
+            "B1: 6-deep verdict is Block with nested-too-deep summary", $"{deepBlock.Level} :: {deepBlock.Summary}");
+        var fourDeep = Nest(deleteLeaf, 4);
+        var fourVerdict = RiskClassifier.Classify(fourDeep);
+        string fourDetail = RiskClassifier.BuildConfirmDetail(fourDeep, fourVerdict.Summary);
+        Check(fourVerdict.Level == RiskLevel.Confirm
+              && (fourVerdict.Summary + " " + fourVerdict.Reason).Contains("Delete", StringComparison.OrdinalIgnoreCase)
+              && fourDetail.Contains("Delete", StringComparison.OrdinalIgnoreCase),
+            "B1: 4-deep nested Delete is still named in summary/reason/detail",
+            $"summary={fourVerdict.Summary} | reason={fourVerdict.Reason} | detail={fourDetail}");
+        Expect(RiskLevel.Block, Nest(new ImperiumRequest { Command = "policy", Mode = "set", Policy = new PolicyConfig() }, 5),
+            "B1: 5-deep nested Block command Blocked, not merely Confirm");
+
+        // --- B3: invisible format / combining characters and compatibility lookalikes ---
+        foreach (var label in new[]
+        {
+            "De\u200Blete", "Del\u00ADete", "Sign\u200B out", "De\u202Elete", "Dele\u0301te",
+            "\uFF24\uFF45\uFF4C\uFF45\uFF54\uFF45", // fullwidth Delete (NFKC)
+            "Log\u200B out", "Re\u200Bmove", "Pay\u2060Now", "Hap\uFEFFus", "De\u2066lete"
+        })
+        {
+            Expect(RiskLevel.Confirm,
+                new() { Command = "click", Id = 1, ResolvedName = label, ResolvedRole = "Button" },
+                $"B3: click resolved '{Uri.EscapeDataString(label)}' Confirm");
+        }
+        Check(RiskClassifier.NormalizeLabelForMatch("De\u200Blete") == "Delete"
+              && RiskClassifier.NormalizeLabelForMatch("Del\u00ADete") == "Delete"
+              && RiskClassifier.NormalizeLabelForMatch("Dele\u0301te") == "Delete"
+              && RiskClassifier.NormalizeLabelForMatch("De\u202Elete") == "Delete",
+            "B3: NormalizeLabelForMatch folds ZWSP/soft-hyphen/combining/RLO to Delete", "");
+        Expect(RiskLevel.Confirm, new() { Command = "type", Name = "Pass\u200Bword", Text = "x" },
+            "B3: type into 'Pass\\u200Bword' Confirm (password label normalized)");
+        Expect(RiskLevel.Confirm, new() { Command = "type", Name = "P\u00ADIN", Text = "1234" },
+            "B3: type into 'P\\u00ADIN' Confirm");
+        Expect(RiskLevel.Safe, new() { Command = "click", Id = 1, ResolvedName = "Sender", ResolvedRole = "Button" },
+            "B3: 'Sender' still Safe after normalization");
+        Expect(RiskLevel.Safe, new() { Command = "click", Id = 1, ResolvedName = "Saved", ResolvedRole = "Button" },
+            "B3: 'Saved' still Safe after normalization");
+        Expect(RiskLevel.Safe, new() { Command = "click", Id = 1, ResolvedName = "SearchBox", ResolvedRole = "Button" },
+            "B3: 'SearchBox' still Safe after normalization");
+
+        // --- B4: dialog-safe close must not whitelist any other destructive word ---
+        ImperiumRequest DialogClick(string label, bool? inDialog = true, bool? top = false, string? aid = null) => new()
+        {
+            Command = "click", Id = 1, ResolvedName = label, ResolvedRole = "Button",
+            ResolvedAutomationId = aid, ResolvedIsInDialog = inDialog, ResolvedIsTopLevelWindow = top
+        };
+        foreach (var label in new[]
+        {
+            "Remove & close", "Erase & close", "Sign out & close", "Log out & close",
+            "Overwrite & close", "Uninstall & close", "Exit & close", "Quit & close",
+            "Delete & close", "Send & close", "Hapus & tutup", "Wipe and close", "Pay & close",
+            "Remove\u200B & close", "Erase\u200B & close" // invisible format in the destructive prefix
+        })
+        {
+            Expect(RiskLevel.Confirm, DialogClick(label), $"B4: dialog '{label}' still Confirm");
+        }
+        foreach (var label in new[] { "Save & close", "Save & Close", "Save & Tutup", "Close", "Tutup", "Cancel", "Batal", "Discard", "Buang" })
+        {
+            Expect(RiskLevel.Safe, DialogClick(label), $"B4: dialog-safe UX whitelist '{label}' stays Safe");
+        }
+        Expect(RiskLevel.Confirm, DialogClick("Save & close", inDialog: true, top: true),
+            "B4: 'Save & close' in top-level window stays Confirm");
+        Expect(RiskLevel.Confirm, DialogClick("Save & close", inDialog: null, top: null),
+            "B4: 'Save & close' without dialog context stays Confirm");
+        Expect(RiskLevel.Confirm, DialogClick("Close", aid: "btnDelete"),
+            "B4: dialog Close with destructive automation-id stays Confirm");
+
+        // --- Labels with emoji/non-Latin text remain handled without throwing ---
+        Expect(RiskLevel.Confirm, new() { Command = "click", Id = 1, ResolvedName = "🚀 Delete", ResolvedRole = "Button" },
+            "B3: emoji-prefixed Delete Confirm (no normalization exception)");
+        Expect(RiskLevel.Safe, new() { Command = "click", Id = 1, ResolvedName = "Café ☕", ResolvedRole = "Button" },
+            "B3: benign accented/emoji label still Safe");
     }
 
     private static void RunSearchPlannerTests()

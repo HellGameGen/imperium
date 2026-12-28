@@ -41,7 +41,7 @@ internal sealed class CommandDispatcher
         _watch = watch;
         _overlay = overlay;
         _policy = policy;
-        _intent = new FastIntentRunner(uia, capture, watch, overlay);
+        _intent = new FastIntentRunner(uia, capture, watch, overlay, policy);
         _waiter = new TargetWaiter(uia);
         _onEvent = onEvent;
         _onShutdown = onShutdown;
@@ -244,7 +244,11 @@ internal sealed class CommandDispatcher
         {
             // Store the request verbatim as a pending; never execute here.
             // The daemon executes it once after physical approval only.
-            var (targetHwnd, fingerprint) = CaptureTargetIdentity(req);
+            // B5: focus-dependent writes (untargeted type/key/paste) get the
+            // focused element bound into the approval fingerprint below and
+            // stamped for ExecuteCore's pre-input re-check.
+            StampApprovalFocusIdentity(req);
+            var (targetHwnd, fingerprint) = CaptureTargetIdentity(req, includeFocus: true);
             // Capture per-step baseline risk NOW (finding 5/9), bound to
             // step identities (finding 8): at approved execution the batch
             // gate allows steps at exactly their approved levels and halts
@@ -333,14 +337,20 @@ internal sealed class CommandDispatcher
         {
             var (cx, cy) = InputEngine.GetCursorPos();
             long workingSet = 0;
+            long peakWorkingSet = 0;
             string? memWarning = null;
             try
             {
                 using var proc = Process.GetCurrentProcess();
                 workingSet = proc.WorkingSet64;
-                memWarning = DaemonMemoryBudget.Warning(workingSet);
+                peakWorkingSet = proc.PeakWorkingSet64;
+                // QC finding: status only reported the CURRENT working set and
+                // missed the OS peak (observed 100.7 MiB > 100 budget). Report
+                // both and base over-limit/warning on the larger of the two.
+                memWarning = DaemonMemoryBudget.Warning(Math.Max(workingSet, peakWorkingSet));
             }
             catch { }
+            long memoryBasis = Math.Max(workingSet, peakWorkingSet);
             return Done(new ImperiumResponse
             {
                 Ok = true,
@@ -357,8 +367,11 @@ internal sealed class CommandDispatcher
                     // Hard budget: daemon+island working set ≤100 MB.
                     ["working_set_bytes"] = workingSet,
                     ["working_set_mb"] = Math.Round(DaemonMemoryBudget.ToMb(workingSet), 1),
+                    ["peak_working_set_bytes"] = peakWorkingSet,
+                    ["peak_working_set_mb"] = Math.Round(DaemonMemoryBudget.ToMb(peakWorkingSet), 1),
                     ["memory_limit_mb"] = DaemonMemoryBudget.LimitMb,
-                    ["memory_over_limit"] = DaemonMemoryBudget.OverLimit(workingSet),
+                    ["memory_over_limit"] = DaemonMemoryBudget.OverLimit(memoryBasis),
+                    ["peak_over_limit"] = DaemonMemoryBudget.OverLimit(peakWorkingSet),
                     ["memory_warning"] = memWarning,
                     ["island_log_entries"] = _overlay.LogSnapshot().Count
                 }
@@ -591,6 +604,13 @@ internal sealed class CommandDispatcher
                 // Validate expect criteria before launching anything.
                 if (req.Expect != null && !TargetWaiter.HasCriteria(req.Expect))
                     return Error("invalid_expect", "'expect' must specify at least one of name, role, automation_id, value_contains.");
+                // Process-name key (e.g. "cmd" from "cmd.exe" / full path);
+                // non-exe targets (URI protocols) fall back to the raw string so
+                // policy still applies without breaking legitimate protocol
+                // launches under the default allow-all policy.
+                var launchKey = LaunchHandoff.ProcessKey(req.App) ?? req.App.Trim().Trim('"');
+                var launchCheck = _policy.CheckApp(launchKey, isTextOrKeyInput: true);
+                if (!launchCheck.Allowed) return Error("policy_blocked", launchCheck.Reason!);
                 var win = WindowManager.LaunchAndFind(req.App, req.Args, req.TimeoutMs ?? 8000);
                 if (win == null)
                     return Error("launch_window_not_found", $"Launched '{req.App}' but no visible window appeared in time.");
@@ -619,6 +639,11 @@ internal sealed class CommandDispatcher
             {
                 var win = ResolveWindow(req.Hwnd, req.App);
                 if (win == null) return Error("window_not_found", "Window not found.");
+                // Policy on the window's real process (adversarial B6): a
+                // BlockedApps/RequireApproval/ClickOnlyApps process must not be
+                // closed (no close signal is posted).
+                var closeCheck = _policy.CheckApp(win.Process, isTextOrKeyInput: false);
+                if (!closeCheck.Allowed) return Error("policy_blocked", closeCheck.Reason!);
                 bool ok = WindowManager.CloseWindow(win.Hwnd);
                 _uia.Invalidate(win.Hwnd);
                 _overlay.SetTargetWindow(null);
@@ -894,6 +919,7 @@ internal sealed class CommandDispatcher
                     string button = cmd == "right_click" ? "right" : (req.Button ?? "left");
                     int tx, ty;
                     UiNode? targetNode = null;
+                    UiaEngine.CachedEntry? clickEntry = null;
 
                     if (req.X.HasValue && req.Y.HasValue)
                     {
@@ -936,6 +962,7 @@ internal sealed class CommandDispatcher
                             if (entry == null) return Error("target_not_found", "UI element not found in cache or window.");
                         }
                         targetNode = entry.Node;
+                        clickEntry = entry;
                         ct.ThrowIfCancellationRequested();
                         // Policy on the resolved ELEMENT's own process
                         // (finding 5): an agent-supplied hwnd/app that does
@@ -977,6 +1004,14 @@ internal sealed class CommandDispatcher
                     _overlay.MoveGhostCursor(tx, ty, ripple: true);
                     InputEngine.Click(tx, ty, button, clicks, animate: req.Animate ?? false);
                     if (win != null) _uia.Invalidate(win.Hwnd);
+                    // Clicking an input control moves keyboard focus to it
+                    // asynchronously. Wait (bounded) for the focus move to
+                    // land before the next batch step's per-step re-gate reads
+                    // focus, so an untargeted write cannot race the click and
+                    // land in the wrong (e.g. password) field (adversarial B7).
+                    if (clickEntry != null && button == "left" && clicks == 1
+                        && IsInputRole(clickEntry.Node.Role))
+                        WaitForFocusOnElement(clickEntry.Element, 300);
                     if (req.SettleMs is > 0) Thread.Sleep(Math.Min(req.SettleMs.Value, 3000));
                     _overlay.SetStatus("READY", targetNode != null ? $"Clicked [{targetNode.Id}] {targetNode.Name}" : $"Clicked ({tx},{ty})");
                     return ApplyExpect(req, expectWindow, ct, PostActionResponse(win, req, $"Clicked ({tx},{ty})"));
@@ -1058,6 +1093,8 @@ internal sealed class CommandDispatcher
                 try
                 {
                     if (win != null) WindowManager.FocusWindow(win.Hwnd);
+                    var approvalFocus = VerifyApprovalFocusUnchanged(req);
+                    if (approvalFocus != null) return approvalFocus;
                     _overlay.SetStatus("ACTING", $"Key: {req.Keys}");
                     InputEngine.SendKeysChord(req.Keys, ct);
                     if (win != null) _uia.Invalidate(win.Hwnd);
@@ -1082,6 +1119,12 @@ internal sealed class CommandDispatcher
                 try
                 {
                     if (win != null) WindowManager.FocusWindow(win.Hwnd);
+                    // B5: an approved untargeted write is bound to the focused
+                    // element that existed when the pending was created. If
+                    // focus moved while the panel waited (adjacent app, tray,
+                    // another element), refuse instead of typing into it.
+                    var approvalFocus = VerifyApprovalFocusUnchanged(req);
+                    if (approvalFocus != null) return approvalFocus;
                     bool targeted = req.Id.HasValue || TargetedByNameRoleAutomationId(req);
                     if (targeted)
                     {
@@ -1113,6 +1156,20 @@ internal sealed class CommandDispatcher
                         }
                         _overlay.MoveGhostCursor(entry.Node.Bounds.CenterX, entry.Node.Bounds.CenterY, ripple: true);
                         InputEngine.Click(entry.Node.Bounds.CenterX, entry.Node.Bounds.CenterY);
+                        // Click-to-focus happens asynchronously: wait for the
+                        // clicked input to actually hold focus before typing.
+                        if (entry.Node.Focusable && IsInputRole(entry.Node.Role))
+                            WaitForFocusOnElement(entry.Element, 250);
+                    }
+                    else
+                    {
+                        // Untargeted text lands in the focused element. Wait
+                        // for any click-queued focus change to settle, then
+                        // re-gate the ACTUAL focused element immediately
+                        // before typing (adversarial B7: batch per-step gate
+                        // could race the previous click's focus change).
+                        var focusRefusal = RecheckFocusedWriteSafe(req, "type");
+                        if (focusRefusal != null) return focusRefusal;
                     }
                     ct.ThrowIfCancellationRequested();
                     _overlay.SetStatus("ACTING", $"Typing ({req.Text.Length} chars)");
@@ -1141,6 +1198,13 @@ internal sealed class CommandDispatcher
                 {
                     ct.ThrowIfCancellationRequested();
                     if (win != null) WindowManager.FocusWindow(win.Hwnd);
+                    var approvalFocus = VerifyApprovalFocusUnchanged(req);
+                    if (approvalFocus != null) return approvalFocus;
+                    // Paste always writes to the focused element: settle any
+                    // click-queued focus change and re-gate the actual focused
+                    // control before pasting (same race as untargeted type).
+                    var focusRefusal = RecheckFocusedWriteSafe(req, "paste");
+                    if (focusRefusal != null) return focusRefusal;
                     bool usedClipboard = InputEngine.PasteClipboard(req.Text, req.SettleMs ?? 140, ct);
                     if (win != null) _uia.Invalidate(win.Hwnd);
                     _overlay.SetStatus("READY", $"Pasted {req.Text.Length} chars");
@@ -1294,6 +1358,9 @@ internal sealed class CommandDispatcher
                 try
                 {
                     ct.ThrowIfCancellationRequested();
+                    // FastIntentRunner now consults PolicyGuard itself before
+                    // every launch/open/click; a refusal comes back as
+                    // policy_blocked with zero side effects.
                     return _intent.Execute(req.Text ?? string.Empty, req.App, ct);
                 }
                 finally { _policy.EndAction(); }
@@ -1393,13 +1460,22 @@ internal sealed class CommandDispatcher
                 }
                 finally { _policy.EndAction(); }
 
-                return new ImperiumResponse
+                var batchResp = new ImperiumResponse
                 {
                     Ok = completed == req.Steps.Count,
                     CompletedSteps = completed,
                     StepResults = results,
                     Message = $"Completed {completed}/{req.Steps.Count} batch steps."
                 };
+                // Surface the halting step's failure at the top level too
+                // (same shape as RunDaemonBatch): a gate-halted batch must not
+                // look like a plain ok=false with no code.
+                if (completed < req.Steps.Count && results.Count > 0 && !string.IsNullOrEmpty(results[^1].Code))
+                {
+                    batchResp.Code = results[^1].Code;
+                    batchResp.Error = results[^1].Error;
+                }
+                return batchResp;
             }
 
             case "pick":
@@ -2297,7 +2373,7 @@ internal sealed class CommandDispatcher
         };
     }
 
-    private (long? TargetHwnd, string? Fingerprint) CaptureTargetIdentity(ImperiumRequest req)
+    private (long? TargetHwnd, string? Fingerprint) CaptureTargetIdentity(ImperiumRequest req, bool includeFocus = false)
     {
         try
         {
@@ -2315,6 +2391,11 @@ internal sealed class CommandDispatcher
                         fp += $";elem={entry.Node.Name}|{entry.Node.Role}|{entry.Node.AutomationId}";
                 }
             }
+            // B5: focus-dependent writes bind the exact focused element into
+            // the approval fingerprint, so a focus move during the pending
+            // cancels approval (target_changed) instead of redirecting text.
+            if (includeFocus && BindsFocusedDestination(req))
+                fp = (fp ?? "no-window") + ";focus=" + FocusIdentitySignature();
             return (win?.Hwnd, fp);
         }
         catch
@@ -2333,9 +2414,66 @@ internal sealed class CommandDispatcher
                 if (cur.ToInt64() != expectedHwnd.Value)
                     return null; // focus could not be restored: target differs
             }
-            return CaptureTargetIdentity(req).Fingerprint;
+            return CaptureTargetIdentity(req, includeFocus: true).Fingerprint;
         }
         catch { return null; }
+    }
+
+    // ---- Approval binding for focus-dependent keyboard writes (adversarial
+    // B5): an approved untargeted type/key/paste is tied to the focused
+    // element that existed when the pending was created. If focus moves to a
+    // different element while the panel waits, approval cancels the action
+    // instead of typing into the new (possibly password) field. Binding the
+    // concrete element id (not a human label) leaves the panel text unchanged.
+    private static string? FocusIdentitySignature()
+    {
+        try
+        {
+            var f = UiaEngine.FocusedElement();
+            if (f == null) return "none";
+            string rid = "n/a";
+            try
+            {
+                var arr = f.GetRuntimeId();
+                if (arr != null && arr.Length > 0) rid = string.Join(",", arr);
+            }
+            catch { }
+            return $"{rid}|{UiaEngine.NameOf(f)}|{UiaEngine.AutomationIdOf(f)}|{UiaEngine.RoleOf(f)}";
+        }
+        catch { return "none"; }
+    }
+
+    // Commands whose destination is the currently focused element (type
+    // untargeted, paste always, key/hotkey untargeted). Their approval is
+    // bound to the focused element that existed when the pending was created.
+    private static bool BindsFocusedDestination(ImperiumRequest req)
+    {
+        var cmd = (req.Command ?? string.Empty).Trim().ToLowerInvariant();
+        if (cmd == "paste") return true;
+        bool targeted = req.Id.HasValue || !string.IsNullOrWhiteSpace(req.Name)
+            || !string.IsNullOrWhiteSpace(req.Role) || !string.IsNullOrWhiteSpace(req.AutomationId);
+        return !targeted && cmd is "type" or "key" or "keys" or "hotkey";
+    }
+
+    private static void StampApprovalFocusIdentity(ImperiumRequest req)
+    {
+        // Top-level focus-dependent writes only. A batch's untargeted write
+        // legitimately follows focus from an earlier click in the same batch;
+        // its per-step gate + execution re-check (identity-bound baseline)
+        // decide whether that live focus is allowed.
+        if (req.Steps != null) return;
+        if (BindsFocusedDestination(req))
+            req.ApprovedFocusIdentity ??= FocusIdentitySignature();
+    }
+
+    private ImperiumResponse? VerifyApprovalFocusUnchanged(ImperiumRequest req)
+    {
+        var expected = req.ApprovedFocusIdentity;
+        if (expected == null || !BindsFocusedDestination(req)) return null;
+        if (FocusIdentitySignature() != expected)
+            return Error("target_changed",
+                "Focused element changed while waiting for approval; the approved write was cancelled without typing (request a new confirmation for the current focus).");
+        return null;
     }
 
     private void ShowPendingOverlay(PendingConfirmation rec, string detail)
@@ -2452,6 +2590,11 @@ internal sealed class CommandDispatcher
             else
             {
                 stored.PendingExecutionMarker = "imperium-daemon-approved";
+                // B5: bind every focus-dependent untargeted keyboard step to
+                // the focused element that exists at approval time (after the
+                // window was refocused above); ExecuteCore verifies it again
+                // immediately before typing/keying/pasting.
+                StampApprovalFocusIdentity(stored);
                 // Re-inject the creation-time per-step baselines (finding
                 // 5/9) BY IDENTITY (finding 8): each stored step already
                 // carries the map (stamped at creation, deep-cloned with
@@ -2550,6 +2693,112 @@ internal sealed class CommandDispatcher
     /// response, or null when the waited element is provably safe to act
     /// on. This is what makes the classification-time wait shortcut safe:
     /// safety is proven here, on the element actually acted upon.</summary>
+    // Focus settling for writes that land in the focused element (adversarial
+    // B7): SendInput clicks are processed asynchronously by the target window,
+    // so the per-step gate can read the OLD focus while the type/paste input
+    // is delivered to the NEW focus. Before typing/pasting untargeted text we
+    // wait for focus to sit still for a minimum window, then re-classify the
+    // actual focused element under the same rules as the gate. Panel ON:
+    // non-Safe refuses with zero input; panel OFF keeps the opt-out behavior.
+    private const int FocusSettleMinMs = 90;
+    private const int FocusSettleMaxMs = 340;
+
+    private static void WaitForFocusSettle()
+    {
+        var sw = Stopwatch.StartNew();
+        string? prev = null;
+        while (sw.ElapsedMilliseconds < FocusSettleMaxMs)
+        {
+            Thread.Sleep(15);
+            string sig;
+            try
+            {
+                var f = UiaEngine.FocusedElement();
+                sig = f == null
+                    ? "<none>"
+                    : $"{UiaEngine.NameOf(f)}|{UiaEngine.AutomationIdOf(f)}|{UiaEngine.RoleOf(f)}|{UiaEngine.ReadIsPassword(f)?.ToString() ?? "null"}";
+            }
+            catch { sig = "<error>"; }
+            if (sig == prev && sig != "<none>" && sig != "<error>" && sw.ElapsedMilliseconds >= FocusSettleMinMs)
+                return;
+            prev = sig;
+        }
+    }
+
+    private ImperiumResponse? RecheckFocusedWriteSafe(ImperiumRequest req, string action)
+    {
+        WaitForFocusSettle();
+        // An approved pending whose creation-time fingerprint (including this
+        // exact focused element) already matched at approval: the user
+        // approved writing into THIS focus, even if its label is risky
+        // (e.g. typing "XYZ" into a field named "Delete filter").
+        if (req.ApprovedFocusIdentity != null && BindsFocusedDestination(req))
+        {
+            if (FocusIdentitySignature() == req.ApprovedFocusIdentity) return null;
+            return Error("target_changed",
+                "Focused element changed after approval; nothing was written. Request a new confirmation for the current focus.");
+        }
+        var probe = new ImperiumRequest
+        {
+            Command = action == "paste" ? "paste" : "type",
+            Hwnd = req.Hwnd,
+            App = req.App,
+            Text = req.Text ?? string.Empty
+        };
+        FillFocusedFacts(probe);
+        var verdict = ConfirmationGate.Apply(RiskClassifier.Classify(probe), _policy.Policy);
+        if (verdict.Level == RiskLevel.Safe) return null;
+        // Approved batch step whose user-approved level for THIS identity
+        // covers the live focus verdict (same identity-bound baseline rule as
+        // GateStepAtExecution; never allows an escalation).
+        if (req.PendingExecutionMarker == "imperium-daemon-approved"
+            && req.InternalBatchBaselinesByIdentity is { Count: > 0 } baselines
+            && baselines.TryGetValue(RiskClassifier.StepIdentity(req), out var approvedName)
+            && verdict.Level <= ParseLevel(approvedName))
+            return null;
+        var focusDesc = $"name='{probe.FocusedName}' aid='{probe.FocusedAutomationId}' pw={probe.FocusedIsPassword?.ToString() ?? "null"} input={probe.FocusedIsInput?.ToString() ?? "null"}";
+        return Error(verdict.Level == RiskLevel.Block ? "blocked" : "confirmation_required",
+            $"Execution re-gate for focused {action} ({focusDesc}): {verdict.Reason} Nothing was written. " +
+            "Submit a new request so the user approves the fresh focus/target.");
+    }
+
+    private static bool FocusMatchesElement(System.Windows.Automation.AutomationElement expected)
+    {
+        try
+        {
+            var focused = UiaEngine.FocusedElement();
+            if (focused == null) return false;
+            try
+            {
+                var a = expected.GetRuntimeId();
+                var b = focused.GetRuntimeId();
+                if (a != null && b != null && a.Length > 0 && a.Length == b.Length)
+                {
+                    bool same = true;
+                    for (int i = 0; i < a.Length; i++) if (a[i] != b[i]) { same = false; break; }
+                    if (same) return true;
+                }
+            }
+            catch { }
+            var en = UiaEngine.NameOf(expected); var fn = UiaEngine.NameOf(focused);
+            var ea = UiaEngine.AutomationIdOf(expected); var fa = UiaEngine.AutomationIdOf(focused);
+            var er = UiaEngine.RoleOf(expected); var fr = UiaEngine.RoleOf(focused);
+            return !string.IsNullOrEmpty(en) && en == fn && er == fr && ea == fa;
+        }
+        catch { return false; }
+    }
+
+    private static bool WaitForFocusOnElement(System.Windows.Automation.AutomationElement expected, int timeoutMs = 300)
+    {
+        var sw = Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < timeoutMs)
+        {
+            if (FocusMatchesElement(expected)) return true;
+            Thread.Sleep(15);
+        }
+        return FocusMatchesElement(expected);
+    }
+
     private ImperiumResponse? VerifyWaitedElementSafe(UiaEngine.CachedEntry waited, string action, long? topHwnd = null)
     {
         var probe = new ImperiumRequest
@@ -3008,29 +3257,47 @@ internal sealed class CommandDispatcher
 
     /// <summary>Clone one batch step with batch-level hwnd/app inherited, so
     /// per-step binding never mutates the caller's objects.</summary>
-    internal static ImperiumRequest CloneStepForBatch(ImperiumRequest raw, ImperiumRequest parent) => new()
+    internal static ImperiumRequest CloneStepForBatch(ImperiumRequest raw, ImperiumRequest parent)
     {
-        Command = raw.Command, Hwnd = raw.Hwnd ?? parent.Hwnd, App = raw.App ?? parent.App,
-        Id = raw.Id, FrameToken = raw.FrameToken, Name = raw.Name, Role = raw.Role,
-        AutomationId = raw.AutomationId, Text = raw.Text, Keys = raw.Keys, Query = raw.Query,
-        Semantic = raw.Semantic, Double = raw.Double, Button = raw.Button, Clicks = raw.Clicks,
-        X = raw.X, Y = raw.Y, ToX = raw.ToX, ToY = raw.ToY, Delta = raw.Delta, DeltaX = raw.DeltaX,
-        MaxNodes = raw.MaxNodes, MaxDepth = raw.MaxDepth, TimeoutMs = raw.TimeoutMs, SettleMs = raw.SettleMs,
-        IntervalMs = raw.IntervalMs, ForceRefresh = raw.ForceRefresh, ReturnTree = raw.ReturnTree,
-        ReturnDiff = raw.ReturnDiff, IncludeImage = raw.IncludeImage, SaveImage = raw.SaveImage,
-        OutPath = raw.OutPath, Format = raw.Format, Quality = raw.Quality, MaxWidth = raw.MaxWidth,
-        Compact = raw.Compact, DiffAfter = raw.DiffAfter, Expect = raw.Expect, WaitFor = raw.WaitFor,
-        ValueContains = raw.ValueContains,
-        PickLast = raw.PickLast,
-        ShowTiming = raw.ShowTiming ?? parent.ShowTiming,
-        WaitTargetMs = raw.WaitTargetMs, Steps = raw.Steps, StopOnError = raw.StopOnError,
-        Reason = raw.Reason, Mode = raw.Mode, Enabled = raw.Enabled, Animate = raw.Animate,
-        State = raw.State, Width = raw.Width, Height = raw.Height, Region = raw.Region,
-        MinChangeRatio = raw.MinChangeRatio, UntilText = raw.UntilText, UntilGoneText = raw.UntilGoneText,
-        Color = raw.Color, ColorTolerance = raw.ColorTolerance, Source = raw.Source, Items = raw.Items,
-        Points = raw.Points, Frames = raw.Frames, DrawSom = raw.DrawSom, RestoreFocus = raw.RestoreFocus,
-        Policy = raw.Policy, PendingId = raw.PendingId, AgentId = raw.AgentId, Args = raw.Args
-    };
+        var clone = new ImperiumRequest
+        {
+            Command = raw.Command, Hwnd = raw.Hwnd ?? parent.Hwnd, App = raw.App ?? parent.App,
+            Id = raw.Id, FrameToken = raw.FrameToken, Name = raw.Name, Role = raw.Role,
+            AutomationId = raw.AutomationId, Text = raw.Text, Keys = raw.Keys, Query = raw.Query,
+            Semantic = raw.Semantic, Double = raw.Double, Button = raw.Button, Clicks = raw.Clicks,
+            X = raw.X, Y = raw.Y, ToX = raw.ToX, ToY = raw.ToY, Delta = raw.Delta, DeltaX = raw.DeltaX,
+            MaxNodes = raw.MaxNodes, MaxDepth = raw.MaxDepth, TimeoutMs = raw.TimeoutMs, SettleMs = raw.SettleMs,
+            IntervalMs = raw.IntervalMs, ForceRefresh = raw.ForceRefresh, ReturnTree = raw.ReturnTree,
+            ReturnDiff = raw.ReturnDiff, IncludeImage = raw.IncludeImage, SaveImage = raw.SaveImage,
+            OutPath = raw.OutPath, Format = raw.Format, Quality = raw.Quality, MaxWidth = raw.MaxWidth,
+            Compact = raw.Compact, DiffAfter = raw.DiffAfter, Expect = raw.Expect, WaitFor = raw.WaitFor,
+            ValueContains = raw.ValueContains,
+            PickLast = raw.PickLast,
+            ShowTiming = raw.ShowTiming ?? parent.ShowTiming,
+            ApprovedFocusIdentity = raw.ApprovedFocusIdentity,
+            WaitTargetMs = raw.WaitTargetMs, Steps = raw.Steps, StopOnError = raw.StopOnError,
+            Reason = raw.Reason, Mode = raw.Mode, Enabled = raw.Enabled, Animate = raw.Animate,
+            State = raw.State, Width = raw.Width, Height = raw.Height, Region = raw.Region,
+            MinChangeRatio = raw.MinChangeRatio, UntilText = raw.UntilText, UntilGoneText = raw.UntilGoneText,
+            Color = raw.Color, ColorTolerance = raw.ColorTolerance, Source = raw.Source, Items = raw.Items,
+            Points = raw.Points, Frames = raw.Frames, DrawSom = raw.DrawSom, RestoreFocus = raw.RestoreFocus,
+            Policy = raw.Policy, PendingId = raw.PendingId, AgentId = raw.AgentId, Args = raw.Args
+        };
+        // A step whose parent batch is arriving through approved-pending
+        // re-entry: inherit its InternalBatchBaselinesByIdentity (identity
+        // bound, never parent index).
+        if (raw.InternalBatchBaselinesByIdentity != null)
+        {
+            var map = raw.InternalBatchBaselinesByIdentity;
+            void Stamp(ImperiumRequest s)
+            {
+                s.InternalBatchBaselinesByIdentity ??= map;
+                if (s.Steps != null) foreach (var sub in s.Steps) Stamp(sub);
+            }
+            Stamp(clone);
+        }
+        return clone;
+    }
 
     /// <summary>Resolve a name/role/automation-id action step against the
     /// batch's bound frame (fresh wide snapshot if unbound), re-gate the
