@@ -124,7 +124,52 @@ has no passing live number from this run; it is blocked externally, not skipped 
 Step-elapsed sum = 1,938.86 ms vs batch daemon 1,968.57 ms; the 29.7 ms difference is the conditional
 compact-GC trim (working set was over 100 MiB) plus loop overhead. Every span is accounted for.
 
-#### Executor retest (commit 34f8b6f, before the wake fix below) and what changed
+**Scoped-selector update (after Executor confirmation retest, see below):** the recipe now compiles
+ancestor scopes into the fresh snapshots: TabItem clicks use `scope_automation_id: "view_21"`
+(Brave/Chromium tab-strip Pane), the Wikipedia type/wait steps use `scope_automation_id: "p-search"`
+(MediaWiki search form Group), and tab clicks carry bounded `wait_target_ms` retry budgets (1000–1500 ms;
+the Search link step 800 ms). Snapshot ancestor lookup walks ControlView up to depth 14 / 600 visited and
+falls back to a fresh full-window scan if the ancestor is absent or not unique (still unique-match checked
+before dispatch). `UiaEngine.SnapshotScoped` lives in `src/Imperium.Daemon/UiaEngine.cs`.
+
+Post-fix measurements with the scoped recipe on daemon pid 7172 (fresh `dist` build with `view_21` /
+`p-search` scoping):
+
+- `brave-fast-v5a.json`: CLI wall 3,024 ms, daemon 2,826.78 ms; `brave-fast-v5b.json`: CLI wall 3,041 ms,
+  daemon 2,700.48 ms. Both: 9/11, `last_verified_step=9`, `in_flight_state=none`, `reobserve_required=false`,
+  code `target_not_found` at step 10. Sum of steps 1–9 = 1,958.64 ms (v5a) / 1,829.08 ms (v5b) — i.e. all
+  verified work (Spotify, Wikipedia, Mars type+Enter+reload wait, Threads, Instagram, Threads) takes
+  **~1.83–1.96 s**; the remaining ~0.85 s is the bounded 800 ms `wait_target_ms` retry window on the absent
+  Threads Search link (14–15 cheap retries) before it refuses fail-closed.
+- Scoped steps report `scoped: true` (tab strip resolve 141–303 ms including the ControlView ancestor
+  walk; type resolve 209–213 ms + dispatch ~26–31 ms; scoped wait_for 697–751 ms with 3 polls, all far
+  below the 460–565 ms full Wikipedia scans and 172–240 MB WS growth). Working set after runs: 118.9 MB
+  (peak 126.3 MB) after v5a, 124.2 MB (peak 134.2 MB) after v5b on a 64 MB fresh daemon — still above
+  the 100 MiB budget, but far below the 220/240 MB seen on the daemon after the unscoped Executor runs.
+- Per-step v5a ledger: step 1 focus 0.19; step 2 Spotify click 217.83 (resolve 205.81, scoped); step 3
+  Wikipedia click 148.94 (resolve 141.29, scoped); step 4 type Mars 241.27 (resolve 209.48, dispatch
+  31.23, scoped); step 5 key enter 1.29; step 6 wait_for 751.16 (settle 751.10, 3 polls, 3 events,
+  scoped); step 7 Threads click 230.29 (resolve 223.48, scoped); step 8 Instagram click 56.70 (resolve
+  48.18, scoped); step 9 Threads click 310.97 (resolve 303.20, scoped); step 10 Search link click 853.62
+  (resolve 183.38 + 800 ms retry budget, 14 polls) -> `target_not_found`; step 11 not reached.
+- Scoped selectors never pre-bind targets: each step still takes a fresh snapshot of the ancestor's
+  subtree (or fresh full window on scope miss) immediately before dispatch and requires one unique
+  actionable match. Step 10 has no scope; a scoped call is 0 input on failure (`in_flight_state none`).
+
+#### Executor confirmation retest on 1562c9b (scoped recipe applied after this)
+
+- Paint: **PASS** — cli_wall_ms 1,018, daemon 425.48 ms, 10/10, screenshot confirms house.
+- Brave: ~4 s UIA-handler stalls **GONE** (step 3 59.82 ms vs 4,086 ms before). New issue found:
+  completed 6/11, CLI wall 3,019 ms, daemon 2,151.26 ms; step 7 (`click TabItem Threads`) returned
+  `target_not_found` after a single 496 ms full-window snapshot while the Wikipedia page was reloading;
+  post-run the Threads tab was present (`(5) Home • Threads`). Steps 2/4/7 resolve ~495 ms were just the
+  full Wikipedia snapshot cost (not a timeout quantum). Fix: Scoped tab-strip/search snapshots above +
+  bounded `wait_target_ms` on tab clicks so transient missing targets retry fresh snapshots instead of
+  failing after one scan; scoped recipe v5a/v5b verified 9/11 twice with step 7/8/9 passing in 57–311 ms.
+- Memory after Executor's unscoped runs was 220.3 MB current / 240.0 MB peak on the long-lived daemon;
+  the scoped recipe on a fresh daemon stays around 119–134 MB WS (still above 100 MiB; follow-up).
+
+#### First Executor retest (commit 34f8b6f, before the wake fix below) and what changed
 
 - Paint house: **PASS** — outer wall 1,255 ms, recipe cli_wall_ms=1,020, daemon_ms=404.95, 10/10, screenshot
   confirmed house.

@@ -6,8 +6,20 @@
 #   -> search "nature".
 # No CLI spawn per step, no fixed settle sleeps: tab activation is proven by a
 # window-title predicate (OS GetWindowText, cheap), the Wikipedia search by a
-# fresh node predicate; every click is re-resolved fresh (unique selector match)
-# immediately before dispatch. A login/Play step is NOT part of this script.
+# fresh scoped node predicate; every click is re-resolved fresh (unique selector
+# match) immediately before dispatch.
+#
+# Scoped fresh snapshots (design correction: walk only the ancestor subtree):
+#   * Chrome/Brave tab strips live under Pane automation id "view_21"; tab
+#     clicks scope their fresh snapshot to that subtree (tiny, fast, stable
+#     even while web content is reloading). If the id is absent the daemon
+#     falls back to a fresh whole-window snapshot (still unique-match checked).
+#   * MediaWiki's search form is Group automation id "p-search"; the type and
+#     post-reload wait scope to it. Again: absent scope => fresh full fallback.
+#   * wait_target_ms lets a fresh resolution retry on transient missing targets
+#     (e.g. a tab strip briefly empty during navigation); it never guesses and
+#     still refuses with target_not_found after the bounded budget.
+# A login/Play step is NOT part of this script.
 #
 # Preconditions:
 #   * Brave is maximized with four tabs open: Spotify (open.spotify.com),
@@ -35,15 +47,15 @@ $ErrorActionPreference = 'Stop'
 
 $steps = @(
     @{ command = 'focus' },
-    @{ command = 'click'; role = 'TabItem'; name = 'Spotify'; semantic = $true; expect = @{ window_title_contains = 'Spotify'; timeout_ms = 3000 } },
-    @{ command = 'click'; role = 'TabItem'; name = 'Wikipedia'; semantic = $true; expect = @{ window_title_contains = 'Wikipedia'; timeout_ms = 3000 } },
-    @{ command = 'type'; role = 'Edit'; name = 'Search Wikipedia'; text = 'Mars' },
+    @{ command = 'click'; role = 'TabItem'; name = 'Spotify'; semantic = $true; scope_automation_id = 'view_21'; wait_target_ms = 1000; expect = @{ window_title_contains = 'Spotify'; timeout_ms = 3000 } },
+    @{ command = 'click'; role = 'TabItem'; name = 'Wikipedia'; semantic = $true; scope_automation_id = 'view_21'; wait_target_ms = 1000; expect = @{ window_title_contains = 'Wikipedia'; timeout_ms = 3000 } },
+    @{ command = 'type'; role = 'Edit'; name = 'Search Wikipedia'; scope_automation_id = 'p-search'; text = 'Mars' },
     @{ command = 'key'; keys = 'enter' },
-    @{ command = 'wait_for'; wait_for = @{ role = 'Edit'; name = 'Search Wikipedia'; timeout_ms = 3000 } },
-    @{ command = 'click'; role = 'TabItem'; name = 'Threads'; semantic = $true; expect = @{ window_title_contains = 'Threads'; timeout_ms = 3000 } },
-    @{ command = 'click'; role = 'TabItem'; name = 'Instagram'; semantic = $true; expect = @{ window_title_contains = 'Instagram'; timeout_ms = 3000 } },
-    @{ command = 'click'; role = 'TabItem'; name = 'Threads'; semantic = $true; expect = @{ window_title_contains = 'Threads'; timeout_ms = 3000 } },
-    @{ command = 'click'; role = 'Hyperlink'; name = 'Search Search'; semantic = $true },
+    @{ command = 'wait_for'; wait_for = @{ role = 'Edit'; name = 'Search Wikipedia'; scope_automation_id = 'p-search'; timeout_ms = 3000 } },
+    @{ command = 'click'; role = 'TabItem'; name = 'Threads'; semantic = $true; scope_automation_id = 'view_21'; wait_target_ms = 1500; expect = @{ window_title_contains = 'Threads'; timeout_ms = 3000 } },
+    @{ command = 'click'; role = 'TabItem'; name = 'Instagram'; semantic = $true; scope_automation_id = 'view_21'; wait_target_ms = 1000; expect = @{ window_title_contains = 'Instagram'; timeout_ms = 3000 } },
+    @{ command = 'click'; role = 'TabItem'; name = 'Threads'; semantic = $true; scope_automation_id = 'view_21'; wait_target_ms = 1000; expect = @{ window_title_contains = 'Threads'; timeout_ms = 3000 } },
+    @{ command = 'click'; role = 'Hyperlink'; name = 'Search Search'; semantic = $true; wait_target_ms = 800 },
     @{ command = 'search'; text = 'nature' }
 )
 

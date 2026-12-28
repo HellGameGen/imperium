@@ -194,7 +194,7 @@ internal sealed class UiaEngine
                 stack.Push((root, 0));
                 int visited = 0;
                 var found = new List<AutomationElement>(2);
-                while (stack.Count > 0 && visited < 350 && found.Count < 2)
+                while (stack.Count > 0 && visited < 600 && found.Count < 2)
                 {
                     var (el, depth) = stack.Pop();
                     visited++;
@@ -215,13 +215,13 @@ internal sealed class UiaEngine
                         found.Add(el);
                         if (found.Count >= 2) break;
                     }
-                    if (depth < 6)
+                    if (depth < 14)
                     {
                         try
                         {
                             var children = new List<AutomationElement>(16);
                             var ch = walker.GetFirstChild(el);
-                            while (ch != null && children.Count < 80)
+                            while (ch != null && children.Count < 120)
                             {
                                 children.Add(ch);
                                 ch = walker.GetNextSibling(ch);
