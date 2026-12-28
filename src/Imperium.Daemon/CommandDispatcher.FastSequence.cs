@@ -68,6 +68,10 @@ internal sealed partial class CommandDispatcher
                 var raw = steps[i];
                 var scmd = (raw.Command ?? string.Empty).Trim().ToLowerInvariant();
                 var step = CloneStepForBatch(raw, req);
+                // Approved-baseline identity is always the ORIGINAL step
+                // identity (before this runner stamps a fresh id/frame token
+                // or inherits the parent hwnd), never the runtime binding.
+                step.InternalBaselineIdentity = RiskClassifier.StepIdentity(raw);
                 if (req.PendingExecutionMarker != null)
                     step.PendingExecutionMarker = req.PendingExecutionMarker;
 
@@ -162,14 +166,14 @@ internal sealed partial class CommandDispatcher
 
                 // ---- Validation before any dispatch ----
                 var expect = step.Expect;
-                if (expect != null && !TargetWaiter.HasCriteria(expect))
+                if (expect != null && !TargetWaiter.HasCriteria(expect) && scmd != "drag")
                 {
                     failCode = "invalid_expect";
                     failError = "'expect' must specify name/role/automation_id/value_contains or window_title_contains.";
                     break;
                 }
                 step.Expect = null; // fast runner settles via pre-subscribed event-woken predicate itself
-                bool hasExpect = expect != null;
+                bool hasExpect = expect != null && TargetWaiter.HasCriteria(expect);
                 int expectTimeout = hasExpect ? TargetWaiter.ClampExpectTimeoutMs(expect!.TimeoutMs) : 0;
                 bool predicateNodeExpect = hasExpect && FastWaitPolicy.HasNodeCriteria(expect);
 
@@ -206,7 +210,7 @@ internal sealed partial class CommandDispatcher
                         ? pendingWake
                         : FastSequenceRunner.UiaWake.SubscribeWindow(hwnd);
                     if (!ReferenceEquals(wake, pendingWake)) { pendingWake?.Dispose(); pendingWake = wake; wakeHwnd = hwnd; }
-                    int waitBudget = TargetWaiter.ClampWaitTargetMs(step.WaitTargetMs ?? 1500);
+                    int waitBudget = TargetWaiter.ClampWaitTargetMs(step.WaitTargetMs ?? 0);
                     var resolveSw = Stopwatch.StartNew();
                     UiaEngine.CachedEntry? entry = null;
                     string? resolvedToken = null;
@@ -474,6 +478,7 @@ internal sealed partial class CommandDispatcher
             LastVerifiedStep = lastVerified,
             InFlightStep = inFlightStep,
             InFlightState = inFlightState,
+            ReobserveRequired = inFlightState == "unknown",
             StepResults = results,
             Message = $"Fast sequence completed {completed}/{steps.Count} steps (last verified step={lastVerified})."
         };
@@ -602,7 +607,7 @@ internal sealed partial class CommandDispatcher
 
         // Pixel checkpoint: poll captures (no fixed settle sleep) until the
         // drag bounding box shows changed pixels or the timeout elapses.
-        int timeoutMs = Math.Clamp(step.Expect?.TimeoutMs ?? 800, 50, 3000);
+        int timeoutMs = Math.Clamp(step.Expect?.TimeoutMs ?? step.TimeoutMs ?? 800, 50, 3000);
         var settleSw = Stopwatch.StartNew();
         while (true)
         {

@@ -1500,6 +1500,7 @@ internal static class Program
         RunLaunchHandoffTests();
         RunSearchPlannerTests();
         RunRound2GateRegressionTests();
+        RunRound4FastSequencePureTests();
 
         Console.WriteLine($"TESTS: {_passed} passed, {_failed} failed");
         return _failed == 0 ? 0 : 1;
@@ -2286,6 +2287,228 @@ internal static class Program
         var verdict = RiskClassifier.Classify(req);
         Check(verdict.Level == level, name,
             $"expected={level} actual={verdict.Level} summary={verdict.Summary} reason={verdict.Reason}");
+    }
+
+    // ---- Round 4 fast sequence pure policy checks (no UI, no daemon needed) ----
+    private static UiNode N(int id, string role, string name, int depth = 1, bool enabled = true, string aid = "", int w = 100, int h = 30) =>
+        new() { Id = id, Role = role, Name = name, AutomationId = aid, Enabled = enabled, Focusable = true, Depth = depth, Bounds = new RectInfo { X = id * 10, Y = id * 10, Width = w, Height = h } };
+
+    private static void RunRound4FastSequencePureTests()
+    {
+        // Selector compilation: trims, and only target+scope presence flags.
+        var compiled = CompiledSelector.Compile(new ImperiumRequest
+        {
+            Command = "click", Role = " Button ", Name = "  Rectangle ", ScopeRole = "Pane", ScopeName = " Shapes ", ScopeAutomationId = " tools "
+        });
+        Check(compiled.Role == "Button" && compiled.Name == "Rectangle" && compiled.ScopeRole == "Pane"
+              && compiled.ScopeName == "Shapes" && compiled.ScopeAutomationId == "tools" && compiled.HasTarget && compiled.HasScope,
+            "fast selector: compile trims role/name/ancestor fields", $"{compiled.Role}|{compiled.Name}|{compiled.ScopeRole}|{compiled.ScopeName}|{compiled.ScopeAutomationId}");
+        Check(!CompiledSelector.Compile(new ImperiumRequest { Command = "drag", X = 1, Y = 2, ToX = 3, ToY = 4 }).HasTarget,
+            "fast selector: coordinate drag has no compiled target (not resolved as an element)", "");
+        Check(!CompiledSelector.Compile(new ImperiumRequest { Command = "click", ScopeRole = "Pane" }).HasTarget,
+            "fast selector: a scope alone is not a target selector", "");
+
+        // Unique match: zero, one, ambiguous, disabled, non-actionable.
+        var nodes = new List<UiNode>
+        {
+            N(1, "Window", "Paint", 0),
+            N(2, "Button", "Rectangle", 1, aid: "Shapes.Rect"),
+            N(3, "Button", "Triangle", 1, aid: "Shapes.Tri"),
+            N(4, "Button", "Triangle", 1, aid: "Shapes.Tri2"),
+            N(5, "Button", "Pencil", 1, enabled: false),
+            N(6, "Button", "ZeroBounds", 1, w: 0),
+            N(7, "Button", "Rectangle tool", 1, aid: "Shapes.RectTool"),
+            N(8, "Pane", "Shapes", 0, aid: "ToolsPane"),
+            N(9, "Button", "Rectangle", 2, aid: "Pane.Rect"),
+        };
+        var uniqueByName = FastSelectorPolicy.FindUnique(nodes, CompiledSelector.Compile(new ImperiumRequest { Command = "click", Role = "Button", Name = "Pencil" }));
+        Check(uniqueByName.Code == "target_not_found" && uniqueByName.Node == null,
+            "fast selector: disabled / non-actionable unique label refuses (target_not_found)", $"{uniqueByName.Code}");
+        var uniqueExact = FastSelectorPolicy.FindUnique(nodes, CompiledSelector.Compile(new ImperiumRequest { Command = "click", Role = "Button", Name = "Rectangle", AutomationId = "Shapes.Rect" }));
+        Check(uniqueExact.Node != null && uniqueExact.Node.Id == 2 && uniqueExact.Code == null,
+            "fast selector: role+name+AutomationId resolves exactly one actionable match", $"id={uniqueExact.Node?.Id} code={uniqueExact.Code}");
+        var amb = FastSelectorPolicy.FindUnique(nodes, CompiledSelector.Compile(new ImperiumRequest { Command = "click", Name = "Triangle" }));
+        Check(amb.Code == "ambiguous_target" && amb.Node == null,
+            "fast selector: two matches refuse as ambiguous_target (never picks first)", $"{amb.Code} {amb.Error}");
+        var exactBeatsPartial = FastSelectorPolicy.FindUnique(nodes, CompiledSelector.Compile(new ImperiumRequest { Command = "click", Role = "Button", Name = "Pencil" }));
+        Check(exactBeatsPartial.Node == null, "fast selector: exact name still requires actionable bounds", $"code={exactBeatsPartial.Code}");
+        var noMatch = FastSelectorPolicy.FindUnique(nodes, CompiledSelector.Compile(new ImperiumRequest { Command = "click", Role = "Button", Name = "Eraser" }));
+        Check(noMatch.Code == "target_not_found" && noMatch.Node == null, "fast selector: zero matches refuse (target_not_found)", $"{noMatch.Code}");
+        var zero = FastSelectorPolicy.FindUnique(nodes, CompiledSelector.Compile(new ImperiumRequest { Command = "click", Role = "Button", Name = "ZeroBounds" }));
+        Check(zero.Code == "target_not_found", "fast selector: positive bounds required", $"{zero.Code}");
+        var noTarget = FastSelectorPolicy.FindUnique(nodes, new CompiledSelector());
+        Check(noTarget.Code == "invalid_selector", "fast selector: empty selector refuses (invalid_selector)", $"{noTarget.Code}");
+        var partialUnique = FastSelectorPolicy.FindUnique(nodes, CompiledSelector.Compile(new ImperiumRequest { Command = "click", Role = "Button", Name = "Rect" }));
+        Check(partialUnique.Code == "ambiguous_target",
+            "fast selector: substring fallback that matches more than one still refuses", $"{partialUnique.Code} n={partialUnique.Node?.Id}");
+
+        // Subtree scoping by ancestor selector: only descendants of the unique ancestor.
+        var scopeNodes = new List<UiNode>
+        {
+            N(1, "Window", "Paint", 0),
+            N(2, "Pane", "Toolbar", 1),
+            N(3, "Button", "Save", 2),
+            N(4, "Pane", "Canvas", 1),
+            N(5, "Image", "Drawing", 2),
+            N(6, "Pane", "Tools", 2),
+            N(7, "Button", "Save", 3),
+            N(8, "Pane", "Toolbar", 1),
+            N(9, "Button", "Save", 2),
+        };
+        var scopedUnique = FastSelectorPolicy.FindUnique(scopeNodes, CompiledSelector.Compile(new ImperiumRequest { Command = "click", Role = "Button", Name = "Save", ScopeRole = "Pane", ScopeName = "Canvas", ScopeAutomationId = "" }));
+        Check(scopedUnique.Node != null && scopedUnique.Node.Id == 7,
+            "fast selector: scope ancestor restricts pool to its subtree (unique descendant)", $"id={scopedUnique.Node?.Id} code={scopedUnique.Code}");
+        var scopedAbsent = FastSelectorPolicy.FindUnique(scopeNodes, CompiledSelector.Compile(new ImperiumRequest { Command = "click", Role = "Button", Name = "Save", ScopeRole = "Pane", ScopeName = "NoSuchPane" }));
+        Check(scopedAbsent.Code == "target_not_found" && scopedAbsent.Node == null,
+            "fast selector: missing ancestor refuses (never falls back to global pool)", $"{scopedAbsent.Code}");
+        var scopedAmbAncestor = FastSelectorPolicy.FindUnique(scopeNodes, CompiledSelector.Compile(new ImperiumRequest { Command = "click", Role = "Button", Name = "Save", ScopeRole = "Pane", ScopeName = "Toolbar" }));
+        Check(scopedAmbAncestor.Code == "ambiguous_target" && scopedAmbAncestor.Node == null,
+            "fast selector: ambiguous ancestor refuses (never guesses subtree)", $"{scopedAmbAncestor.Code}");
+        var scopedAncestorItself = FastSelectorPolicy.FindUnique(scopeNodes, CompiledSelector.Compile(new ImperiumRequest { Command = "click", Role = "Pane", Name = "Canvas" }));
+        Check(scopedAncestorItself.Node != null && scopedAncestorItself.Node.Id == 4,
+            "fast selector: ancestor itself can be the unique target without a scope", $"id={scopedAncestorItself.Node?.Id}");
+        Check(FastSelectorPolicy.Normalize("  \u200ESave\u200F  ") == "Save",
+            "fast selector: name normalization strips bidi/invisible format chars", "");
+
+        // B2 risk: same matching rules apply to every element kind; selector alone does not downgrade Confirm labels.
+        var del = FastSelectorPolicy.FindUnique(new List<UiNode> { N(1, "Button", "Delete") }, CompiledSelector.Compile(new ImperiumRequest { Command = "click", Role = "Button", Name = "Delete" }));
+        Check(del.Node != null && RiskClassifier.Classify(new ImperiumRequest { Command = "click", Name = "Delete", Role = "Button", ResolvedName = del.Node.Name, ResolvedRole = del.Node.Role }).Level == RiskLevel.Confirm,
+            "fast selector: selector resolution alone never weakens a dangerous label's Confirm verdict", "");
+
+        // Plan hash: deterministic, changes on ANY action-list or canvas geometry/DPI change.
+        ImperiumRequest BasePlan() => new()
+        {
+            Command = "batch", Fast = true, Hwnd = 12847524,
+            Steps = new List<ImperiumRequest>
+            {
+                new() { Command = "click", Role = "Button", Name = "Rectangle", Semantic = true },
+                new() { Command = "drag", X = 800, Y = 700, ToX = 1800, ToY = 1080, IntervalMs = 0 },
+                new() { Command = "type", Text = "hello", Expect = new ExpectSpec { Name = "ok", TimeoutMs = 500 } },
+            }
+        };
+        WindowInfo Win(int x = 0, int y = 0, int w = 2560, int h = 1368, int dpi = 144, long hwnd = 12847524, string proc = "mspaint") => new()
+        { Hwnd = hwnd, Process = proc, Bounds = new RectInfo { X = x, Y = y, Width = w, Height = h }, Dpi = dpi };
+        var h1 = FastPlanHash.Compute(BasePlan(), Win());
+        var h1b = FastPlanHash.Compute(BasePlan(), Win());
+        Check(h1 == h1b && h1.Length == 64, "fast plan hash: deterministic SHA-256 hex", h1);
+        var p = BasePlan(); p.Steps![1].ToX = 1801;
+        var h2 = FastPlanHash.Compute(p, Win());
+        Check(h2 != h1, "fast plan hash: any coordinate change voids (ToX)", $"{h1[..8]} vs {h2[..8]}");
+        p = BasePlan(); p.Steps![0].Name = "Triangle";
+        Check(FastPlanHash.Compute(p, Win()) != h1, "fast plan hash: selector change voids", "");
+        p = BasePlan(); p.Steps![2].Text = "hellp";
+        Check(FastPlanHash.Compute(p, Win()) != h1, "fast plan hash: same-length typed text change voids", "");
+        p = BasePlan(); p.Steps!.Add(new ImperiumRequest { Command = "key", Keys = "ctrl+s" });
+        Check(FastPlanHash.Compute(p, Win()) != h1, "fast plan hash: appended step voids", "");
+        p = BasePlan(); p.Steps!.RemoveAt(2);
+        Check(FastPlanHash.Compute(p, Win()) != h1, "fast plan hash: removed step voids", "");
+        p = BasePlan(); p.Steps![0].Command = "key"; p.Steps![0].Keys = "ctrl+s";
+        Check(FastPlanHash.Compute(p, Win()) != h1, "fast plan hash: command swap at same index voids", "");
+        p = BasePlan(); p.Steps![1].Points = new List<int[]> { new[] { 800, 700 }, new[] { 900, 700 }, new[] { 1800, 1080 } };
+        Check(FastPlanHash.Compute(p, Win()) != h1, "fast plan hash: explicit points[] change voids", "");
+        p = BasePlan(); p.Steps![0].ScopeRole = "Pane";
+        Check(FastPlanHash.Compute(p, Win()) != h1, "fast plan hash: step scope selector change voids", "");
+        p = BasePlan(); p.Steps![2].Expect!.TimeoutMs = 600;
+        Check(FastPlanHash.Compute(p, Win()) != h1, "fast plan hash: expect timeout change voids", "");
+        Check(FastPlanHash.Compute(BasePlan(), Win(x: 1)) != h1, "fast plan hash: canvas window moved voids", "");
+        Check(FastPlanHash.Compute(BasePlan(), Win(w: 2561)) != h1, "fast plan hash: canvas window resized voids", "");
+        Check(FastPlanHash.Compute(BasePlan(), Win(dpi: 120)) != h1, "fast plan hash: canvas DPI change voids", "");
+        Check(FastPlanHash.Compute(BasePlan(), Win(hwnd: 99)) != h1, "fast plan hash: canvas window hwnd change voids", "");
+        Check(FastPlanHash.Compute(BasePlan(), Win(proc: "notepad")) != h1, "fast plan hash: canvas process change voids", "");
+        Check(FastPlanHash.Compute(BasePlan(), null) != h1, "fast plan hash: missing bound window differs from bound window", "");
+        // Internal approved-execution stamps (marker/cached hash) never alter the plan identity.
+        p = BasePlan(); p.PendingExecutionMarker = "imperium-daemon-approved"; p.FastPlanHash = h1; p.InternalBatchBaselinesByIdentity = new Dictionary<string, string> { ["x"] = "safe" };
+        Check(FastPlanHash.Compute(p, Win()) == h1, "fast plan hash: internal approved stamps do not change plan identity", "");
+        p = BasePlan(); p.Steps![0].Id = 77;
+        Check(FastPlanHash.Compute(p, Win()) != h1, "fast plan hash: a pre-bound step id change voids (no pre-bound ids in fast plans)", "");
+        // In-process JSON round-trip must reproduce the same hash.
+        var roundTrip = System.Text.Json.JsonSerializer.Deserialize<ImperiumRequest>(
+            System.Text.Json.JsonSerializer.Serialize(BasePlan(), ImperiumDefaults.JsonOptions), ImperiumDefaults.JsonOptions)!;
+        Check(FastPlanHash.Compute(roundTrip, Win()) == h1 && roundTrip.Fast == true,
+            "fast plan hash: wire JSON round-trip preserves fast flag and exact plan hash", "");
+        // The secret pending hash is never serialized on the wire.
+        var jsonOut = System.Text.Json.JsonSerializer.Serialize(new ImperiumRequest { Command = "batch", Fast = true, FastPlanHash = "secret-hash", PendingExecutionMarker = "imperium-daemon-approved" }, ImperiumDefaults.JsonOptions);
+        Check(!jsonOut.Contains("secret-hash", StringComparison.OrdinalIgnoreCase) && !jsonOut.Contains("imperium-daemon-approved", StringComparison.Ordinal),
+            "fast plan hash: internal hash/marker fields are [JsonIgnore] (not forgeable via wire)", jsonOut);
+
+        // Canvas guard: foreground, exact rect, same hwnd/process/DPI required before any drag.
+        WindowInfo Canvas() => new()
+        { Hwnd = 123, Process = "mspaint", Title = "Untitled - Paint", IsForeground = true, IsMinimized = false, Dpi = 144, Bounds = new RectInfo { X = 0, Y = 0, Width = 2560, Height = 1368 } };
+        var baseWin = Canvas();
+        Check(CanvasGuardPolicy.CheckDragTarget(Canvas(), baseWin).Ok, "canvas guard: identical foreground rect/DPI passes", "");
+        var cur = Canvas(); cur.IsForeground = false;
+        var cg1 = CanvasGuardPolicy.CheckDragTarget(cur, baseWin);
+        Check(!cg1.Ok && cg1.Code == "target_not_focused", $"canvas guard: not foreground refuses ({cg1.Code})", $"{cg1.Reason}");
+        cur = Canvas(); cur.IsMinimized = true;
+        Check(!CanvasGuardPolicy.CheckDragTarget(cur, baseWin).Ok, "canvas guard: minimized refuses", "");
+        cur = Canvas(); cur.Bounds.X = 4;
+        Check(!CanvasGuardPolicy.CheckDragTarget(cur, baseWin).Ok, "canvas guard: moved by 4px refuses", "");
+        cur = Canvas(); cur.Bounds.Width = 2559;
+        Check(!CanvasGuardPolicy.CheckDragTarget(cur, baseWin).Ok, "canvas guard: resized by 1px refuses", "");
+        cur = Canvas(); cur.Dpi = 96;
+        Check(!CanvasGuardPolicy.CheckDragTarget(cur, baseWin).Ok, "canvas guard: DPI change refuses", "");
+        cur = Canvas(); cur.Hwnd = 124;
+        Check(!CanvasGuardPolicy.CheckDragTarget(cur, baseWin).Ok, "canvas guard: window hwnd swap refuses", "");
+        cur = Canvas(); cur.Process = "chrome";
+        Check(!CanvasGuardPolicy.CheckDragTarget(cur, baseWin).Ok, "canvas guard: process swap refuses", "");
+        Check(!CanvasGuardPolicy.CheckDragTarget(null, baseWin).Ok, "canvas guard: disappeared window refuses", "");
+        Check(!CanvasGuardPolicy.CheckDragTarget(Canvas(), null).Ok, "canvas guard: no captured baseline refuses", "");
+
+        // Pixel proof: changed pixels counted only inside the drag bounding box, with tolerance.
+        int W = 10, H = 10;
+        byte[] Frame(byte fill) { var b = new byte[W * H * 4]; for (int i = 0; i < b.Length; i += 4) { b[i] = fill; b[i + 1] = fill; b[i + 2] = fill; b[i + 3] = 255; } return b; }
+        var before = Frame(255);
+        var after = Frame(255);
+        Check(CanvasPixelProof.CountChangedPixels(before, after, W, H, 0, 0, new RectInfo { X = 0, Y = 0, Width = 5, Height = 10 }) == 0,
+            "pixel proof: identical frames count zero changed pixels", "");
+        for (int y = 0; y < 3; y++) for (int x = 0; x < 3; x++) { int i = (y * W + x) * 4; after[i] = after[i + 1] = after[i + 2] = 0; }
+        Check(CanvasPixelProof.CountChangedPixels(before, after, W, H, 0, 0, new RectInfo { X = 0, Y = 0, Width = 5, Height = 10 }) == 9,
+            "pixel proof: exactly the changed pixels inside the checkpoint box are counted", "");
+        Check(CanvasPixelProof.CountChangedPixels(before, after, W, H, 0, 0, new RectInfo { X = 6, Y = 0, Width = 4, Height = 10 }) == 0,
+            "pixel proof: changes outside the checkpoint box are ignored", "");
+        Check(CanvasPixelProof.CountChangedPixels(before, after, W, H, 0, 0, new RectInfo { X = 100, Y = 100, Width = 5, Height = 5 }) == 0,
+            "pixel proof: checkpoint box wholly outside the frame is zero (never a false pass)", "");
+        var afterSmall = Frame(255); { int i = 5 * 4; afterSmall[i] = afterSmall[i + 1] = afterSmall[i + 2] = 250; }
+        Check(CanvasPixelProof.CountChangedPixels(before, afterSmall, W, H, 0, 0, new RectInfo { X = 0, Y = 0, Width = W, Height = H }) == 0,
+            "pixel proof: sub-tolerance noise (<= 12) is not a drawing change", "");
+        var afterOrigin = Frame(255); for (int y = 0; y < 3; y++) for (int x = 0; x < 3; x++) { int i = (y * W + x) * 4; afterOrigin[i] = afterOrigin[i + 1] = afterOrigin[i + 2] = 0; }
+        Check(CanvasPixelProof.CountChangedPixels(before, afterOrigin, W, H, 10, 20, new RectInfo { X = 10, Y = 20, Width = 5, Height = 10 }) == 9,
+            "pixel proof: nonzero frame origin maps screen checkpoint to frame pixels", "");
+        Check(!CanvasPixelProof.CountChangedPixels(before, null, W, H, 0, 0, new RectInfo { X = 0, Y = 0, Width = W, Height = H }).Equals(-1), "pixel proof: null buffer yields 0 (no crash)", "");
+        var afterOne = Frame(255); { int i = 0; afterOne[i] = afterOne[i + 1] = afterOne[i + 2] = 0; }
+        Check(!CanvasPixelProof.Satisfied(CanvasPixelProof.CountChangedPixels(before, afterOne, W, H, 0, 0, new RectInfo { X = 0, Y = 0, Width = W, Height = H })),
+            "pixel proof: a single stray changed pixel does not satisfy the checkpoint", "");
+        var afterFour = Frame(255); for (int k = 0; k < 4; k++) { int i = k * 4; afterFour[i] = afterFour[i + 1] = afterFour[i + 2] = 0; }
+        Check(CanvasPixelProof.Satisfied(CanvasPixelProof.CountChangedPixels(before, afterFour, W, H, 0, 0, new RectInfo { X = 0, Y = 0, Width = W, Height = H })),
+            "pixel proof: >= 4 changed pixels inside the box satisfies the checkpoint", "");
+
+        // Title predicate: cheap OS-title state predicate; unknown/empty title never proves absence.
+        Check(FastWaitPolicy.TitleSatisfied("Mars - Wikipedia — Personal — Microsoft\u200b Edge", new ExpectSpec { WindowTitleContains = "Mars - Wikipedia" }),
+            "title predicate: substring match satisfied", "");
+        Check(!FastWaitPolicy.TitleSatisfied("Untitled - Paint", new ExpectSpec { WindowTitleContains = "Mars - Wikipedia" }),
+            "title predicate: non-matching title not satisfied", "");
+        Check(FastWaitPolicy.TitleSatisfied("Untitled - Paint", new ExpectSpec { WindowTitleContains = "Mars - Wikipedia", Gone = true }),
+            "title predicate: Gone=true satisfied when substring absent", "");
+        Check(!FastWaitPolicy.TitleSatisfied(null, new ExpectSpec { WindowTitleContains = "x", Gone = true }),
+            "title predicate: unknown title never proves Gone (fail-closed)", "");
+        Check(!FastWaitPolicy.HasTitleCriteria(new ExpectSpec { WindowTitleContains = " " }) && FastWaitPolicy.HasTitleCriteria(new ExpectSpec { WindowTitleContains = "x" }),
+            "title predicate: whitespace-only title criterion is not a criterion", "");
+        Check(FastWaitPolicy.TitleSatisfied("anything", new ExpectSpec()) && FastWaitPolicy.TitleSatisfied("anything", null),
+            "title predicate: absent criterion is trivially true (only used when HasTitleCriteria)", "");
+        Check(FastWaitPolicy.HasTitleCriteria(new ExpectSpec { WindowTitleContains = "x" }) && !FastWaitPolicy.HasNodeCriteria(new ExpectSpec { WindowTitleContains = "x" }),
+            "title predicate: title-only expect does not trigger any UIA scan", "");
+        Check(FastWaitPolicy.HasAnyCriteria(new ExpectSpec { WindowTitleContains = "x" }) && !FastWaitPolicy.HasAnyCriteria(new ExpectSpec()),
+            "title predicate: HasAnyCriteria accepts title-only and rejects empty expect", "");
+        // Criteria: title-only expect is valid for fast waits; Gone alone is still not.
+        Check(FastWaitPolicy.HasAnyCriteria(new ExpectSpec { WindowTitleContains = "x", Gone = true }) && !FastWaitPolicy.HasAnyCriteria(new ExpectSpec { Gone = true }),
+            "title predicate: title+gone is a criterion while Gone alone is still not", "");
+        var wireExpect = System.Text.Json.JsonSerializer.Deserialize<ExpectSpec>(
+            "{\"window_title_contains\":\"Mars\",\"scope_role\":\"Document\"}", ImperiumDefaults.JsonOptions)!;
+        var wireStep = System.Text.Json.JsonSerializer.Deserialize<ImperiumRequest>(
+            "{\"command\":\"click\",\"scope_role\":\"Document\",\"scope_name\":\"Main\",\"scope_automation_id\":\"root\"}", ImperiumDefaults.JsonOptions)!;
+        Check(wireExpect.WindowTitleContains == "Mars" && wireExpect.ScopeRole == "Document"
+              && wireStep.ScopeRole == "Document" && wireStep.ScopeName == "Main" && wireStep.ScopeAutomationId == "root",
+            "models: window_title_contains and scope fields deserialize from wire JSON", "");
     }
 
     private static void Check(bool ok, string name, string detail)

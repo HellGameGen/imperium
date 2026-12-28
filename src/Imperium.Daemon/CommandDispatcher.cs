@@ -1223,10 +1223,23 @@ internal sealed partial class CommandDispatcher
                         // Click-to-focus happens asynchronously: wait for the
                         // clicked input to actually hold focus (runtime-id
                         // identity) before typing; fail closed on timeout.
-                        if (entry.Node.Focusable && IsInputRole(entry.Node.Role)
-                            && !WaitForFocusOnElement(entry.Element, 300))
-                            return Error("target_not_focused",
-                                $"Target field '{entry.Node.Name}' did not take keyboard focus; nothing typed.");
+                        // Web content in a just-activated browser tab can
+                        // consume the first activation click; no text has been
+                        // typed yet, so retry the SAME bound element's click
+                        // once and re-prove focus before failing closed.
+                        if (entry.Node.Focusable && IsInputRole(entry.Node.Role))
+                        {
+                            bool inputFocused = WaitForFocusOnElement(entry.Element, 300);
+                            if (!inputFocused)
+                            {
+                                ct.ThrowIfCancellationRequested();
+                                InputEngine.Click(entry.Node.Bounds.CenterX, entry.Node.Bounds.CenterY);
+                                inputFocused = WaitForFocusOnElement(entry.Element, 500);
+                            }
+                            if (!inputFocused)
+                                return Error("target_not_focused",
+                                    $"Target field '{entry.Node.Name}' did not take keyboard focus; nothing typed.");
+                        }
                     }
                     else
                     {

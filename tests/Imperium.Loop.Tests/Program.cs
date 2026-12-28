@@ -80,6 +80,7 @@ internal static class Program
             RunUxGateFixTests();
             RunConfirmationOptOutTests();
             RunWindowsExecutorFixTests();
+            RunFastBatchTests();
         }
         finally
         {
@@ -1346,7 +1347,11 @@ internal static class Program
             var shortPanel = new OverlayEngine.ConfirmPanel("Konfirmasi diperlukan", "click 'Send'", "click 'Send'",
                 "Aksi memerlukan konfirmasi fisik.", 0, 30000, 1000);
             var longPanel = shortPanel with { Detail = string.Join(" ", Enumerable.Repeat("Rincian aksi harus terbaca.", 32)) };
-            using var small = form.Render(shortPanel, 0, out var smallApprove, out _)!;
+            // Render reuses one internal canvas across calls (Round 3 memory
+            // trim) and disposes the previous bitmap when the height changes;
+            // keep a private copy of the first render for the pixel checks.
+            var firstSmall = form.Render(shortPanel, 0, out var smallApprove, out _)!;
+            using var small = new System.Drawing.Bitmap(firstSmall);
             using var large = form.Render(longPanel, 0, out var largeApprove, out var largeReject)!;
             Check(large.Height > small.Height && largeApprove != null && largeApprove.Y == smallApprove?.Y
                   && largeReject.Y == largeApprove.Y && largeReject.X + largeReject.Width < largeApprove.X,
@@ -1419,6 +1424,435 @@ internal static class Program
             _policy.SetPolicyInMemory(saved);
             try { _dispatcher.PendingStore.CancelActive(DateTimeOffset.UtcNow, "test_cleanup"); } catch { }
             _overlayForTestHide?.HideConfirmation();
+        }
+    }
+
+    private static List<Dictionary<string, object?>> FastLedgerOf(ImperiumResponse r) =>
+        r.Data != null && r.Data.TryGetValue("ledger", out var v) && v is List<Dictionary<string, object?>> l ? l : new();
+
+    private static Dictionary<string, object?> FastSpans(Dictionary<string, object?> entry) =>
+        entry.TryGetValue("spans", out var v) && v is Dictionary<string, object?> d ? d : new();
+
+    private static void RunFastBatchTests()
+    {
+        _policy.Resume();
+        _dispatcher.PendingStore.CancelActive(DateTimeOffset.UtcNow, "test_cleanup");
+        _overlayForTestHide?.HideConfirmation();
+        var savedPolicy = CloneTestPolicy(_policy.Policy);
+        try
+        {
+            var off = CloneTestPolicy(savedPolicy);
+            off.RequireConfirmation = false;
+            _policy.SetPolicyInMemory(off);
+
+            // ---- Fast batch gate off: 2 unique selector clicks in ONE call,
+            // fresh resolution per step, per-step spans, last-verified contract.
+            using var fw = new TestWindow(880, 140);
+            long fh = fw.Hwnd;
+            var c1 = fw.AddCounterButton("FastAlpha");
+            var c2 = fw.AddCounterButton("FastBeta");
+            var stepClick1 = new ImperiumRequest { Command = "click", Role = "Button", Name = "FastAlpha", Semantic = true };
+            var stepClick2 = new ImperiumRequest { Command = "click", Role = "Button", Name = "FastBeta", Semantic = true };
+            var fast1 = Send(new ImperiumRequest
+            {
+                Command = "batch", Fast = true, Hwnd = fh,
+                Steps = new List<ImperiumRequest> { stepClick1, stepClick2 }
+            });
+            var fl1 = FastLedgerOf(fast1);
+            var fs0 = fl1.Count >= 1 ? FastSpans(fl1[0]) : new Dictionary<string, object?>();
+            var fs1 = fl1.Count >= 2 ? FastSpans(fl1[1]) : new Dictionary<string, object?>();
+            bool spansComplete = new[] { "spawn_ms", "resolve_ms", "dispatch_ms", "settle_ms", "llm_ms", "gate_ms", "total_ms" }
+                .All(k => fs1.ContainsKey(k));
+            Check(fast1.Ok && fast1.Fast == true && fast1.CompletedSteps == 2 && fast1.LastVerifiedStep == 2
+                  && fast1.InFlightStep == null && fast1.InFlightState == "none" && fast1.ReobserveRequired == false
+                  && c1.Count == 1 && c2.Count == 1 && fl1.Count == 2 && spansComplete
+                  && Equals(fs0.GetValueOrDefault("resolve_note"), "fresh_unique_selector")
+                  && Equals(fs1.GetValueOrDefault("resolve_note"), "fresh_unique_selector")
+                  && fast1.Data != null && fast1.Data.ContainsKey("plan_hash"),
+                "R4 fast batch: two unique selectors resolve fresh in one daemon call, ledger has full spans/resolve notes",
+                $"ok={fast1.Ok} code={fast1.Code} err={fast1.Error} completed={fast1.CompletedSteps} c1={c1.Count} c2={c2.Count} ledger={fl1.Count} spansKeys={string.Join(",", fs1.Keys)}");
+
+            // ---- Ambiguity: 2 same-named buttons refuse; step 1 already ran and
+            // is reported as last_verified_step=1; zero input on the ambiguous step.
+            var dup1 = fw.AddCounterButton("FastDup");
+            var dup2 = fw.AddCounterButton("FastDup");
+            int alphaBefore = c1.Count;
+            var fastAmb = Send(new ImperiumRequest
+            {
+                Command = "batch", Fast = true, Hwnd = fh,
+                Steps = new List<ImperiumRequest>
+                {
+                    new() { Command = "click", Role = "Button", Name = "FastAlpha", Semantic = true },
+                    new() { Command = "click", Role = "Button", Name = "FastDup", Semantic = true }
+                }
+            });
+            Check(!fastAmb.Ok && fastAmb.Code == "ambiguous_target" && fastAmb.CompletedSteps == 1
+                  && fastAmb.LastVerifiedStep == 1 && fastAmb.InFlightStep == null && fastAmb.InFlightState == "none"
+                  && fastAmb.ReobserveRequired == false && c1.Count == alphaBefore + 1
+                  && dup1.Count == 0 && dup2.Count == 0 && FastLedgerOf(fastAmb).Count == 2,
+                "R4 fast batch: ambiguous selector refuses (ambiguous_target) with zero input, reports last_verified_step=1",
+                $"ok={fastAmb.Ok} code={fastAmb.Code} err={fastAmb.Error} completed={fastAmb.CompletedSteps} last={fastAmb.LastVerifiedStep} inflight={fastAmb.InFlightState} dup1={dup1.Count} dup2={dup2.Count}");
+
+            // ---- Missing selector: refuses target_not_found; zero input.
+            var fastMissing = Send(new ImperiumRequest
+            {
+                Command = "batch", Fast = true, Hwnd = fh,
+                Steps = new List<ImperiumRequest> { new() { Command = "click", Role = "Button", Name = "FastDoesNotExist", Semantic = true } }
+            });
+            Check(!fastMissing.Ok && fastMissing.Code == "target_not_found" && fastMissing.CompletedSteps == 0
+                  && fastMissing.LastVerifiedStep == 0 && fastMissing.InFlightState == "none" && fastMissing.ReobserveRequired == false,
+                "R4 fast batch: missing selector refuses target_not_found before dispatch",
+                $"ok={fastMissing.Ok} code={fastMissing.Code} last={fastMissing.LastVerifiedStep} inflight={fastMissing.InFlightState}");
+
+            // ---- Pre-bound id/frame_token steps are not accepted by the fast path.
+            int beforePreBound = c1.Count;
+            var fastPreBound = Send(new ImperiumRequest
+            {
+                Command = "batch", Fast = true, Hwnd = fh,
+                Steps = new List<ImperiumRequest> { new() { Command = "click", Id = 123, FrameToken = "fstale", Semantic = true } }
+            });
+            Check(!fastPreBound.Ok && fastPreBound.Code == "invalid_fast_step" && fastPreBound.CompletedSteps == 0
+                  && fastPreBound.InFlightState == "none" && c1.Count == beforePreBound,
+                "R4 fast batch: pre-bound id/frame_token click refused (fresh selectors only), zero input",
+                $"ok={fastPreBound.Ok} code={fastPreBound.Code} err={fastPreBound.Error}");
+
+            // ---- Scoped selector: two panels each contain a button with the
+            // same label. Unscoped = ambiguous (zero input); scoped to the left
+            // or right ancestor resolves the unique descendant under it.
+            var (scopeLeft, scopeRight) = fw.AddScopedButtonPair("LeftFastPanel", "RightFastPanel", "ScopedFastBtn");
+            var fastAmbScope = Send(new ImperiumRequest
+            {
+                Command = "batch", Fast = true, Hwnd = fh,
+                Steps = new List<ImperiumRequest> { new() { Command = "click", Role = "Button", Name = "ScopedFastBtn", Semantic = true } }
+            });
+            int ambLeftClicks = scopeLeft.Count, ambRightClicks = scopeRight.Count;
+            var fastScopedLeft = Send(new ImperiumRequest
+            {
+                Command = "batch", Fast = true, Hwnd = fh,
+                Steps = new List<ImperiumRequest>
+                {
+                    new() { Command = "click", Role = "Button", Name = "ScopedFastBtn", ScopeName = "LeftFastPanel", Semantic = true }
+                }
+            });
+            int leftAfterLeft = scopeLeft.Count, rightAfterLeft = scopeRight.Count;
+            var fastScopedRight = Send(new ImperiumRequest
+            {
+                Command = "batch", Fast = true, Hwnd = fh,
+                Steps = new List<ImperiumRequest>
+                {
+                    new() { Command = "click", Role = "Button", Name = "ScopedFastBtn", ScopeName = "RightFastPanel", Semantic = true }
+                }
+            });
+            var scopedLedger = FastLedgerOf(fastScopedLeft);
+            var scopedSpans = scopedLedger.Count > 0 ? FastSpans(scopedLedger[0]) : new();
+            Check(!fastAmbScope.Ok && fastAmbScope.Code == "ambiguous_target" && ambLeftClicks == 0 && ambRightClicks == 0
+                  && fastScopedLeft.Ok && fastScopedLeft.CompletedSteps == 1 && leftAfterLeft == 1 && rightAfterLeft == 0
+                  && fastScopedRight.Ok && fastScopedRight.CompletedSteps == 1 && scopeLeft.Count == 1 && scopeRight.Count == 1
+                  && Equals(scopedSpans.GetValueOrDefault("scoped"), true),
+                "R4 fast batch: ancestor-scoped selector resolves unique descendant; unscoped same-name pair refuses",
+                $"amb={fastAmbScope.Code} leftOk={fastScopedLeft.Ok}({fastScopedLeft.Code},{fastScopedLeft.Error}) rightOk={fastScopedRight.Ok}({fastScopedRight.Code}) ambClicks={ambLeftClicks}/{ambRightClicks} afterLeft={leftAfterLeft}/{rightAfterLeft} L={scopeLeft.Count} R={scopeRight.Count} scoped={scopedSpans.GetValueOrDefault("scoped")} lc={fastScopedLeft.CompletedSteps} rc={fastScopedRight.CompletedSteps}");
+
+            // ---- Wait_for: title predicate reads GetWindowText only (no UIA scan).
+            var waitTitleNow = Send(new ImperiumRequest
+            {
+                Command = "batch", Fast = true, Hwnd = fh,
+                Steps = new List<ImperiumRequest>
+                {
+                    new() { Command = "wait_for", WaitFor = new ExpectSpec { WindowTitleContains = "FastTitle", TimeoutMs = 1500, Gone = true } }
+                }
+            });
+            var wtLedger = FastLedgerOf(waitTitleNow);
+            var wtSpans = wtLedger.Count > 0 ? FastSpans(wtLedger[0]) : new();
+            Check(waitTitleNow.Ok && waitTitleNow.CompletedSteps == 1 && Equals(wtSpans.GetValueOrDefault("title_wait"), true)
+                  && Convert.ToInt32(wtSpans.GetValueOrDefault("polls") ?? 0) == 1,
+                "R4 fast wait: title predicate (gone) satisfied in one cheap title read, no UIA scan",
+                $"ok={waitTitleNow.Ok} code={waitTitleNow.Code} err={waitTitleNow.Error} spans={string.Join(",", wtSpans.Select(kv => kv.Key + "=" + kv.Value))}");
+
+            // ---- Event-woken node wait: click adds a label after 120 ms (timer
+            // on the UI thread), wait_for node predicate settles without sleeps.
+            var delayed = fw.AddDelayedLabelButton("FastReveal", "FastRevealedLabel", 120);
+            var fastReveal = Send(new ImperiumRequest
+            {
+                Command = "batch", Fast = true, Hwnd = fh,
+                Steps = new List<ImperiumRequest>
+                {
+                    new()
+                    {
+                        Command = "click", Role = "Button", Name = "FastReveal", Semantic = true,
+                        Expect = new ExpectSpec { Role = "Text", Name = "FastRevealedLabel", TimeoutMs = 2000 }
+                    }
+                }
+            });
+            var rvLedger = FastLedgerOf(fastReveal);
+            var rvSpans = rvLedger.Count > 0 ? FastSpans(rvLedger[0]) : new();
+            Check(fastReveal.Ok && fastReveal.CompletedSteps == 1 && fastReveal.LastVerifiedStep == 1
+                  && delayed.Count == 1 && Equals(fastReveal.StepResults?[0].Data?.GetValueOrDefault("expect_verified"), true)
+                  && Convert.ToDouble(rvSpans.GetValueOrDefault("settle_ms") ?? 0) < 1500,
+                "R4 fast batch: click with expect label settles by event-woken fresh scan (no fixed sleep)",
+                $"ok={fastReveal.Ok} code={fastReveal.Code} err={fastReveal.Error} clicks={delayed.Count} elapsed={fastReveal.ElapsedMs} settle={rvSpans.GetValueOrDefault("settle_ms")} polls={rvSpans.GetValueOrDefault("polls")} events={rvSpans.GetValueOrDefault("uia_events")}");
+
+            // ---- Title wait after an action: retitle button changes OS title
+            // after 140 ms; next wait_for title predicate should observe it via
+            // wake/poll fallback before the 2 s timeout.
+            var retitler = fw.AddRetitleButton("FastRetitle", "FastTitle Changed", 140);
+            var fastRetitle = Send(new ImperiumRequest
+            {
+                Command = "batch", Fast = true, Hwnd = fh,
+                Steps = new List<ImperiumRequest>
+                {
+                    new() { Command = "click", Role = "Button", Name = "FastRetitle", Semantic = true },
+                    new() { Command = "wait_for", WaitFor = new ExpectSpec { WindowTitleContains = "FastTitle Changed", TimeoutMs = 2000 } }
+                }
+            });
+            var rtLedger = FastLedgerOf(fastRetitle);
+            var rtSpans = rtLedger.Count >= 2 ? FastSpans(rtLedger[1]) : new();
+            string titleAfterWait = WindowManager.GetWindowTitle(fh) ?? string.Empty;
+            fw.SetTitle("ImperiumLoopTests");
+            Check(fastRetitle.Ok && fastRetitle.CompletedSteps == 2 && fastRetitle.LastVerifiedStep == 2
+                  && retitler.Count == 1 && titleAfterWait == "FastTitle Changed" && Equals(rtSpans.GetValueOrDefault("title_wait"), true)
+                  && Convert.ToDouble(rtSpans.GetValueOrDefault("settle_ms") ?? 0) < 2000,
+                "R4 fast batch: wait_for title predicate settles after action without UIA scan",
+                $"ok={fastRetitle.Ok} code={fastRetitle.Code} err={fastRetitle.Error} completed={fastRetitle.CompletedSteps} clicks={retitler.Count} title='{titleAfterWait}' spans={string.Join(",", rtSpans.Select(kv => kv.Key + "=" + kv.Value))}");
+
+            // ---- Non-atomic contract: dispatched step whose expect times out is
+            // IN-FLIGHT UNKNOWN; last_verified_step stays at the previous step;
+            // later steps are NOT dispatched (no replay).
+            var timeoutBtn = fw.AddCounterButton("FastTimeoutClick");
+            var afterTimeoutBtn = fw.AddCounterButton("FastAfterTimeout");
+            var fastTimeout = Send(new ImperiumRequest
+            {
+                Command = "batch", Fast = true, Hwnd = fh,
+                Steps = new List<ImperiumRequest>
+                {
+                    new() { Command = "click", Role = "Button", Name = "FastAlpha", Semantic = true },
+                    new()
+                    {
+                        Command = "click", Role = "Button", Name = "FastTimeoutClick", Semantic = true,
+                        Expect = new ExpectSpec { Role = "Text", Name = "FastNeverAppears", TimeoutMs = 260 }
+                    },
+                    new() { Command = "click", Role = "Button", Name = "FastAfterTimeout", Semantic = true }
+                }
+            });
+            var toLedger = FastLedgerOf(fastTimeout);
+            var toSpans = toLedger.Count >= 2 ? FastSpans(toLedger[1]) : new();
+            Check(!fastTimeout.Ok && fastTimeout.Code == "expect_failed" && fastTimeout.CompletedSteps == 1
+                  && fastTimeout.LastVerifiedStep == 1 && fastTimeout.InFlightStep == 2 && fastTimeout.InFlightState == "unknown"
+                  && fastTimeout.ReobserveRequired == true && timeoutBtn.Count == 1 && afterTimeoutBtn.Count == 0
+                  && fastTimeout.StepResults?.Count == 2 && Equals(toSpans.GetValueOrDefault("in_flight_unknown"), true)
+                  && fastTimeout.Data != null && fastTimeout.Data.ContainsKey("reobservation"),
+                "R4 fast batch: postcondition timeout marks in-flight step UNKNOWN, returns last_verified_step=1, later step not run",
+                $"ok={fastTimeout.Ok} code={fastTimeout.Code} err={fastTimeout.Error} completed={fastTimeout.CompletedSteps} last={fastTimeout.LastVerifiedStep} inflightStep={fastTimeout.InFlightStep} state={fastTimeout.InFlightState} reobserve={fastTimeout.ReobserveRequired} timeoutBtn={timeoutBtn.Count} afterBtn={afterTimeoutBtn.Count} results={fastTimeout.StepResults?.Count}");
+
+            // ---- Kill switch: stopped fast batch refuses before any step.
+            var stopResp = Send(new ImperiumRequest { Command = "stop", Reason = "test fast batch stop" });
+            int beforeStopped = c2.Count;
+            var fastStopped = Send(new ImperiumRequest
+            {
+                Command = "batch", Fast = true, Hwnd = fh,
+                Steps = new List<ImperiumRequest> { new() { Command = "click", Role = "Button", Name = "FastBeta", Semantic = true } }
+            });
+            _policy.Resume();
+            Check(stopResp.Ok && !fastStopped.Ok && fastStopped.Code == "stopped" && c2.Count == beforeStopped,
+                "R4 fast batch: kill-switch refuses the fast batch with zero input",
+                $"stopOk={stopResp.Ok} ok={fastStopped.Ok} code={fastStopped.Code} clicks={c2.Count}");
+
+            // Dispose the first fast window so its rectangle cannot overlap the
+            // canvas window's screen region during the pixel-checkpoint tests
+            // (windows overlap on small test desktops; z-order flake only).
+            fw.Dispose();
+
+            // ---- Canvas drag (gate off): guard foreground/rect/DPI + pixel
+            // checkpoint change verified for each drag; zero settle sleep.
+            using var cw = new TestWindow(420, 220);
+            long ch = cw.Hwnd;
+            var canvas = cw.CreateFastCanvas(40, 80, 360, 180);
+            var p1 = cw.ScreenPoint(canvas, 30, 40);
+            var p2 = cw.ScreenPoint(canvas, 210, 140);
+            var p3 = cw.ScreenPoint(canvas, 60, 60);
+            var p4 = cw.ScreenPoint(canvas, 260, 90);
+            var fastDrag = Send(new ImperiumRequest
+            {
+                Command = "batch", Fast = true, Hwnd = ch,
+                Steps = new List<ImperiumRequest>
+                {
+                    new() { Command = "focus" },
+                    new() { Command = "drag", X = p1.X, Y = p1.Y, ToX = p2.X, ToY = p2.Y, IntervalMs = 0 },
+                    new() { Command = "drag", X = p3.X, Y = p3.Y, ToX = p4.X, ToY = p4.Y, IntervalMs = 0 }
+                }
+            });
+            var dgLedger = FastLedgerOf(fastDrag);
+            var dg1 = dgLedger.Count >= 2 ? FastSpans(dgLedger[1]) : new();
+            var dg2 = dgLedger.Count >= 3 ? FastSpans(dgLedger[2]) : new();
+            Check(fastDrag.Ok && fastDrag.CompletedSteps == 3 && fastDrag.LastVerifiedStep == 3
+                  && canvas.Strokes > 0
+                  && Equals(dg1.GetValueOrDefault("guard_foreground"), true) && Equals(dg1.GetValueOrDefault("guard_rect"), true) && Equals(dg1.GetValueOrDefault("guard_dpi"), true)
+                  && Convert.ToInt32(dg1.GetValueOrDefault("changed_pixels") ?? 0) >= 4 && Convert.ToInt32(dg2.GetValueOrDefault("changed_pixels") ?? 0) >= 4,
+                "R4 fast drag: foreground/rect/DPI guard passes and pixel checkpoints prove each drag drew",
+                $"ok={fastDrag.Ok} code={fastDrag.Code} err={fastDrag.Error} completed={fastDrag.CompletedSteps} strokes={canvas.Strokes} d1={string.Join(",", dg1.Select(kv => kv.Key + "=" + kv.Value))} d2px={dg2.GetValueOrDefault("changed_pixels")}");
+
+            // ---- Canvas guard refusal: not foreground -> target_not_focused,
+            // zero pixels changed, not marked unknown (no input dispatched).
+            int strokesBeforeFocus = canvas.Strokes;
+            WindowManager.FocusWindow(_window.Hwnd);
+            Thread.Sleep(120);
+            var fastNotFg = Send(new ImperiumRequest
+            {
+                Command = "batch", Fast = true, Hwnd = ch,
+                Steps = new List<ImperiumRequest>
+                {
+                    new() { Command = "drag", X = p1.X, Y = p1.Y, ToX = p2.X, ToY = p2.Y, IntervalMs = 0 }
+                }
+            });
+            var nfLedger = FastLedgerOf(fastNotFg);
+            var nfSpans = nfLedger.Count > 0 ? FastSpans(nfLedger[0]) : new();
+            Check(!fastNotFg.Ok && fastNotFg.Code == "target_not_focused" && fastNotFg.CompletedSteps == 0
+                  && fastNotFg.InFlightState == "none" && fastNotFg.ReobserveRequired == false
+                  && Equals(nfSpans.GetValueOrDefault("guard_foreground"), false) && canvas.Strokes == strokesBeforeFocus,
+                "R4 fast drag: not-foreground canvas refuses target_not_focused with zero input and in_flight none",
+                $"ok={fastNotFg.Ok} code={fastNotFg.Code} err={fastNotFg.Error} state={fastNotFg.InFlightState} fg={nfSpans.GetValueOrDefault("guard_foreground")} strokes={canvas.Strokes} (before={strokesBeforeFocus})");
+
+            // ---- Canvas checkpoint failure: foreground/guard pass, drag
+            // dispatched on a blank area changes zero pixels -> unknown outcome.
+            WindowManager.FocusWindow(ch);
+            Thread.Sleep(80);
+            var bg1 = cw.ScreenPoint(cw.AssociatedForm, 500, 330);
+            var bg2 = cw.ScreenPoint(cw.AssociatedForm, 560, 380);
+            var fastNoPix = Send(new ImperiumRequest
+            {
+                Command = "batch", Fast = true, Hwnd = ch,
+                Steps = new List<ImperiumRequest>
+                {
+                    new() { Command = "drag", X = bg1.X, Y = bg1.Y, ToX = bg2.X, ToY = bg2.Y, IntervalMs = 0, TimeoutMs = 260 }
+                }
+            });
+            var npLedger = FastLedgerOf(fastNoPix);
+            var npSpans = npLedger.Count > 0 ? FastSpans(npLedger[0]) : new();
+            Check(!fastNoPix.Ok && fastNoPix.Code == "canvas_checkpoint_failed" && fastNoPix.InFlightStep == 1
+                  && fastNoPix.InFlightState == "unknown" && fastNoPix.ReobserveRequired == true
+                  && fastNoPix.LastVerifiedStep == 0 && Convert.ToInt32(npSpans.GetValueOrDefault("changed_pixels") ?? -1) == 0
+                  && Equals(npSpans.GetValueOrDefault("guard_foreground"), true) && Equals(npSpans.GetValueOrDefault("in_flight_unknown"), true),
+                "R4 fast drag: zero-pixel checkpoint marks the dispatched drag UNKNOWN (reobserve, never replay)",
+                $"ok={fastNoPix.Ok} code={fastNoPix.Code} err={fastNoPix.Error} state={fastNoPix.InFlightState} last={fastNoPix.LastVerifiedStep} spans={string.Join(",", npSpans.Select(kv => kv.Key + "=" + kv.Value))}");
+
+            // ================= Gate ON (panel opt-in) fast-path checks =================
+            var on = CloneTestPolicy(savedPolicy);
+            on.RequireConfirmation = true;
+            _policy.SetPolicyInMemory(on);
+            using var gw = new TestWindow(900, 620);
+            long gh = gw.Hwnd;
+            var deleteFast = gw.AddCounterButton("DeleteFast");
+            var afterDelete = gw.AddCounterButton("FastNextBtn");
+
+            // ON + Safe fast batch: pre-classified & executes immediately, ledger present.
+            var gateSafe = Send(new ImperiumRequest
+            {
+                Command = "batch", Fast = true, Hwnd = gh,
+                Steps = new List<ImperiumRequest> { new() { Command = "click", Role = "Button", Name = "FastNextBtn", Semantic = true } }
+            });
+            Check(gateSafe.Ok && gateSafe.Fast == true && gateSafe.CompletedSteps == 1 && afterDelete.Count == 1
+                  && string.IsNullOrWhiteSpace(gateSafe.PendingId) && FastLedgerOf(gateSafe).Count == 1,
+                "R4 gate ON: safe fast batch (unique selector click) executes immediately with ledger",
+                $"ok={gateSafe.Ok} code={gateSafe.Code} err={gateSafe.Error} clicks={afterDelete.Count} pending={gateSafe.PendingId}");
+
+            // ON + Confirm fast batch: pending, zero input, fingerprint contains fastplan hash.
+            var gateConfirm = Send(new ImperiumRequest
+            {
+                Command = "batch", Fast = true, Hwnd = gh,
+                Steps = new List<ImperiumRequest>
+                {
+                    new() { Command = "click", Role = "Button", Name = "DeleteFast", Semantic = true, WaitTargetMs = 0 },
+                    new() { Command = "click", Role = "Button", Name = "FastNextBtn", Semantic = true }
+                }
+            });
+            string gpid = gateConfirm.PendingId ?? "";
+            var grec = string.IsNullOrEmpty(gpid) ? null : _dispatcher.PendingStore.Get(gpid, DateTimeOffset.UtcNow);
+            Check(!gateConfirm.Ok && gateConfirm.Code == "confirmation_required" && !string.IsNullOrEmpty(gpid)
+                  && deleteFast.Count == 0 && grec != null && grec.TargetFingerprint != null && grec.TargetFingerprint.Contains("fastplan=")
+                  && grec.Request.Fast == true && !string.IsNullOrEmpty(grec.Request.FastPlanHash),
+                "R4 gate ON: Confirm fast batch held as pending, zero clicks, fingerprint includes fastplan hash and FastPlanHash stamped",
+                $"ok={gateConfirm.Ok} code={gateConfirm.Code} pending={gpid} clicks={deleteFast.Count} fpHasPlan={grec?.TargetFingerprint?.Contains("fastplan=")} stamped={!string.IsNullOrEmpty(grec?.Request.FastPlanHash)}");
+
+            // Approval void on action-list/hash change: mutate the stored plan's
+            // action list during the pending; approve must cancel target_changed with zero input.
+            if (grec != null)
+            {
+                Thread.Sleep(1150);
+                grec.Request.Steps![0].Name = "FastNextBtn";
+                var approveTampered = _dispatcher.ApproveAndExecuteAsync(gpid).GetAwaiter().GetResult();
+                Check(approveTampered != null && !approveTampered.Ok && approveTampered.Code == "target_changed"
+                      && deleteFast.Count == 0 && (approveTampered.PendingStatus ?? "") == "cancelled",
+                    "R4 gate ON: approval is void when the exact fast action list changes (target_changed, zero input)",
+                    $"ok={approveTampered?.Ok} code={approveTampered?.Code} err={approveTampered?.Error} status={approveTampered?.PendingStatus} deleteClicks={deleteFast.Count}");
+                _dispatcher.PendingStore.CancelActive(DateTimeOffset.UtcNow, "test_cleanup");
+                _overlayForTestHide?.HideConfirmation();
+            }
+
+            // Approval void on canvas window rect change.
+            var gateRect = Send(new ImperiumRequest
+            {
+                Command = "batch", Fast = true, Hwnd = gh,
+                Steps = new List<ImperiumRequest>
+                {
+                    new() { Command = "click", Role = "Button", Name = "DeleteFast", Semantic = true }
+                }
+            });
+            string rpid = gateRect.PendingId ?? "";
+            if (!string.IsNullOrEmpty(rpid))
+            {
+                Thread.Sleep(1150);
+                gw.ResizeForm(700, 480);
+                Thread.Sleep(180);
+                var approveResized = _dispatcher.ApproveAndExecuteAsync(rpid).GetAwaiter().GetResult();
+                Check(approveResized != null && !approveResized.Ok && approveResized.Code == "target_changed"
+                      && deleteFast.Count == 0 && (approveResized.PendingStatus ?? "") == "cancelled",
+                    "R4 gate ON: approval is void when the bound canvas window rect changes (target_changed, zero input)",
+                    $"ok={approveResized?.Ok} code={approveResized?.Code} err={approveResized?.Error} status={approveResized?.PendingStatus} deleteClicks={deleteFast.Count}");
+                _dispatcher.PendingStore.CancelActive(DateTimeOffset.UtcNow, "test_cleanup");
+                _overlayForTestHide?.HideConfirmation();
+            }
+            else
+            {
+                Check(false, "R4 gate ON: approval is void when the bound canvas window rect changes (target_changed, zero input)",
+                    $"second pending not created: code={gateRect.Code} err={gateRect.Error}");
+            }
+            gw.ResizeForm(640, 460);
+            Thread.Sleep(120);
+
+            // Approved fast batch with unchanged action list + window: executes
+            // ONCE through ExecuteApprovedPending -> RunFastBatch with ledger.
+            int deleteBeforeApprove = deleteFast.Count;
+            var gateOk = Send(new ImperiumRequest
+            {
+                Command = "batch", Fast = true, Hwnd = gw.Hwnd,
+                Steps = new List<ImperiumRequest>
+                {
+                    new() { Command = "click", Role = "Button", Name = "DeleteFast", Semantic = true },
+                    new() { Command = "click", Role = "Button", Name = "FastNextBtn", Semantic = true }
+                }
+            });
+            string okPid = gateOk.PendingId ?? "";
+            if (!string.IsNullOrEmpty(okPid))
+            {
+                Thread.Sleep(1150);
+                var approveOk = _dispatcher.ApproveAndExecuteAsync(okPid).GetAwaiter().GetResult();
+                Check(approveOk != null && approveOk.Ok && approveOk.Fast == true && approveOk.CompletedSteps == 2
+                      && approveOk.LastVerifiedStep == 2 && deleteFast.Count == deleteBeforeApprove + 1
+                      && FastLedgerOf(approveOk).Count == 2,
+                    "R4 gate ON: approved fast batch executes once via fast runner (hash verified, ledger complete)",
+                    $"ok={approveOk?.Ok} code={approveOk?.Code} err={approveOk?.Error} fast={approveOk?.Fast} completed={approveOk?.CompletedSteps} deleteClicks={deleteFast.Count} ledger={FastLedgerOf(approveOk!).Count}");
+            }
+            else
+            {
+                Check(false, "R4 gate ON: approved fast batch executes once via fast runner (hash verified, ledger complete)",
+                    $"pending not created: code={gateOk.Code} err={gateOk.Error}");
+            }
+        }
+        finally
+        {
+            _policy.SetPolicyInMemory(savedPolicy);
+            _dispatcher.PendingStore.CancelActive(DateTimeOffset.UtcNow, "test_cleanup");
+            _overlayForTestHide?.HideConfirmation();
+            _policy.Resume();
         }
     }
 
@@ -2199,6 +2633,120 @@ internal static class Program
             return text;
         }
 
+        // Round 4 fast-sequence test helpers.
+        public CounterButton AddDelayedLabelButton(string buttonText, string labelText, int delayMs)
+        {
+            var counter = new CounterButton { Button = null! };
+            Invoke(() =>
+            {
+                var btn = new Button
+                {
+                    Text = buttonText, AccessibleName = buttonText, AutoSize = true, Location = NextLocation()
+                };
+                btn.Click += (_, _) =>
+                {
+                    counter.Increment();
+                    void AddLabel() => _form.Controls.Add(new Label
+                    {
+                        Text = labelText, AccessibleName = labelText, AutoSize = true, Location = NextLocation()
+                    });
+                    if (delayMs <= 0) AddLabel();
+                    else
+                    {
+                        var timer = new System.Windows.Forms.Timer { Interval = Math.Max(1, delayMs) };
+                        timer.Tick += (_, _) => { timer.Stop(); timer.Dispose(); AddLabel(); };
+                        timer.Start();
+                    }
+                };
+                _form.Controls.Add(btn);
+                typeof(CounterButton).GetProperty("Button")!.SetValue(counter, btn);
+            });
+            return counter;
+        }
+
+        public CounterButton AddRetitleButton(string buttonText, string newTitle, int delayMs)
+        {
+            var counter = new CounterButton { Button = null! };
+            Invoke(() =>
+            {
+                var btn = new Button
+                {
+                    Text = buttonText, AccessibleName = buttonText, AutoSize = true, Location = NextLocation()
+                };
+                btn.Click += (_, _) =>
+                {
+                    counter.Increment();
+                    if (delayMs <= 0) _form.Text = newTitle;
+                    else
+                    {
+                        var timer = new System.Windows.Forms.Timer { Interval = Math.Max(1, delayMs) };
+                        timer.Tick += (_, _) => { timer.Stop(); timer.Dispose(); _form.Text = newTitle; };
+                        timer.Start();
+                    }
+                };
+                _form.Controls.Add(btn);
+                typeof(CounterButton).GetProperty("Button")!.SetValue(counter, btn);
+            });
+            return counter;
+        }
+
+        public (CounterButton Left, CounterButton Right) AddScopedButtonPair(string leftPanelName, string rightPanelName, string buttonText)
+        {
+            CounterButton? left = null, right = null;
+            Invoke(() =>
+            {
+                void MakePanel(string panelName, bool isLeft)
+                {
+                    var panel = new Panel
+                    {
+                        Name = panelName, AccessibleName = panelName, Location = NextLocation(),
+                        Size = new System.Drawing.Size(150, 70)
+                    };
+                    var counter = new CounterButton { Button = null! };
+                    var btn = new Button
+                    {
+                        Text = buttonText, AccessibleName = buttonText, AutoSize = true,
+                        Location = new System.Drawing.Point(8, 10)
+                    };
+                    btn.Click += (_, _) => counter.Increment();
+                    panel.Controls.Add(btn);
+                    _form.Controls.Add(panel);
+                    typeof(CounterButton).GetProperty("Button")!.SetValue(counter, btn);
+                    if (isLeft) left = counter; else right = counter;
+                }
+                MakePanel(leftPanelName, true);
+                MakePanel(rightPanelName, false);
+            });
+            return (left!, right!);
+        }
+
+        public void SetTitle(string title) => Invoke(() => _form.Text = title);
+        public void ResizeForm(int width, int height) => Invoke(() => _form.Size = new System.Drawing.Size(width, height));
+
+        public Form AssociatedForm => _form;
+
+        public System.Drawing.Point ScreenPoint(Control control, int x, int y)
+        {
+            System.Drawing.Point p = default;
+            Invoke(() => p = control.PointToScreen(new System.Drawing.Point(x, y)));
+            return p;
+        }
+
+        public FastCanvas CreateFastCanvas(int x, int y, int width, int height)
+        {
+            FastCanvas? canvas = null;
+            Invoke(() =>
+            {
+                canvas = new FastCanvas
+                {
+                    Location = new System.Drawing.Point(x, y),
+                    Size = new System.Drawing.Size(width, height)
+                };
+                _form.Controls.Add(canvas);
+            });
+            return canvas!;
+        }
+
 
     // Two-column placement so every control stays inside the visible
         // client area (UIA drops offscreen/clipped elements).
@@ -2215,5 +2763,86 @@ internal static class Program
             try { _form.BeginInvoke(() => _form.Close()); } catch { }
             _thread.Join(TimeSpan.FromSeconds(5));
         }
+    }
+}
+
+// A small WinForms drawing surface used by the Round 4 fast-drag tests. Real
+// mouse input (InputEngine.Drag via the daemon) paints black strokes onto a
+// white bitmap, so the daemon's screen-pixel checkpoint can prove the drag
+// actually drew something.
+internal sealed class FastCanvas : Panel
+{
+    private System.Drawing.Bitmap? _bmp;
+    private System.Drawing.Graphics? _g;
+    private System.Drawing.Point _last;
+    private bool _dragging;
+    private int _strokes;
+
+    public int Strokes => Volatile.Read(ref _strokes);
+
+    public FastCanvas()
+    {
+        DoubleBuffered = true;
+        BackColor = System.Drawing.Color.White;
+        Name = "FastCanvas";
+        AccessibleName = "FastCanvas";
+    }
+
+    private void EnsureBitmap()
+    {
+        int w = Math.Max(1, ClientSize.Width);
+        int h = Math.Max(1, ClientSize.Height);
+        if (_bmp != null && _bmp.Width == w && _bmp.Height == h) return;
+        _g?.Dispose();
+        _bmp?.Dispose();
+        _bmp = new System.Drawing.Bitmap(w, h);
+        _g = System.Drawing.Graphics.FromImage(_bmp);
+        _g.Clear(System.Drawing.Color.White);
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        base.OnPaint(e);
+        EnsureBitmap();
+        e.Graphics.DrawImageUnscaled(_bmp!, 0, 0);
+    }
+
+    protected override void OnMouseDown(MouseEventArgs e)
+    {
+        base.OnMouseDown(e);
+        EnsureBitmap();
+        _dragging = true;
+        _last = e.Location;
+    }
+
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        base.OnMouseMove(e);
+        if (!_dragging) return;
+        EnsureBitmap();
+        if (e.Location != _last)
+        {
+            _g!.DrawLine(Pens.Black, _last, e.Location);
+            _last = e.Location;
+            Interlocked.Increment(ref _strokes);
+            Invalidate();
+            Update();
+        }
+    }
+
+    protected override void OnMouseUp(MouseEventArgs e)
+    {
+        base.OnMouseUp(e);
+        _dragging = false;
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            try { _g?.Dispose(); } catch { }
+            try { _bmp?.Dispose(); } catch { }
+        }
+        base.Dispose(disposing);
     }
 }
