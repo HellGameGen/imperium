@@ -690,9 +690,9 @@ internal sealed class OverlayEngine : IDisposable
                     Width = _form.Width,
                     Height = _form.Height
                 };
-                using var bmp = _form.RenderIslandBitmap(screenRect, islandSnap, logSnap,
+                var bmp = _form.RenderIslandBitmap(screenRect, islandSnap, logSnap,
                     _policy.IsStopped, gateLine, now);
-                if (bmp != null) _form.PresentLayeredBitmap(bmp);
+                if (bmp != null) _form.PresentLayeredBitmap(bmp); // reused canvas: do NOT dispose
             }
             catch { }
         }
@@ -707,7 +707,9 @@ internal sealed class OverlayEngine : IDisposable
         {
             try
             {
-                using var cbmp = _confirmForm.Render(confirm, now, out var approve, out var reject);
+                // ConfirmForm.Render returns its REUSED canvas (valid until
+                // the next render/Dispose); do NOT dispose it here.
+                var cbmp = _confirmForm.Render(confirm, now, out var approve, out var reject);
                 if (!_confirmForm.Visible) _confirmForm.Show();
                 _confirmForm.PresentLayeredBitmap(cbmp);
                 _confirmRenderedPanel = confirm;

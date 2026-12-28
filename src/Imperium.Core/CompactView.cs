@@ -122,35 +122,45 @@ public static class CompactView
     public static string DiffLines(IReadOnlyList<UiNode> before, IReadOnlyList<UiNode> after)
     {
         const int Cap = 120;
-        var beforeByKey = new Dictionary<string, UiNode>(StringComparer.OrdinalIgnoreCase);
+        // QC-E (Round 3): duplicate keys must diff ACCURATELY. Two nodes can
+        // share (role, automation-id-or-name) (e.g. repeated "Delete" buttons
+        // or same-named labels in different rows). Collapsing them in one
+        // dictionary hid removals/changes of duplicates. Pair occurrences in
+        // document order: the i-th after-node with key K pairs with the i-th
+        // before-node with key K; extras on either side are appeared/gone.
+        var beforeByKey = new Dictionary<string, List<UiNode>>(StringComparer.OrdinalIgnoreCase);
         foreach (var n in before)
         {
             var k = Key(n);
-            if (!beforeByKey.ContainsKey(k)) beforeByKey[k] = n;
+            if (!beforeByKey.TryGetValue(k, out var list)) { list = new List<UiNode>(); beforeByKey[k] = list; }
+            list.Add(n);
         }
+        var consumed = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         var lines = new List<string>();
-        var afterKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var a in after)
         {
             var k = Key(a);
-            afterKeys.Add(k);
-
-            // A key can repeat (duplicate labels). Only the first after-node
-            // for a key is diffed against before; extras are not "appeared".
-            bool firstForKey = lines.Count == 0 || true;
-            if (!beforeByKey.TryGetValue(k, out var b))
+            consumed.TryGetValue(k, out int idx);
+            consumed[k] = idx + 1;
+            if (!beforeByKey.TryGetValue(k, out var beforeList) || idx >= beforeList.Count)
             {
-                if (firstForKey) lines.Add($"+{a.Id} {a.Role} {Short(a.Name)}");
+                lines.Add($"+{a.Id} {a.Role} {Short(a.Name)}");
             }
-            else if (Changed(b, a))
+            else
             {
-                lines.Add($"~{a.Id} {a.Role} {Short(a.Name)}{StateSuffix(a)}");
+                var b = beforeList[idx];
+                if (Changed(b, a))
+                    lines.Add($"~{a.Id} {a.Role} {Short(a.Name)}{StateSuffix(a)}");
             }
         }
-        foreach (var (k, b) in beforeByKey)
+        foreach (var (k, beforeList) in beforeByKey)
         {
-            if (!afterKeys.Contains(k))
+            consumed.TryGetValue(k, out int used);
+            for (int i = used; i < beforeList.Count; i++)
+            {
+                var b = beforeList[i];
                 lines.Add($"-{b.Id} {b.Role} {Short(b.Name)}");
+            }
         }
         if (lines.Count == 0) return "(no UI changes)";
         if (lines.Count > Cap)

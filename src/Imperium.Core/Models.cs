@@ -270,9 +270,22 @@ public sealed class ImperiumRequest
     // serialized: the CLI/MCP layer is a localhost client talking to the
     // daemon over its own session-token HTTP, exactly like every other
     // request field (name/role/query/...). They are view-only — they cannot
-    // approve, unblock, or otherwise change any gate decision. ShowTiming
-    // is consumed by the CLI itself (stderr instrumentation) and is ignored
-    // by the daemon.
+    // approve, unblock, or otherwise change any gate decision.
+    //
+    // ShowTiming contract (QC-E Round 3, observable, CLI-only):
+    //   - parsed by the CLI: `--timing` / `--timing false` on single commands
+    //     and `imperium batch --timing`;
+    //   - the CLI emits exactly one `[timing] ...` line to STDERR (never
+    //     stdout, so JSON/compact output stays parseable) when ShowTiming is
+    //     true for a single command whose reply is not compact, or for
+    //     `imperium batch` regardless of step shape;
+    //   - the line carries cmd=, daemon_ms= (response ElapsedMs), http_ms=
+    //     (client round trip), cli_wall_ms= (batch only), out_bytes=, nodes=;
+    //   - `imperium find` never emits [timing] (its stdout is the compact
+    //     line view);
+    //   - the daemon ignores the flag for gate purposes; CloneStepForBatch
+    //     only carries it as a view/defaulting flag for nested steps and it
+    //     never affects classification, approval or execution.
     public bool? Compact { get; set; }
     public bool? DiffAfter { get; set; }
     public bool? ShowTiming { get; set; }
@@ -294,6 +307,11 @@ public sealed class ImperiumRequest
     // approval time. ExecuteCore refuses when focus moved away before input
     // is delivered (adversarial B5). JsonIgnore: never deserialized from wire.
     [JsonIgnore] public string? ApprovedFocusIdentity { get; set; }
+    // Daemon-internal search-submit handoff: the internal key step must not
+    // refocus the window after the search handler verified live focus; it
+    // re-checks this exact runtime-id expectation instead.
+    [JsonIgnore] public bool InternalFocusVerified { get; set; }
+    [JsonIgnore] public string? InternalExpectedFocusRuntimeId { get; set; }
     // Daemon-internal per-step baseline risk levels (step identity -> named
     // level) captured when a batch pending was created, injected onto the
     // stored clone at approved execution so the per-step gate only halts

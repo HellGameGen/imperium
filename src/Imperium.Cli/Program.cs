@@ -85,14 +85,21 @@ internal static class Program
         // find prints compact lines instead of JSON (feature 2): the
         // Compact field carries the whole payload, so emit it verbatim.
         // stdout stays parseable line-by-line for an agent loop.
-        if (!string.IsNullOrEmpty(resp.Compact))
+        // QC-E (Round 3): compact mode is determined by the REQUEST (Compact ==
+        // true, e.g. `snapshot --compact` / `find`), not by a non-empty payload.
+        // A zero-match compact view ("(no matches)") must still print the
+        // stable `frame_token=...` header + line view instead of falling back
+        // to JSON; and `--timing` follows the same contract for every compact
+        // reply (one [timing] line on stderr, except `find`).
+        bool compactRequested = req.Compact == true;
+        if (compactRequested)
         {
             // The frame_token line is REQUIRED for usability: compact ids
             // (find/snapshot --compact) are only actionable together with
             // the token that bound them (click/set_value --frame-token).
             // Emit it first, machine-parseable, then the lines verbatim.
             Console.WriteLine($"frame_token={resp.FrameToken}");
-            Console.WriteLine(resp.Compact);
+            Console.WriteLine(string.IsNullOrEmpty(resp.Compact) ? "(no matches)" : resp.Compact);
         }
         else
             Console.WriteLine(json);
@@ -100,7 +107,7 @@ internal static class Program
         // line with daemon time, HTTP wall time, output bytes and node
         // count, so an agent loop can see where each round trip went.
         // find is exempt: its compact lines ARE the compact output.
-        if ((req.ShowTiming ?? false) && req.Command != "find" && string.IsNullOrEmpty(resp.Compact))
+        if ((req.ShowTiming ?? false) && req.Command != "find" && !compactRequested)
         {
             var t = client.LastTiming;
             Console.Error.WriteLine(

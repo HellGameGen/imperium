@@ -35,6 +35,35 @@ internal sealed class ConfirmForm : Form
     private readonly OverlayEngine _owner;
     private int _x, _y;
 
+    // Round 3 memory trim: the confirmation panel is redrawn once per
+    // countdown second while visible (and at transitions); each redraw
+    // previously allocated a fresh Bitmap + Graphics + Font/StringFormat set.
+    // Reuse a cached canvas (resized when layout changes) and cached GDI+
+    // fonts/formats so countdown redraws no longer churn native GDI+ handles.
+    private Bitmap? _canvas;
+    private Graphics? _canvasG;
+    private int _canvasW, _canvasH;
+    private readonly Font _titleFont = new("Segoe UI", 20, FontStyle.Bold, GraphicsUnit.Pixel);
+    private readonly Font _detailFont = new("Segoe UI", 18, FontStyle.Bold, GraphicsUnit.Pixel);
+    private readonly Font _bodyFont = new("Segoe UI", 16, FontStyle.Regular, GraphicsUnit.Pixel);
+    private readonly Font _btnFont = new("Segoe UI", 15, FontStyle.Bold, GraphicsUnit.Pixel);
+    private readonly StringFormat _trimFormat = new() { Trimming = StringTrimming.EllipsisCharacter };
+    private readonly StringFormat _centeredFormat = new(StringFormatFlags.NoWrap)
+    {
+        Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center
+    };
+    private readonly SolidBrush _bgBrush = new(Bg);
+    private readonly SolidBrush _fgBrush = new(Fg);
+    private readonly SolidBrush _dimBrush = new(Dim);
+    private readonly Pen _accentPen = new(Accent, 1.4f);
+    private readonly Pen _dividerPen = new(Divider);
+    private readonly Pen _dangerPen = new(DangerRed, 1.3f);
+    private readonly SolidBrush _approveReadyBrush = new(SafeGreen);
+    private readonly SolidBrush _approveWaitBrush = new(Color.FromArgb(255, 0x47, 0x55, 0x69));
+    private readonly SolidBrush _rejectFillBrush = new(Color.FromArgb(255, 0x1E, 0x29, 0x3B));
+    private Bitmap? _measureBmp;
+    private Graphics? _measureG;
+
     public ConfirmForm(OverlayEngine owner)
     {
         _owner = owner;
@@ -86,19 +115,20 @@ internal sealed class ConfirmForm : Form
         int textWidth = w - 2 * PanelPadding;
         // Layout uses screen pixels, so use pixel fonts for both measuring
         // and painting (point fonts can scale again on high-DPI desktops).
-        using var titleFont = new Font("Segoe UI", 20, FontStyle.Bold, GraphicsUnit.Pixel);
-        using var detailFont = new Font("Segoe UI", 18, FontStyle.Bold, GraphicsUnit.Pixel);
-        using var bodyFont = new Font("Segoe UI", 16, FontStyle.Regular, GraphicsUnit.Pixel);
-        using var format = new StringFormat { Trimming = StringTrimming.EllipsisCharacter };
-        using var measureBmp = new Bitmap(1, 1);
-        using var measure = Graphics.FromImage(measureBmp);
-        int Measure(string text, Font font) => (int)Math.Ceiling(measure.MeasureString(text, font, textWidth, format).Height);
+        // Fonts/formats are cached per form (Round 3 memory trim).
+        if (_measureBmp == null)
+        {
+            _measureBmp = new Bitmap(1, 1);
+            _measureG = Graphics.FromImage(_measureBmp);
+        }
+        var measure = _measureG!;
+        int Measure(string text, Font font) => (int)Math.Ceiling(measure.MeasureString(text, font, textWidth, _trimFormat).Height);
         string detail = string.IsNullOrWhiteSpace(panel.Detail) ? panel.Summary : panel.Detail.Replace(" | ", "\n");
-        int titleH = Measure(panel.Title, titleFont);
-        int detailH = Measure(detail, detailFont);
-        int reasonH = Measure(panel.Reason, bodyFont);
+        int titleH = Measure(panel.Title, _titleFont);
+        int detailH = Measure(detail, _detailFont);
+        int reasonH = Measure(panel.Reason, _bodyFont);
         string expiry = ConfirmCountdown.Describe(ConfirmCountdown.RemainingSeconds(panel.ExpiresAtMs, nowMs));
-        int expiryH = Measure(expiry, bodyFont);
+        int expiryH = Measure(expiry, _bodyFont);
         int fixedH = 2 * PanelPadding + titleH + reasonH + expiryH + 5 * Gap + ButtonHeight;
         int maxH = area.Height - BottomMargin - PanelPadding;
         bool detailFits = detailH <= maxH - fixedH;
@@ -106,7 +136,7 @@ internal sealed class ConfirmForm : Form
         {
             // Never make an incomplete action description approvable.
             detail = "Rincian aksi tidak muat. Tolak dan bagi aksi menjadi beberapa permintaan.";
-            detailH = Measure(detail, detailFont);
+            detailH = Measure(detail, _detailFont);
         }
         int h = fixedH + detailH;
         var rect = new RectInfo { X = area.X + (area.Width - w) / 2,
@@ -118,8 +148,16 @@ internal sealed class ConfirmForm : Form
         var (approve, reject) = Buttons(rect);
         approveRect = detailFits ? approve : null;
         rejectRect = reject;
-        var bmp = new Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
-        using var g = Graphics.FromImage(bmp);
+        if (_canvas == null || _canvasW != w || _canvasH != h)
+        {
+            _canvasG?.Dispose();
+            _canvas?.Dispose();
+            _canvas = new Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+            _canvasG = Graphics.FromImage(_canvas);
+            _canvasW = w; _canvasH = h;
+        }
+        var bmp = _canvas;
+        var g = _canvasG!;
         g.Clear(Color.Transparent);
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
@@ -131,48 +169,61 @@ internal sealed class ConfirmForm : Form
         float localRejectX = rejectRect.X - rect.X;
         float by = approve.Y - rect.Y;
 
-        using var bg = new SolidBrush(Bg);
-        using var border = new Pen(Accent, 1.4f);
-        using var divider = new Pen(Divider);
-        using var fg = new SolidBrush(Fg);
-        using var dim = new SolidBrush(Dim);
-        IslandForm.FillRoundedRect(g, bg, 0, 0, w - 1, h - 1, 14);
-        IslandForm.DrawRoundedRect(g, border, 0, 0, w - 1, h - 1, 14);
+        IslandForm.FillRoundedRect(g, _bgBrush, 0, 0, w - 1, h - 1, 14);
+        IslandForm.DrawRoundedRect(g, _accentPen, 0, 0, w - 1, h - 1, 14);
         int y = PanelPadding;
         void Line(string text, Font font, Brush brush, int height)
         {
-            g.DrawString(text, font, brush, new RectangleF(PanelPadding, y, textWidth, height), format);
+            g.DrawString(text, font, brush, new RectangleF(PanelPadding, y, textWidth, height), _trimFormat);
             y += height + Gap;
         }
-        Line(panel.Title, titleFont, fg, titleH);
-        Line(detail, detailFont, fg, detailH);
-        Line(panel.Reason, bodyFont, dim, reasonH);
-        g.DrawLine(divider, PanelPadding, y, w - PanelPadding, y);
+        Line(panel.Title, _titleFont, _fgBrush, titleH);
+        Line(detail, _detailFont, _fgBrush, detailH);
+        Line(panel.Reason, _bodyFont, _dimBrush, reasonH);
+        g.DrawLine(_dividerPen, PanelPadding, y, w - PanelPadding, y);
         y += Gap;
-        Line(expiry, bodyFont, dim, expiryH);
+        Line(expiry, _bodyFont, _dimBrush, expiryH);
 
-        Color approveCol = approveReady ? SafeGreen : Color.FromArgb(255, 0x47, 0x55, 0x69);
-        using (var ab = new SolidBrush(approveCol))
-        using (var rf = new SolidBrush(Color.FromArgb(255, 0x1E, 0x29, 0x3B)))
-        using (var rb = new Pen(DangerRed, 1.3f))
-        {
-            IslandForm.FillRoundedRect(g, ab, localApproveX, by, ButtonWidth, ButtonHeight, 8);
-            IslandForm.FillRoundedRect(g, rf, localRejectX, by, ButtonWidth, ButtonHeight, 8);
-            IslandForm.DrawRoundedRect(g, rb, localRejectX, by, ButtonWidth, ButtonHeight, 8);
-        }
+        var ab = approveReady ? _approveReadyBrush : _approveWaitBrush;
+        IslandForm.FillRoundedRect(g, ab, localApproveX, by, ButtonWidth, ButtonHeight, 8);
+        IslandForm.FillRoundedRect(g, _rejectFillBrush, localRejectX, by, ButtonWidth, ButtonHeight, 8);
+        IslandForm.DrawRoundedRect(g, _dangerPen, localRejectX, by, ButtonWidth, ButtonHeight, 8);
         // Expiry countdown (visible, per-second): the panel is repainted
-        // every tick while shown, so this counts down live. The approve
-        // lockout countdown rides the button label until ready.
-        using var btnFont = new Font("Segoe UI", 15, FontStyle.Bold, GraphicsUnit.Pixel);
+        // whenever the countdown second or the Approve lockout flips while
+        // shown, so this counts down live. The approve lockout countdown
+        // rides the button label until ready.
         string approveLabel = !detailFits ? "Unavailable" : approveReady ? "Approve"
             : $"Approve ({ConfirmCountdown.ApproveWaitSeconds(panel.ApproveAtMs, tick)}s)";
-        using var centered = new StringFormat(StringFormatFlags.NoWrap)
-        {
-            Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center
-        };
-        g.DrawString(approveLabel, btnFont, fg, new RectangleF(localApproveX, by, ButtonWidth, ButtonHeight), centered);
-        g.DrawString("Reject", btnFont, fg, new RectangleF(localRejectX, by, ButtonWidth, ButtonHeight), centered);
+        g.DrawString(approveLabel, _btnFont, _fgBrush, new RectangleF(localApproveX, by, ButtonWidth, ButtonHeight), _centeredFormat);
+        g.DrawString("Reject", _btnFont, _fgBrush, new RectangleF(localRejectX, by, ButtonWidth, ButtonHeight), _centeredFormat);
         return bmp;
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            _canvasG?.Dispose();
+            _canvas?.Dispose();
+            _measureG?.Dispose();
+            _measureBmp?.Dispose();
+            _titleFont.Dispose();
+            _detailFont.Dispose();
+            _bodyFont.Dispose();
+            _btnFont.Dispose();
+            _trimFormat.Dispose();
+            _centeredFormat.Dispose();
+            _bgBrush.Dispose();
+            _fgBrush.Dispose();
+            _dimBrush.Dispose();
+            _accentPen.Dispose();
+            _dividerPen.Dispose();
+            _dangerPen.Dispose();
+            _approveReadyBrush.Dispose();
+            _approveWaitBrush.Dispose();
+            _rejectFillBrush.Dispose();
+        }
+        base.Dispose(disposing);
     }
 
     public void PresentLayeredBitmap(Bitmap bitmap)

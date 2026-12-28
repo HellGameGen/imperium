@@ -125,6 +125,18 @@ internal sealed class CommandDispatcher
         if (_policy.IsStopped && StateChangingCommands.Contains(cmd))
             return Done(Error("stopped", "Imperium is stopped by the kill-switch. Resume via the tray menu (physical user action); agents cannot resume."));
 
+        // Oversized batches are refused BEFORE the risk/pending gate: an
+        // over-limit request can never execute, so it must return
+        // batch_too_large with zero input and no pending confirmation even
+        // when require_confirmation=true (both legacy and find-first runners;
+        // the per-runner checks remain as second lines).
+        if ((cmd is "batch" or "run") && req.Steps is { Count: > 0 })
+        {
+            int batchCap = _policy.Policy.MaxBatchSteps;
+            if (req.Steps.Count > batchCap)
+                return Done(Error("batch_too_large", $"Batch exceeds max_batch_steps ({batchCap})."));
+        }
+
         // Agent-initiated pending_execution (daemon-internal only): an
         // approved pending re-enters here with its stored request. Agents
         // can never reach this branch (their requests have no such field:
@@ -611,11 +623,14 @@ internal sealed class CommandDispatcher
                 // Validate expect criteria before launching anything.
                 if (req.Expect != null && !TargetWaiter.HasCriteria(req.Expect))
                     return Error("invalid_expect", "'expect' must specify at least one of name, role, automation_id, value_contains.");
-                // Process-name key (e.g. "cmd" from "cmd.exe" / full path);
-                // non-exe targets (URI protocols) fall back to the raw string so
-                // policy still applies without breaking legitimate protocol
-                // launches under the default allow-all policy.
-                var launchKey = LaunchHandoff.ProcessKey(req.App) ?? req.App.Trim().Trim('"');
+                // Policy for the launched process image (QC Round 3): a clean
+                // exe path/name maps to its process-name key. Shell verbs,
+                // URIs and argument strings do NOT resolve to a process and
+                // must not pass a supplied string through policy; they fail
+                // closed as policy_blocked before anything starts.
+                var launchKey = LaunchHandoff.ProcessKey(req.App);
+                if (launchKey == null)
+                    return Error("policy_blocked", "Launch target does not resolve to a process image name; refusing (fail-closed policy).");
                 var launchCheck = _policy.CheckApp(launchKey, isTextOrKeyInput: true);
                 if (!launchCheck.Allowed) return Error("policy_blocked", launchCheck.Reason!);
                 var win = WindowManager.LaunchAndFind(req.App, req.Args, req.TimeoutMs ?? 8000);
@@ -1099,9 +1114,32 @@ internal sealed class CommandDispatcher
                 var ct = _policy.BeginAction($"Key {req.Keys}");
                 try
                 {
-                    if (win != null) WindowManager.FocusWindow(win.Hwnd);
-                    var approvalFocus = VerifyApprovalFocusUnchanged(req);
-                    if (approvalFocus != null) return approvalFocus;
+                    if (req.InternalFocusVerified)
+                    {
+                        // Internal search-submit handoff: DO NOT refocus the
+                        // window here — that could move focus after the bound
+                        // element was verified. Re-verify the exact expected
+                        // runtime id and foreground window, then send keys.
+                        bool ok = false;
+                        try
+                        {
+                            var f = UiaEngine.FocusedElement();
+                            ok = win != null && f != null
+                                && NativeMethods.GetForegroundWindow().ToInt64() == win.Hwnd
+                                && !string.IsNullOrEmpty(req.InternalExpectedFocusRuntimeId)
+                                && UiaEngine.RuntimeIdOf(f) == req.InternalExpectedFocusRuntimeId;
+                        }
+                        catch { ok = false; }
+                        if (!ok)
+                            return Error("target_not_focused",
+                                "Focus or foreground changed before keys were sent; nothing was sent.");
+                    }
+                    else
+                    {
+                        if (win != null) WindowManager.FocusWindow(win.Hwnd);
+                        var approvalFocus = VerifyApprovalFocusUnchanged(req);
+                        if (approvalFocus != null) return approvalFocus;
+                    }
                     _overlay.SetStatus("ACTING", $"Key: {req.Keys}");
                     InputEngine.SendKeysChord(req.Keys, ct);
                     if (win != null) _uia.Invalidate(win.Hwnd);
@@ -1164,9 +1202,12 @@ internal sealed class CommandDispatcher
                         _overlay.MoveGhostCursor(entry.Node.Bounds.CenterX, entry.Node.Bounds.CenterY, ripple: true);
                         InputEngine.Click(entry.Node.Bounds.CenterX, entry.Node.Bounds.CenterY);
                         // Click-to-focus happens asynchronously: wait for the
-                        // clicked input to actually hold focus before typing.
-                        if (entry.Node.Focusable && IsInputRole(entry.Node.Role))
-                            WaitForFocusOnElement(entry.Element, 250);
+                        // clicked input to actually hold focus (runtime-id
+                        // identity) before typing; fail closed on timeout.
+                        if (entry.Node.Focusable && IsInputRole(entry.Node.Role)
+                            && !WaitForFocusOnElement(entry.Element, 300))
+                            return Error("target_not_focused",
+                                $"Target field '{entry.Node.Name}' did not take keyboard focus; nothing typed.");
                     }
                     else
                     {
@@ -2405,8 +2446,10 @@ internal sealed class CommandDispatcher
             // B5: focus-dependent writes bind the exact focused element into
             // the approval fingerprint, so a focus move during the pending
             // cancels approval (target_changed) instead of redirecting text.
+            // Unknown focus identity is recorded as "unknown" (never matches a
+            // valid runtime-id identity).
             if (includeFocus && BindsFocusedDestination(req))
-                fp = (fp ?? "no-window") + ";focus=" + FocusIdentitySignature();
+                fp = (fp ?? "no-window") + ";focus=" + (FocusIdentitySignature() ?? "unknown");
             return (win?.Hwnd, fp);
         }
         catch
@@ -2436,22 +2479,26 @@ internal sealed class CommandDispatcher
     // different element while the panel waits, approval cancels the action
     // instead of typing into the new (possibly password) field. Binding the
     // concrete element id (not a human label) leaves the panel text unchanged.
+    // ---- Focus-proof policy: pure rules about whether a live focus check
+    // proves the bound target. These fail closed on unknown identity. ----
+    internal static bool IsValidFocusIdentity(string? signature) =>
+        FocusProofPolicy.IsValidFocusIdentity(signature);
+
+    internal static bool FocusIdentityProvesTarget(bool runtimeIdsComparable, bool exactRuntimeIdMatch,
+        bool provenComboBoxAncestor) =>
+        FocusProofPolicy.ProvesTarget(runtimeIdsComparable, exactRuntimeIdMatch, provenComboBoxAncestor);
+
     private static string? FocusIdentitySignature()
     {
         try
         {
             var f = UiaEngine.FocusedElement();
-            if (f == null) return "none";
-            string rid = "n/a";
-            try
-            {
-                var arr = f.GetRuntimeId();
-                if (arr != null && arr.Length > 0) rid = string.Join(",", arr);
-            }
-            catch { }
-            return $"{rid}|{UiaEngine.NameOf(f)}|{UiaEngine.AutomationIdOf(f)}|{UiaEngine.RoleOf(f)}";
+            if (f == null) return null;
+            var rid = UiaEngine.RuntimeIdOf(f);
+            if (string.IsNullOrEmpty(rid)) return null;
+            return FocusProofPolicy.ValidFocusSignature(rid, UiaEngine.NameOf(f), UiaEngine.AutomationIdOf(f), UiaEngine.RoleOf(f));
         }
-        catch { return "none"; }
+        catch { return null; }
     }
 
     // Commands whose destination is the currently focused element (type
@@ -2474,14 +2521,25 @@ internal sealed class CommandDispatcher
         // decide whether that live focus is allowed.
         if (req.Steps != null) return;
         if (BindsFocusedDestination(req))
-            req.ApprovedFocusIdentity ??= FocusIdentitySignature();
+            req.ApprovedFocusIdentity = FocusIdentitySignature() ?? "unknown";
     }
 
     private ImperiumResponse? VerifyApprovalFocusUnchanged(ImperiumRequest req)
     {
+        if (!BindsFocusedDestination(req)) return null;
         var expected = req.ApprovedFocusIdentity;
-        if (expected == null || !BindsFocusedDestination(req)) return null;
-        if (FocusIdentitySignature() != expected)
+        if (expected == null)
+        {
+            // Approved top-level focus write without any bound identity must
+            // fail closed; batch steps are checked by the per-step re-gate.
+            if (req.PendingExecutionMarker == "imperium-daemon-approved"
+                && req.InternalBatchBaselinesByIdentity == null)
+                return Error("target_changed",
+                    "Approval has no verified focus identity; the write was cancelled without input (request a new confirmation).");
+            return null;
+        }
+        // Reject "unknown"/label-only identities and any actual focus change.
+        if (!FocusProofPolicy.IsValidFocusIdentity(expected) || FocusIdentitySignature() != expected)
             return Error("target_changed",
                 "Focused element changed while waiting for approval; the approved write was cancelled without typing (request a new confirmation for the current focus).");
         return null;
@@ -2708,44 +2766,40 @@ internal sealed class CommandDispatcher
     // B7): SendInput clicks are processed asynchronously by the target window,
     // so the per-step gate can read the OLD focus while the type/paste input
     // is delivered to the NEW focus. Before typing/pasting untargeted text we
-    // wait for focus to sit still for a minimum window, then re-classify the
-    // actual focused element under the same rules as the gate. Panel ON:
-    // non-Safe refuses with zero input; panel OFF keeps the opt-out behavior.
+    // wait for focus to sit still for a minimum window; if focus does not
+    // settle (still changing, unknown, or never stable within the deadline)
+    // the write is REFUSED with zero input — no fail-open on timeout.
     private const int FocusSettleMinMs = 90;
     private const int FocusSettleMaxMs = 340;
 
-    private static void WaitForFocusSettle()
+    // Returns the settled runtime-id signature, or null when focus did not
+    // settle (unknown/still changing/timeout).
+    private static string? WaitForFocusSettle()
     {
+        var tracker = new FocusProofPolicy.SettleTracker();
         var sw = Stopwatch.StartNew();
-        string? prev = null;
         while (sw.ElapsedMilliseconds < FocusSettleMaxMs)
         {
             Thread.Sleep(15);
-            string sig;
-            try
-            {
-                var f = UiaEngine.FocusedElement();
-                sig = f == null
-                    ? "<none>"
-                    : $"{UiaEngine.NameOf(f)}|{UiaEngine.AutomationIdOf(f)}|{UiaEngine.RoleOf(f)}|{UiaEngine.ReadIsPassword(f)?.ToString() ?? "null"}";
-            }
-            catch { sig = "<error>"; }
-            if (sig == prev && sig != "<none>" && sig != "<error>" && sw.ElapsedMilliseconds >= FocusSettleMinMs)
-                return;
-            prev = sig;
+            var sig = FocusIdentitySignature();
+            if (tracker.Observe(sig, sw.ElapsedMilliseconds)) return sig;
         }
+        return null;
     }
 
     private ImperiumResponse? RecheckFocusedWriteSafe(ImperiumRequest req, string action)
     {
-        WaitForFocusSettle();
+        var settled = WaitForFocusSettle();
+        if (settled == null)
+            return Error("target_not_focused",
+                $"Focused {action} target did not settle to a known element within {FocusSettleMaxMs} ms; nothing was written (fail-closed).");
         // An approved pending whose creation-time fingerprint (including this
         // exact focused element) already matched at approval: the user
         // approved writing into THIS focus, even if its label is risky
         // (e.g. typing "XYZ" into a field named "Delete filter").
         if (req.ApprovedFocusIdentity != null && BindsFocusedDestination(req))
         {
-            if (FocusIdentitySignature() == req.ApprovedFocusIdentity) return null;
+            if (FocusProofPolicy.IsValidFocusIdentity(req.ApprovedFocusIdentity) && settled == req.ApprovedFocusIdentity) return null;
             return Error("target_changed",
                 "Focused element changed after approval; nothing was written. Request a new confirmation for the current focus.");
         }
@@ -2773,43 +2827,43 @@ internal sealed class CommandDispatcher
             "Submit a new request so the user approves the fresh focus/target.");
     }
 
+    // Strict focus proof (QC Round 3): the focused element must be the bound
+    // control by UIA runtime id, or (only for a ComboBox bound element) its
+    // proven inner Edit descendant found by walking the UIA parent chain.
+    // Labels/role/aid alone and unknown runtime ids never match.
     private static bool FocusMatchesElement(System.Windows.Automation.AutomationElement expected)
     {
         try
         {
             var focused = UiaEngine.FocusedElement();
             if (focused == null) return false;
-            try
+            var expRid = UiaEngine.RuntimeIdOf(expected);
+            var gotRid = UiaEngine.RuntimeIdOf(focused);
+            bool comparable = !string.IsNullOrEmpty(expRid) && !string.IsNullOrEmpty(gotRid);
+            bool exact = comparable && expRid == gotRid;
+            bool comboAncestor = false;
+            if (comparable && !exact)
             {
-                var a = expected.GetRuntimeId();
-                var b = focused.GetRuntimeId();
-                if (a != null && b != null && a.Length > 0 && a.Length == b.Length)
+                var er = UiaEngine.RoleOf(expected);
+                var fr = UiaEngine.RoleOf(focused);
+                if (string.Equals(er, "ComboBox", StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(fr, "Edit", StringComparison.OrdinalIgnoreCase)
+                    && UiaEngine.ReadIsPassword(focused) != true)
                 {
-                    bool same = true;
-                    for (int i = 0; i < a.Length; i++) if (a[i] != b[i]) { same = false; break; }
-                    if (same) return true;
-                    // Runtime ids were comparable and differ: the focused
-                    // element is provably a DIFFERENT control (e.g. a twin
-                    // Edit with the same label). Only a parent ComboBox may
-                    // delegate focus to its inner Edit child (Chromium).
-                    var er = UiaEngine.RoleOf(expected);
-                    var fr = UiaEngine.RoleOf(focused);
-                    if (string.Equals(er, "ComboBox", StringComparison.OrdinalIgnoreCase)
-                        && string.Equals(fr, "Edit", StringComparison.OrdinalIgnoreCase))
+                    try
                     {
-                        var en = UiaEngine.NameOf(expected); var fn = UiaEngine.NameOf(focused);
-                        var ea = UiaEngine.AutomationIdOf(expected); var fa = UiaEngine.AutomationIdOf(focused);
-                        return !string.IsNullOrEmpty(en) && en == fn && (string.IsNullOrEmpty(ea) || ea == fa);
+                        var walker = System.Windows.Automation.TreeWalker.ControlViewWalker;
+                        var cur = walker.GetParent(focused);
+                        for (int i = 0; i < 4 && cur != null; i++)
+                        {
+                            if (UiaEngine.RuntimeIdOf(cur) == expRid) { comboAncestor = true; break; }
+                            cur = walker.GetParent(cur);
+                        }
                     }
-                    return false;
+                    catch { comboAncestor = false; }
                 }
             }
-            catch { }
-            var expectedName = UiaEngine.NameOf(expected); var focusedName = UiaEngine.NameOf(focused);
-            var expectedAid = UiaEngine.AutomationIdOf(expected); var focusedAid = UiaEngine.AutomationIdOf(focused);
-            var expectedRole = UiaEngine.RoleOf(expected); var focusedRole = UiaEngine.RoleOf(focused);
-            return !string.IsNullOrEmpty(expectedName) && expectedName == focusedName && expectedRole == focusedRole
-                && expectedAid == focusedAid;
+            return FocusProofPolicy.ProvesTarget(comparable, exact, comboAncestor);
         }
         catch { return false; }
     }
@@ -2826,9 +2880,8 @@ internal sealed class CommandDispatcher
     }
 
     // Stronger check for the search composite before Enter: the CONCRETE
-    // bound search input must hold live keyboard focus. Runtime id decides
-    // when comparable (a twin Edit sharing the same label is NOT the bound
-    // input); identity fallback is used only when UIA provides no runtime id.
+    // bound search input must hold live keyboard focus by UIA runtime id
+    // (or proven ComboBox descendant); labels/unknown ids never match.
     private static bool SearchInputIsFocused(UiNode input, System.Windows.Automation.AutomationElement boundElement) =>
         FocusMatchesElement(boundElement);
 
@@ -3043,6 +3096,10 @@ internal sealed class CommandDispatcher
             };
             var focusResp = ExecuteCore(focusStep, "click");
             if (!focusResp.Ok) return focusResp;
+            // Prove the concrete bound input now holds focus before typing.
+            if (!WaitForSearchInputFocus(entry, 300))
+                return Error("target_not_focused",
+                    $"Search input '{entry.Node.Name}' did not take keyboard focus; nothing typed and Enter not sent.");
         }
 
         var setStep = new ImperiumRequest
@@ -3065,26 +3122,12 @@ internal sealed class CommandDispatcher
 
         // QC: a focus click + set_value do not prove which control receives
         // Enter. Verify the bound search input itself holds LIVE keyboard
-        // focus immediately before sending Enter; if focus slipped, re-focus
-        // the same verified element once and re-check. Never send Enter blind
-        // — on failure the query stays filled but nothing is submitted.
+        // focus (runtime-id identity) immediately before sending Enter. If
+        // focus slipped, refuse WITHOUT clicking stale coordinates and
+        // WITHOUT sending Enter — the query stays filled but unsubmitted.
         if (!SearchInputIsFocused(entry.Node, entry.Element))
-        {
-            WindowManager.FocusWindow(win.Hwnd);
-            InputEngine.Click(entry.Node.Bounds.CenterX, entry.Node.Bounds.CenterY);
-            if (!WaitForSearchInputFocus(entry, 300))
-            {
-                string fdesc = "(none)";
-                try
-                {
-                    var ff = UiaEngine.FocusedElement();
-                    if (ff != null) fdesc = $"{UiaEngine.NameOf(ff)}|{UiaEngine.RoleOf(ff)}|{UiaEngine.AutomationIdOf(ff)}";
-                }
-                catch { }
-                return Error("target_not_focused",
-                    $"Search input '{entry.Node.Name}' does not hold keyboard focus (focused: '{fdesc}'); Enter was not sent (query filled, not submitted).");
-            }
-        }
+            return Error("target_not_focused",
+                $"Search input '{entry.Node.Name}' does not hold keyboard focus before Enter; no click or Enter was sent (query filled, not submitted).");
         try
         {
             if (NativeMethods.GetForegroundWindow().ToInt64() != win.Hwnd)
@@ -3093,10 +3136,16 @@ internal sealed class CommandDispatcher
         }
         catch { }
 
+        var expectedFocusRid = UiaEngine.RuntimeIdOf(entry.Element);
+        if (string.IsNullOrEmpty(expectedFocusRid))
+            return Error("target_not_focused",
+                "Search input has no UIA runtime id; Enter was not sent (query filled, not submitted).");
         var keyStep = new ImperiumRequest
         {
             Command = "key", Hwnd = win.Hwnd, Keys = "enter", Expect = step.Expect,
-            PendingExecutionMarker = marker, Reason = "search: submit query"
+            PendingExecutionMarker = marker, Reason = "search: submit query",
+            InternalFocusVerified = true,
+            InternalExpectedFocusRuntimeId = expectedFocusRid
         };
         var keyResp = ExecuteCore(keyStep, "key");
         if (!keyResp.Ok) return keyResp;
@@ -3135,6 +3184,16 @@ internal sealed class CommandDispatcher
         var win = ResolveWindow(step.Hwnd, step.App);
         if (win == null) return Error("window_not_found", "Window not found.");
 
+        // QC-E (Round 3): capture the picker windows that ALREADY exist and
+        // the pre-attach chips in this compose window BEFORE clicking Attach.
+        // A stale already-open picker must never satisfy picker_not_found, and
+        // a pre-existing same-leaf chip must never prove the new attach.
+        var preSnap = _uia.Snapshot(win.Hwnd, maxNodes: 3000, maxDepth: 24, timeoutMs: 2500, forceRefresh: true).Cache;
+        int preChips = AttachEvidence.CountSameDraftAttachmentChips(preSnap?.Nodes ?? new List<UiNode>(), leaf);
+        var stalePickers = WindowManager.ListWindows()
+            .Where(w => w.Title != null && w.Title.Contains("wants to open", StringComparison.OrdinalIgnoreCase))
+            .Select(w => w.Hwnd).ToHashSet();
+
         // 1) Click Attach files (named resolution + re-gate, same as batch).
         var attachStep = new ImperiumRequest
         {
@@ -3146,23 +3205,43 @@ internal sealed class CommandDispatcher
         if (!string.IsNullOrEmpty(f1)) newBoundFrame = f1;
         if (refusal != null) return refusal;
         note = n1;
+        long attachClickedMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         var clickResp = ExecuteCore(attachStep, "click");
         if (!clickResp.Ok) return clickResp;
 
-        // 2) Wait in-daemon for the picker top-level window.
+        // 2) Wait in-daemon for a NEWLY OPENED, owner-bound picker top-level
+        // window. A picker that was already open before the click (stale from
+        // an earlier run) or a dialog belonging to an unrelated process is
+        // skipped; only a fresh window of the compose process (or a known
+        // shell host for Open-with dialogs) is accepted.
         long pickerHwnd = 0;
+        string? pickerProc = null;
         var pickerSw = Stopwatch.StartNew();
+        int skippedStale = 0;
         while (pickerSw.ElapsedMilliseconds < 12000)
         {
             var wins = WindowManager.ListWindows();
-            var picker = wins.FirstOrDefault(w =>
-                w.Title != null && w.Title.Contains("wants to open", StringComparison.OrdinalIgnoreCase));
-            if (picker != null) { pickerHwnd = picker.Hwnd; break; }
+            foreach (var w in wins)
+            {
+                if (w.Title == null || !w.Title.Contains("wants to open", StringComparison.OrdinalIgnoreCase)) continue;
+                long appearedAfterClickMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - attachClickedMs;
+                bool freshBound = AttachEvidence.IsFreshOwnerBoundPicker(
+                    w.Hwnd, stalePickers, appearedAfterClickMs, w.Process, win.Process, allowShellHost: true);
+                if (!freshBound) { if (stalePickers.Contains(w.Hwnd)) skippedStale++; continue; }
+                pickerHwnd = w.Hwnd;
+                pickerProc = w.Process;
+                break;
+            }
+            if (pickerHwnd != 0) break;
             Thread.Sleep(50);
         }
         if (pickerHwnd == 0)
-            return Error("picker_not_found", "File picker window did not appear within 12000 ms after Attach click.");
+            return Error("picker_not_found", skippedStale > 0
+                ? "No NEW file picker appeared within 12000 ms after Attach click (only stale picker(s) already open before the click were present; refusing to drive them)."
+                : "File picker window did not appear within 12000 ms after Attach click.");
         note = (note == null ? string.Empty : note + ";") + $"picker_hwnd={pickerHwnd}";
+        if (!string.IsNullOrEmpty(pickerProc)) note += $";picker_proc={pickerProc}";
+        if (skippedStale > 0) note += $";stale_pickers_skipped={skippedStale}";
         WindowManager.FocusWindow(pickerHwnd);
 
         // 3) Set File name: by name resolution on the picker frame.
@@ -3187,25 +3266,44 @@ internal sealed class CommandDispatcher
         };
         var openRefusal = ResolveNamedStepTarget(openStep, newBoundFrame, out var f3, out _);
         if (openRefusal != null) return openRefusal;
+        long openClickedMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         var openResp = ExecuteCore(openStep, "click");
         if (!openResp.Ok) return openResp;
 
-        // 5) Wait in-daemon for the attachment chip in the compose.
+        // 5) Wait in-daemon for a FRESH attachment chip in the SAME compose
+        // draft (QC-E Round 3): the chip must appear in win.Hwnd after the
+        // Open click, match the exact leaf token, and the count must exceed
+        // the pre-attach count in this same window. A chip that was already
+        // there before, or a node from another window, never proves attach.
         var ct = _policy.BeginAction("Attach verify");
         try
         {
-            var cond = new ExpectSpec { Name = "Attachment: " + leaf, TimeoutMs = 10000 };
-            bool ok = _waiter.WaitForExpectWide(win.Hwnd, cond, 10000, ct);
-            if (!ok)
-                return Error("expect_failed", $"Attachment chip '{leaf}' did not appear within 10000 ms (file rejected by picker or wrong path?).");
-            var (cache, _, _) = _uia.Snapshot(win.Hwnd, maxNodes: 3000, maxDepth: 24, timeoutMs: 2500, forceRefresh: true);
-            newBoundFrame = cache.FrameToken;
-            return new ImperiumResponse
+            bool ok = false;
+            ImperiumResponse? last = null;
+            var verifySw = Stopwatch.StartNew();
+            while (verifySw.ElapsedMilliseconds < 10000)
             {
-                Ok = true, Window = win, FrameToken = cache.FrameToken,
-                NodeCount = cache.Nodes.Count,
-                Message = $"Attached '{leaf}' via in-daemon picker."
-            };
+                ct.ThrowIfCancellationRequested();
+                var cap = _uia.Snapshot(win.Hwnd, maxNodes: 3000, maxDepth: 24, timeoutMs: 2500, forceRefresh: true);
+                long capturedMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                if (AttachEvidence.HasFreshSameDraftAttachmentChip(cap.Cache.Nodes, cap.Cache.Hwnd, win.Hwnd, leaf,
+                        capturedMs, openClickedMs, preChips))
+                {
+                    newBoundFrame = cap.Cache.FrameToken;
+                    ok = true;
+                    last = new ImperiumResponse
+                    {
+                        Ok = true, Window = win, FrameToken = cap.Cache.FrameToken,
+                        NodeCount = cap.Cache.Nodes.Count,
+                        Message = $"Attached '{leaf}' via in-daemon picker (fresh same-draft chip verified)."
+                    };
+                    break;
+                }
+                Thread.Sleep(200);
+            }
+            if (!ok || last == null)
+                return Error("expect_failed", $"Fresh attachment chip '{leaf}' did not appear in this compose draft within 10000 ms after Open (file rejected, stale chip, or wrong path?).");
+            return last;
         }
         finally { _policy.EndAction(); }
     }

@@ -32,6 +32,11 @@ internal sealed class PolicyGuard
         get { lock (_lock) return _policy; }
     }
 
+    /// <summary>True only for the production guard that owns
+    /// %LOCALAPPDATA%/Imperium/policy.json. The isolated test guard is
+    /// constructed with persistPolicy:false and reports false.</summary>
+    internal bool PersistsPolicyToDisk => _persistPolicy;
+
     public string State => _stopped ? "stopped" : (Volatile.Read(ref _actingDepth) > 0 ? "acting" : "ready");
     public string StatusMessage => _statusMessage;
     public bool IsStopped => _stopped;

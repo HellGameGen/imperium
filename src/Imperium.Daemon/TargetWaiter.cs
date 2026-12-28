@@ -138,18 +138,23 @@ internal sealed class TargetWaiter
         }
     }
 
-    /// <summary>
-    /// Absence cannot be proven from an empty (failed) or truncated snapshot.
-    /// Presence can: a node that was seen is there.
-    /// </summary>
+    /// <summary>Absence cannot be proven from an empty (failed) or truncated snapshot.
+    /// Presence can: a node that was seen is there.</summary>
     public static bool IsConclusive(IReadOnlyList<UiNode> nodes, ExpectSpec expect) =>
-        expect.Gone != true || (nodes.Count > 0 && nodes.Count < SnapshotMaxNodes);
+        TargetWaiterRules.IsConclusive(nodes.Count > 0 && nodes.Count < SnapshotMaxNodes, expect);
+
+    /// <summary>QC-E (Round 3): authoritative absence proof. The snapshot must
+    /// report <see cref="UiaEngine.WindowCache.Complete"/> — traversal finished
+    /// below the node cap, depth cap, child cap and timeout. A short node list
+    /// from a timed-out/truncated scan is NOT proof of absence.</summary>
+    public static bool IsConclusive(bool scanComplete, ExpectSpec expect) =>
+        TargetWaiterRules.IsConclusive(scanComplete, expect);
 
     /// <summary>One check before acting, so callers can tell "became true" from "was already true".</summary>
     public bool IsAlreadyMet(long hwnd, ExpectSpec expect)
     {
         var (cache, _, _) = _uia.Snapshot(hwnd, maxNodes: SnapshotMaxNodes, maxDepth: 24, timeoutMs: 2000, forceRefresh: true);
-        return IsConclusive(cache.Nodes, expect) && ExpectSatisfied(cache.Nodes, expect);
+        return IsConclusive(cache.Complete, expect) && ExpectSatisfied(cache.Nodes, expect);
     }
 
     /// <summary>Wide variant of <see cref="IsAlreadyMet"/> for the standalone
@@ -160,7 +165,7 @@ internal sealed class TargetWaiter
     public static bool IsConclusivePrefixCheck(UiaEngine uia, long hwnd, ExpectSpec expect)
     {
         var (cache, _, _) = uia.Snapshot(hwnd, maxNodes: 3000, maxDepth: 24, timeoutMs: 2500, forceRefresh: true);
-        return expect.Gone != true || (cache.Nodes.Count > 0 && cache.Nodes.Count < 3000);
+        return IsConclusive(cache.Complete, expect);
     }
 
     /// <summary>Wide polling variant for wait_for/expect steps: polls fresh
@@ -180,8 +185,7 @@ internal sealed class TargetWaiter
             var (cache, _, _) = _uia.Snapshot(hwnd, maxNodes: 3000, maxDepth: 24, timeoutMs: 2500, forceRefresh: true);
             if (expect.Gone == true && !NativeMethods.IsWindow(new nint(hwnd)))
                 return true;
-            bool conclusive = expect.Gone != true || (cache.Nodes.Count > 0 && cache.Nodes.Count < 3000);
-            if (conclusive && ExpectSatisfied(cache.Nodes, expect))
+            if (IsConclusive(cache.Complete, expect) && ExpectSatisfied(cache.Nodes, expect))
                 return true;
             if (sw.ElapsedMilliseconds >= clamped)
                 return false;
@@ -204,7 +208,7 @@ internal sealed class TargetWaiter
             var (cache, _, _) = _uia.Snapshot(hwnd, maxNodes: SnapshotMaxNodes, maxDepth: 24, timeoutMs: 2000, forceRefresh: true);
             if (expect.Gone == true && !NativeMethods.IsWindow(new nint(hwnd)))
                 return true;
-            if (IsConclusive(cache.Nodes, expect) && ExpectSatisfied(cache.Nodes, expect))
+            if (IsConclusive(cache.Complete, expect) && ExpectSatisfied(cache.Nodes, expect))
                 return true;
             if (sw.ElapsedMilliseconds >= timeoutMs)
                 return false;

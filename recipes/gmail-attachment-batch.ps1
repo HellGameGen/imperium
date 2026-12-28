@@ -14,7 +14,17 @@ param(
     [string]$Subject = 'Tes Imperium kupu-kupu',
     [string]$Body = 'Halo, ini tes Imperium kupu-kupu. Gambarnya terlampir.',
     [string]$ImagePath = '.\e2e-assets\kupu-kupu.jpg',
-    [long]$Hwnd = 0
+    [long]$Hwnd = 0,
+    # QC-E (Round 3): SAFE BY DEFAULT. Without -Live this script is a
+    # side-effect-free dry run: it prints the batch plan and exits 0 without
+    # spawning imperium.exe, touching Brave/Gmail, or sending any email. Live
+    # execution requires BOTH -Live and -ConfirmLiveRecipient; the live path
+    # opens a dedicated NEW compose window, binds the picker to a newly opened
+    # owner-process window, verifies the attachment chip and recipient/subject/
+    # body in ONE fresh same-draft snapshot, and sends by id + frame_token.
+    [switch]$Live,
+    [switch]$ConfirmLiveRecipient,
+    [string]$FixtureRoot = ''
 )
 
 $ErrorActionPreference = 'SilentlyContinue'
@@ -25,6 +35,31 @@ $outerCalls = 0
 $wallOuter = [System.Diagnostics.Stopwatch]::StartNew()
 
 function Fail { param([string]$Msg) Write-Host ('[BATCH-FAIL] ' + $Msg); exit 1 }
+
+# ---------- QC-E Round 3: safe-by-default dry-run / explicit live opt-in ----------
+if (-not $Live) {
+    if ($FixtureRoot -ne '' -and -not (Test-Path -LiteralPath $FixtureRoot)) { Fail ('fixture root not found: ' + $FixtureRoot) }
+    Write-Host '[DRY-RUN] gmail-attachment-batch: no Imperium process was started; no Gmail action was performed.'
+    Write-Host ('[DRY-RUN] recipient=' + $Recipient + ' subject_len=' + $Subject.Length + ' body_len=' + $Body.Length + ' attachment_leaf=' + $Leaf)
+    Write-Host '[DRY-RUN] live path (requires -Live -ConfirmLiveRecipient) runs: preflight (stale picker/compose cleanup) ->'
+    Write-Host '   A: find Compose / click Compose / set To recipients / key enter / set Subject / set Message Body / click Attach files'
+    Write-Host '   picker locate: ONLY a window that was NOT open before the Attach click and belongs to the compose process (or a shell host)'
+    Write-Host '   B: picker File name: -> Open -> wait_for fresh same-draft Attachment chip (same compose hwnd) -> subject expect'
+    Write-Host '   pre-send: ONE fresh snapshot verifies recipient chip, subject, body, attachment chip in THIS compose draft'
+    Write-Host '   C: find Send button in that same fresh snapshot and click it by id + frame_token (no pick_last) -> wait_for Message sent'
+    Write-Host '   post-send: read-only Sent row with attachment evidence'
+    Write-Host '[DRY-RUN] pre-send checks preserved; approval gate remains enforced by the daemon.'
+    exit 0
+}
+if (-not $ConfirmLiveRecipient) {
+    Fail 'live send requires explicit -ConfirmLiveRecipient in addition to -Live (nothing was sent).'
+}
+if ([string]::IsNullOrWhiteSpace($Recipient) -or $Recipient -notmatch '^[^@\s]+@[^@\s]+\.[^@\s]+$') {
+    Fail 'live send requires a concrete recipient address (refusing placeholder/empty recipient).'
+}
+if (-not (Test-Path -LiteralPath $Imp)) { Fail ('imperium.exe not found: ' + $Imp) }
+if (-not (Test-Path -LiteralPath $ImagePath)) { Fail ('image not found: ' + $ImagePath) }
+Write-Host ('[LIVE] explicit opt-in accepted: recipient=' + $Recipient + ' leaf=' + $Leaf)
 
 function Call-Imp {
     param([string[]]$ArgList, [string]$Label)
@@ -178,17 +213,32 @@ $stepsA = @(
       expect=@{ name='Message Body'; role='Edit'; value_contains='kupu-kupu'; timeout_ms=5000 } }
     @{ command='click';     hwnd=$Hwnd; role='Button'; name='Attach files'; semantic=$true; pick_last=$true }
 )
+# Record every picker window already present BEFORE the Attach click; after
+# the click only a NEW picker of the compose process (or a shell host) counts.
+$ownerProc = (@($braveWins | Where-Object { [long]$_.hwnd -eq $Hwnd }))[0].process
+$pickersBeforeAttach = @{}
+try {
+    $preApps = Call-Json @('apps') 'pre-attach-apps'
+    foreach ($pw0 in @($preApps.windows | Where-Object { $_.title -match 'wants to open' })) {
+        $pickersBeforeAttach[[long]$pw0.hwnd] = $true
+    }
+} catch { }
 $a = Run-Batch $stepsA 'A-compose-fill-attach'
 
-# Locate picker (the only non-batch outer call besides preflight).
+# Locate picker (the only non-batch outer call besides preflight): must be
+# NEW (not open before Attach) and owner-bound (same process as compose, or
+# a Windows shell/common dialog host). Stale/unrelated pickers are skipped.
 $pickers = @()
 for ($tryP = 0; $tryP -lt 8 -and $pickers.Count -lt 1; $tryP++) {
     if ($tryP -gt 0) { Start-Sleep -Milliseconds 200 }
     $apps2 = Call-Json @('apps') 'locate-picker'
-    $pickers = @($apps2.windows | Where-Object { $_.title -match 'wants to open' })
+    $pickers = @($apps2.windows | Where-Object {
+        ($_.title -match 'wants to open') -and
+        (-not $pickersBeforeAttach.ContainsKey([long]$_.hwnd)) -and
+        ([string]::IsNullOrWhiteSpace($ownerProc) -or ($_.process -eq $ownerProc) -or ($_.process -in @('explorer', 'OpenWith', 'ApplicationFrameHost')))
+    })
 }
-$pickers = @($apps2.windows | Where-Object { $_.title -match 'wants to open' })
-if ($pickers.Count -lt 1) { Fail 'file picker window not found after Attach' }
+if ($pickers.Count -lt 1) { Fail 'no NEW owner-bound file picker window appeared after Attach (stale pickers are never driven)' }
 $phwnd = [long]$pickers[0].hwnd
 Write-Host ('[picker] hwnd=' + $phwnd)
 
@@ -206,13 +256,29 @@ $stepsB = @(
 )
 $b = Run-Batch $stepsB 'B-picker-attach-verify'
 
-# Call C: the single send + in-daemon wait for the sent toast.
+# Call C: SAME-DRAFT pre-send binding (QC-E Round 3). ONE fresh snapshot is
+# the only frame this send may bind to: verify recipient, subject, body,
+# attachment and exactly one Send button in THIS compose draft, then click
+# Send by id + that snapshot's frame_token (never name/pick_last guessing).
+$pre = Call-Json @('snapshot', '--hwnd', [string]$Hwnd, '--force', '--max-nodes', '3000', '--timing') 'presend-same-draft'
+$preNodes = @($pre.tree)
+$preComposes = @($preNodes | Where-Object { $_.role -eq 'Window' -and $_.name -like 'Compose:*' })
+if ($preComposes.Count -ne 1) { Fail ('pre-send: expected exactly one compose draft, got ' + $preComposes.Count) }
+if (@($preNodes | Where-Object { $_.name -eq $Recipient }).Count -lt 1) { Fail 'pre-send: recipient chip missing/mismatched in this draft' }
+if (@($preNodes | Where-Object { $_.role -eq 'Edit' -and $_.name -eq 'Subject' -and $_.value -eq $Subject }).Count -lt 1) { Fail 'pre-send: subject value mismatch in this draft' }
+if (@($preNodes | Where-Object { $_.role -eq 'Edit' -and $_.name -eq 'Message Body' -and $_.value -eq $Body }).Count -lt 1) { Fail 'pre-send: body value mismatch in this draft' }
+if (@($preNodes | Where-Object { $_.name -like ('Attachment: ' + $Leaf + '*') }).Count -lt 1) { Fail 'pre-send: attachment chip missing in this draft' }
+$sendNodes = @($preNodes | Where-Object { $_.role -eq 'Button' -and $_.name -like 'Send *' })
+if ($sendNodes.Count -ne 1) { Fail ('pre-send: expected exactly one Send button in this draft, got ' + $sendNodes.Count) }
+if ([string]::IsNullOrWhiteSpace([string]$pre.frame_token)) { Fail 'pre-send: snapshot has no frame_token; refusing to send' }
+$sendResp = Call-Json @('click', '--hwnd', [string]$Hwnd, '--id', [string]([int]$sendNodes[0].id), '--frame-token', [string]$pre.frame_token, '--semantic', '--timing') 'click-send-bound'
+if (-not $sendResp.ok) { Fail ('bound Send click failed: ' + $sendResp.code + ' ' + $sendResp.error) }
+
 $stepsC = @(
-    @{ command='find';    hwnd=$Hwnd; role='Button'; name='Send (Ctrl-Enter)'; max_nodes=3000 }
-    @{ command='click';   hwnd=$Hwnd; role='Button'; name='Send (Ctrl-Enter)'; semantic=$true; diff_after=$true }
+    @{ command='wait_for'; hwnd=$Hwnd; wait_for=@{ name='Compose:'; gone=$true; timeout_ms=6000 } }
     @{ command='wait_for'; hwnd=$Hwnd; wait_for=@{ name='Message sent'; timeout_ms=15000 } }
 )
-$c = Run-Batch $stepsC 'C-send-wait'
+$c = Run-Batch $stepsC 'C-wait-sent'
 
 $wallOuter.Stop()
 $wallToSent = [math]::Round($wallOuter.Elapsed.TotalSeconds, 2)

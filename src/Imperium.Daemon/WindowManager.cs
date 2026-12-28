@@ -222,8 +222,13 @@ internal static class WindowManager
         {
             sleep(50);
             var windows = listWindows(false);
+            bool launcherExited = LauncherHasExited(proc);
+            // QC-E (Round 3): only a launch-BOUND new window counts. New windows
+            // of unrelated processes appearing while we wait (notifications,
+            // another app opening, user activity) must never be returned as
+            // the launched window; an unobserved launcher fails closed.
             var candidates = windows.Where(w =>
-                !before.Contains(w.Hwnd) || (targetPid.HasValue && w.Pid == targetPid.Value && !before.Contains(w.Hwnd)))
+                !before.Contains(w.Hwnd) && LaunchHandoff.IsLaunchBoundNewWindow(w, targetPid, appKey, launcherExited))
                 .ToList();
 
             // Prefer real application windows over tiny popups/bubbles like Chrome's "Terjemahkan halaman ini?"
@@ -244,9 +249,7 @@ internal static class WindowManager
             // running second instance never count. The unchanged-but-already-
             // foreground re-launch case is accepted after a short grace once
             // the launcher exited and no new window appeared.
-            bool launcherExited = LauncherHasExited(proc);
-            var handedOff = LaunchHandoff.Find(beforeWindows, windows, appKey, launcherExited,
-                acceptUnchangedForeground: sw.ElapsedMilliseconds >= HandoffGraceMs);
+            var handedOff = LaunchHandoff.Find(beforeWindows, windows, appKey, launcherExited, targetPid);
             if (handedOff != null)
                 return handedOff;
 
@@ -261,8 +264,6 @@ internal static class WindowManager
         }
         return bestSmall;
     }
-
-    private const long HandoffGraceMs = 1500;
 
     private static bool LauncherHasExited(Process? proc)
     {

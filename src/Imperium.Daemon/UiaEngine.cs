@@ -29,6 +29,11 @@ internal sealed class UiaEngine
         public List<UiNode> Nodes { get; init; } = new();
         public Dictionary<int, CachedEntry> ById { get; init; } = new();
         public RectInfo WindowBounds { get; init; } = new();
+        /// <summary>True only when the traversal exhausted the reachable tree
+        /// without hitting the node cap, depth cap, per-parent child cap, or
+        /// the walker timeout (QC-E: absence may not be concluded from a
+        /// partial/truncated scan).</summary>
+        public bool Complete { get; init; }
     }
 
     internal enum SnapshotMode
@@ -41,6 +46,7 @@ internal sealed class UiaEngine
     private readonly ConcurrentDictionary<long, WindowCache> _caches = new();
     private readonly ConcurrentDictionary<string, WindowCache> _tokenCaches = new();
     private readonly ConcurrentQueue<string> _tokenOrder = new();
+    private readonly object _tokenLock = new();
     // Hwnds whose single subtree call once exceeded timeoutMs. A subtree call
     // cannot be interrupted, so demote those windows to the walker thereafter.
     private readonly ConcurrentDictionary<long, byte> _subtreeDemoted = new();
@@ -157,6 +163,7 @@ internal sealed class UiaEngine
         var byId = new Dictionary<int, CachedEntry>(Math.Min(maxNodes, 128));
         bool usedSubtree = false;
         bool fellBack = false;
+        bool complete = false;
 
         var root = AutomationElement.FromHandle(new nint(hwndLong));
         if (root != null)
@@ -166,13 +173,13 @@ internal sealed class UiaEngine
 
             if (preferWalker)
             {
-                (nodes, byId) = BuildViaWalker(root, q, maxNodes, maxDepth, timeoutMs, sw);
+                (nodes, byId, complete) = BuildViaWalker(root, q, maxNodes, maxDepth, timeoutMs, sw);
             }
             else
             {
                 try
                 {
-                    (nodes, byId) = BuildViaSubtree(root, hwndLong, q, maxNodes, maxDepth, timeoutMs);
+                    (nodes, byId, complete) = BuildViaSubtree(root, hwndLong, q, maxNodes, maxDepth, timeoutMs);
                     usedSubtree = true;
                 }
                 catch (Exception ex)
@@ -180,7 +187,7 @@ internal sealed class UiaEngine
                     // The one-shot subtree fetch failed: fall back to the old walker for this call.
                     LastSubtreeFallbackReason = $"{ex.GetType().Name}: {ex.Message}";
                     fellBack = true;
-                    (nodes, byId) = BuildViaWalker(root, q, maxNodes, maxDepth, timeoutMs, sw);
+                    (nodes, byId, complete) = BuildViaWalker(root, q, maxNodes, maxDepth, timeoutMs, sw);
                 }
             }
         }
@@ -193,27 +200,54 @@ internal sealed class UiaEngine
             CreatedUtc = DateTime.UtcNow,
             Nodes = nodes,
             ById = byId,
-            WindowBounds = winBounds
+            WindowBounds = winBounds,
+            Complete = complete
         };
         if (string.IsNullOrEmpty(q))
             _caches[hwndLong] = cache;
 
-        // Track recent frame tokens (including query snapshots) so Resolve by id+frame_token never mismatches
-        _tokenCaches[token] = cache;
-        _tokenOrder.Enqueue(token);
-        while (_tokenOrder.Count > 24 && _tokenOrder.TryDequeue(out var oldToken))
-            _tokenCaches.TryRemove(oldToken, out _);
+        // Track recent frame tokens (including query snapshots) so Resolve by
+        // id+frame_token never mismatches. Retention is strictly bounded by
+        // FrameCachePolicy (newest frame always kept; at most 4 frames /
+        // 1200 nodes, 45 s TTL): each cached frame pins cached UIA COM
+        // elements, and the old 24-frame cap let repeated snapshot→click
+        // workloads pin 10-20 MiB of private memory.
+        lock (_tokenLock)
+        {
+            _tokenCaches[token] = cache;
+            _tokenOrder.Enqueue(token);
+            TrimTokenCacheLocked(DateTime.UtcNow);
+        }
 
         return (cache, usedSubtree, fellBack);
     }
 
+    private void TrimTokenCacheLocked(DateTime nowUtc)
+    {
+        var entries = new List<(DateTime CreatedUtc, int NodeCount)>(_tokenOrder.Count);
+        var tokens = new List<string>(_tokenOrder.Count);
+        foreach (var t in _tokenOrder)
+        {
+            if (!_tokenCaches.TryGetValue(t, out var c)) continue;
+            tokens.Add(t);
+            entries.Add((c.CreatedUtc, c.Nodes.Count));
+        }
+        if (tokens.Count == 0) { _tokenOrder.Clear(); return; }
+        int evict = FrameCachePolicy.CountEvictions(entries, nowUtc);
+        for (int i = 0; i < evict; i++) _tokenCaches.TryRemove(tokens[i], out _);
+        // Drop stale queue entries (age-evicted tokens) and rebuild order.
+        _tokenOrder.Clear();
+        for (int i = evict; i < tokens.Count; i++) _tokenOrder.Enqueue(tokens[i]);
+    }
+
     // ONE cross-process call for the whole subtree, then a purely local traversal
     // of CachedChildren. Depth-first pre-order, children in natural order.
-    private (List<UiNode> Nodes, Dictionary<int, CachedEntry> ById) BuildViaSubtree(
+    private (List<UiNode> Nodes, Dictionary<int, CachedEntry> ById, bool Complete) BuildViaSubtree(
         AutomationElement root, long hwndLong, string q, int maxNodes, int maxDepth, int timeoutMs)
     {
         var nodes = new List<UiNode>(Math.Min(maxNodes, 128));
         var byId = new Dictionary<int, CachedEntry>(Math.Min(maxNodes, 128));
+        bool complete = true;
         int nextId = 1;
 
         using (_subtreeCacheRequest.Activate())
@@ -255,13 +289,13 @@ internal sealed class UiaEngine
                             children = new List<AutomationElement>(16);
                             foreach (AutomationElement child in el.CachedChildren)
                             {
-                                if (children.Count >= 80) break;
+                                if (children.Count >= 80) { complete = false; break; }
                                 children.Add(child);
                             }
                         }
                         catch (InvalidOperationException) { }
-                        catch (ElementNotAvailableException) { }
-                        catch (Exception) { }
+                        catch (ElementNotAvailableException) { complete = false; }
+                        catch (Exception) { complete = false; }
 
                         if (children != null)
                         {
@@ -269,22 +303,30 @@ internal sealed class UiaEngine
                                 stack.Push((children[i], depth + 1));
                         }
                     }
+                    else if (depth >= maxDepth)
+                    {
+                        // Depth cap: descendants may exist beyond it, so absence
+                        // cannot be proven from this scan (fail-closed).
+                        complete = false;
+                    }
                 }
                 catch (ElementNotAvailableException) { }
-                catch (Exception) { }
+                catch (Exception) { complete = false; }
             }
+            if (stack.Count > 0) complete = false; // node cap stopped the traversal
         }
 
-        return (nodes, byId);
+        return (nodes, byId, complete);
     }
 
     // Original per-element walker: one cross-process call per element via
     // TreeWalker.GetFirstChild/GetNextSibling. Kept as the fallback path.
-    private (List<UiNode> Nodes, Dictionary<int, CachedEntry> ById) BuildViaWalker(
+    private (List<UiNode> Nodes, Dictionary<int, CachedEntry> ById, bool Complete) BuildViaWalker(
         AutomationElement root, string q, int maxNodes, int maxDepth, int timeoutMs, Stopwatch sw)
     {
         var nodes = new List<UiNode>(Math.Min(maxNodes, 128));
         var byId = new Dictionary<int, CachedEntry>(Math.Min(maxNodes, 128));
+        bool complete = true;
         int nextId = 1;
 
         var walker = TreeWalker.ControlViewWalker;
@@ -323,16 +365,22 @@ internal sealed class UiaEngine
                             children.Add(child);
                             child = walker.GetNextSibling(child, _cacheRequest);
                         }
+                        if (child != null) complete = false; // child cap or timeout
                         for (int i = children.Count - 1; i >= 0; i--)
                             stack.Push((children[i], depth + 1));
                     }
+                    else if (depth >= maxDepth)
+                    {
+                        complete = false; // descendants may exist beyond the depth cap
+                    }
                 }
-                catch (ElementNotAvailableException) { }
-                catch (Exception) { }
+                catch (ElementNotAvailableException) { complete = false; }
+                catch (Exception) { complete = false; }
             }
+            if (stack.Count > 0 || sw.ElapsedMilliseconds >= timeoutMs) complete = false;
         }
 
-        return (nodes, byId);
+        return (nodes, byId, complete);
     }
 
     // Shared per-element filtering/UiNode creation for both paths, so they cannot drift.
@@ -507,13 +555,16 @@ internal sealed class UiaEngine
     public void Invalidate(long hwndLong) => _caches.TryRemove(hwndLong, out _);
 
     /// <summary>Release discovery caches between commands, but preserve a
-    /// bounded set of recent frames for callers acting on published IDs.</summary>
+    /// bounded set of recent frames for callers acting on published IDs
+    /// (FrameCachePolicy: newest frame always kept; older frames within 4
+    /// frames / 1200 nodes and 45 s TTL).</summary>
     public void ReleaseIdleCaches()
     {
         _caches.Clear();
-        foreach (var (token, frame) in _tokenCaches)
-            if (DateTime.UtcNow - frame.CreatedUtc > TimeSpan.FromSeconds(45))
-                _tokenCaches.TryRemove(token, out _);
+        lock (_tokenLock)
+        {
+            TrimTokenCacheLocked(DateTime.UtcNow);
+        }
     }
 
     // Role (ControlType programmatic name minus the "ControlType." prefix)
@@ -547,6 +598,19 @@ internal sealed class UiaEngine
     // AutomationElement.IsPasswordProperty). Null when the property cannot
     // be read: the risk gate treats that as unknown and fails closed on
     // input fields.
+    /// <summary>UIA runtime id of a live element as a stable string, or null
+    /// when the provider does not expose one.</summary>
+    internal static string? RuntimeIdOf(AutomationElement el)
+    {
+        try
+        {
+            var arr = el.GetRuntimeId();
+            if (arr == null || arr.Length == 0) return null;
+            return string.Join(",", arr);
+        }
+        catch { return null; }
+    }
+
     internal static bool? ReadIsPassword(AutomationElement el) =>
         TryGetBool(el, AutomationElement.IsPasswordProperty, requestCached: false);
 

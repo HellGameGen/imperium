@@ -40,6 +40,28 @@ internal sealed class IslandForm : Form
     private readonly OverlayEngine _owner;
     private readonly System.Windows.Forms.Timer _timer;
 
+    // Round 3 memory trim: the 60 FPS acting/morph/countdown path used to
+    // allocate a fresh Bitmap + Graphics + Font/Pen/Brush/GraphicsPath set on
+    // EVERY tick. The GC could not keep up with the native GDI+ churn, so
+    // working set and private bytes grew steadily across cycles. Reuse one
+    // canvas (resized only when geometry changes) and one cached GDI+ object
+    // set; the paint path allocates no bitmaps/fonts/brushes/pens per frame.
+    private Bitmap? _canvas;
+    private Graphics? _canvasG;
+    private int _canvasW, _canvasH;
+    private Bitmap? _measureBmp;
+    private Graphics? _measureG;
+    private readonly Font _pillFont = new("Segoe UI", 9.5f, FontStyle.Bold);
+    private readonly Font _titleFont = new("Segoe UI", 10.5f, FontStyle.Bold);
+    private readonly Font _bodyFont = new("Segoe UI", 9f);
+    private readonly SolidBrush _bgBrush = new(Bg);
+    private readonly SolidBrush _fgBrush = new(Fg);
+    private readonly SolidBrush _dimBrush = new(Dim);
+    private readonly SolidBrush _safeBrush = new(SafeGreen);
+    private readonly SolidBrush _accentBrush = new(Accent);
+    private readonly SolidBrush _dangerBrush = new(DangerRed);
+    private readonly Pen _borderPen = new(Border, 1f);
+
     // Current window geometry in screen coords (owned by the UI thread).
     private int _x, _y, _w, _h;
     private int _pillW = IslandGeometry.MinPillWidth;
@@ -101,14 +123,17 @@ internal sealed class IslandForm : Form
     }
 
     /// <summary>Pill width needed for the given text (measured once per change
-    /// by the caller on the UI thread, then cached in _pillW).</summary>
+    /// by the caller on the UI thread, then cached in _pillW). Measurement
+    /// bitmaps/fonts are cached per form (Round 3 memory trim).</summary>
     public int MeasurePillWidth(string text)
     {
-        using var bmp = new Bitmap(8, 8);
-        using var g = Graphics.FromImage(bmp);
-        g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
-        using var font = new Font("Segoe UI", 9.5f, FontStyle.Bold);
-        var sz = g.MeasureString(text ?? string.Empty, font);
+        if (_measureBmp == null)
+        {
+            _measureBmp = new Bitmap(8, 8);
+            _measureG = Graphics.FromImage(_measureBmp);
+            _measureG.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+        }
+        var sz = _measureG!.MeasureString(text ?? string.Empty, _pillFont);
         return IslandGeometry.ClampPillWidth((int)Math.Ceiling(sz.Width) + 54);
     }
 
@@ -206,14 +231,24 @@ internal sealed class IslandForm : Form
 
     // ------------------------------------------------------------ painting
 
-    /// <summary>Paints one frame into a fresh transparent bitmap sized to the
-    /// island window; confirm panel painted by RenderConfirmInto.</summary>
+    /// <summary>Paints one frame into a REUSED transparent canvas sized to the
+    /// island window; the returned bitmap is owned by this form and stays
+    /// valid until the next render/Dispose (do NOT dispose it in the caller).
+    /// Confirm panel painted by ConfirmForm.Render.</summary>
     public Bitmap? RenderIslandBitmap(RectInfo islandScreen, IslandDisplayState state,
         IslandRingBuffer log, bool stopped, string gateLine, long nowMs)
     {
         int w = Math.Max(1, _w), h = Math.Max(1, _h);
-        var bmp = new Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
-        using var g = Graphics.FromImage(bmp);
+        if (_canvas == null || _canvasW != w || _canvasH != h)
+        {
+            _canvasG?.Dispose();
+            _canvas?.Dispose();
+            _canvas = new Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+            _canvasG = Graphics.FromImage(_canvas);
+            _canvasW = w; _canvasH = h;
+        }
+        var bmp = _canvas;
+        var g = _canvasG!;
         g.Clear(Color.Transparent);
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
@@ -221,45 +256,34 @@ internal sealed class IslandForm : Form
         bool expanded = Expanded && !_morphing;
         float radius = Math.Min(h, IslandGeometry.PillHeight) / 2f;
 
-        using (var bg = new SolidBrush(Bg))
-        using (var border = new Pen(Border, 1f))
-        {
-            FillRoundedRect(g, bg, 0, 0, w - 1, h - 1, radius);
-            DrawRoundedRect(g, border, 0, 0, w - 1, h - 1, radius);
-        }
+        FillRoundedRect(g, _bgBrush, 0, 0, w - 1, h - 1, radius);
+        DrawRoundedRect(g, _borderPen, 0, 0, w - 1, h - 1, radius);
 
         Color dot = DotColor(state);
+        var dotBrush = dot == SafeGreen ? _safeBrush : dot == DangerRed ? _dangerBrush : _accentBrush;
         if (!expanded)
         {
             // Pill: dot + text (idle: amber accent dot + "Imperium").
-            using var dotBrush = new SolidBrush(dot);
-            using var font = new Font("Segoe UI", 9.5f, FontStyle.Bold);
-            using var fg = new SolidBrush(Fg);
             g.FillEllipse(dotBrush, 12, (h - 10) / 2f, 10, 10);
             string text = state.PillText(nowMs);
-            var sz = g.MeasureString(text, font);
+            var sz = g.MeasureString(text, _pillFont);
             float tx = 12 + 10 + 8;
             float ty = (h - sz.Height) / 2f;
             if (tx + sz.Width > w - 8)
             {
                 // Ellipsize long descriptions instead of overflowing the pill.
-                text = Ellipsize(g, text, font, w - tx - 10);
-                sz = g.MeasureString(text, font);
+                text = Ellipsize(g, text, _pillFont, w - tx - 10);
+                sz = g.MeasureString(text, _pillFont);
             }
-            g.DrawString(text, font, fg, tx, ty);
+            g.DrawString(text, _pillFont, _fgBrush, tx, ty);
             return bmp;
         }
 
         // Expanded panel: header (dot + state + gate line) + last actions.
-        using var dotBrush2 = new SolidBrush(dot);
-        using var titleFont = new Font("Segoe UI", 10.5f, FontStyle.Bold);
-        using var bodyFont = new Font("Segoe UI", 9f);
-        using var fg2 = new SolidBrush(Fg);
-        using var dim2 = new SolidBrush(Dim);
-        g.FillEllipse(dotBrush2, 14, 13, 10, 10);
-        g.DrawString(state.StateWord, titleFont, fg2, 30, 10);
+        g.FillEllipse(dotBrush, 14, 13, 10, 10);
+        g.DrawString(state.StateWord, _titleFont, _fgBrush, 30, 10);
         string sub = string.IsNullOrWhiteSpace(gateLine) ? "Ctrl+click to collapse" : gateLine;
-        g.DrawString(sub, bodyFont, dim2, 30, 32);
+        g.DrawString(sub, _bodyFont, _dimBrush, 30, 32);
 
         var entries = log.SnapshotNewestFirst();
         float ly = 58;
@@ -269,16 +293,16 @@ internal sealed class IslandForm : Form
             if (shown >= 5) break;
             // Latest action first; dot shows its verdict.
             Color vc = VerdictColor(e.Verdict);
-            using (var vb = new SolidBrush(vc))
-                g.FillEllipse(vb, 16, ly + 3, 8, 8);
+            var vb = vc == SafeGreen ? _safeBrush : vc == Accent ? _accentBrush : _dangerBrush;
+            g.FillEllipse(vb, 16, ly + 3, 8, 8);
             string line = $"{e.Description} · {e.DurationMs:0} ms" + (e.Ok ? "" : $" ({e.Code ?? "failed"})");
             if (!e.Ok && e.Verdict == RiskLevel.Confirm) line = $"{e.Description} · awaiting approval";
-            g.DrawString(line, bodyFont, fg2, 32, ly);
+            g.DrawString(line, _bodyFont, _fgBrush, 32, ly);
             ly += 20;
             shown++;
         }
         if (shown == 0)
-            g.DrawString("No actions yet.", bodyFont, dim2, 32, ly);
+            g.DrawString("No actions yet.", _bodyFont, _dimBrush, 32, ly);
 
         // Stop / Resume buttons (screen rects recomputed by CurrentButtons).
         var (stop, resume) = IslandGeometry.PanelButtons(
@@ -295,13 +319,11 @@ internal sealed class IslandForm : Form
         Color fill = !enabled ? Color.FromArgb(255, 0x1E, 0x24, 0x2B)
             : danger ? DangerRed : SafeGreen;
         using var bg = new SolidBrush(fill);
-        using var pen = new Pen(Border, 1f);
         FillRoundedRect(g, bg, x, y, w, h, 8);
-        DrawRoundedRect(g, pen, x, y, w, h, 8);
-        using var font = new Font("Segoe UI", 9.5f, FontStyle.Bold);
-        using var fg = new SolidBrush(enabled ? Color.White : Dim);
-        var sz = g.MeasureString(label, font);
-        g.DrawString(label, font, fg, x + (w - sz.Width) / 2f, y + (h - sz.Height) / 2f);
+        DrawRoundedRect(g, _borderPen, x, y, w, h, 8);
+        var textBrush = enabled ? Brushes.White : _dimBrush;
+        var sz = g.MeasureString(label, _pillFont);
+        g.DrawString(label, _pillFont, textBrush, x + (w - sz.Width) / 2f, y + (h - sz.Height) / 2f);
     }
 
     private static Color DotColor(IslandDisplayState state)
@@ -392,7 +414,24 @@ internal sealed class IslandForm : Form
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing) _timer.Dispose();
+        if (disposing)
+        {
+            _timer.Dispose();
+            _canvasG?.Dispose();
+            _canvas?.Dispose();
+            _measureG?.Dispose();
+            _measureBmp?.Dispose();
+            _pillFont.Dispose();
+            _titleFont.Dispose();
+            _bodyFont.Dispose();
+            _bgBrush.Dispose();
+            _fgBrush.Dispose();
+            _dimBrush.Dispose();
+            _safeBrush.Dispose();
+            _accentBrush.Dispose();
+            _dangerBrush.Dispose();
+            _borderPen.Dispose();
+        }
         base.Dispose(disposing);
     }
 }

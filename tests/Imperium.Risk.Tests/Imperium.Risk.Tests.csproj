@@ -14,6 +14,10 @@
     <Compile Include="..\..\src\Imperium.Core\RiskClassifier.cs" Link="Core\RiskClassifier.cs" />
     <Compile Include="..\..\src\Imperium.Core\LaunchHandoff.cs" Link="Core\LaunchHandoff.cs" />
     <Compile Include="..\..\src\Imperium.Core\SearchPlanner.cs" Link="Core\SearchPlanner.cs" />
+    <Compile Include="..\..\src\Imperium.Core\FrameCachePolicy.cs" Link="Core\FrameCachePolicy.cs" />
+    <Compile Include="..\..\src\Imperium.Core\FocusProofPolicy.cs" Link="Core\FocusProofPolicy.cs" />
+    <Compile Include="..\..\src\Imperium.Core\TargetWaiterRules.cs" Link="Core\TargetWaiterRules.cs" />
+    <Compile Include="..\..\src\Imperium.Core\AttachEvidence.cs" Link="Core\AttachEvidence.cs" />
     <Compile Include="..\..\src\Imperium.Core\CompactView.cs" Link="Core\CompactView.cs" />
     <Compile Include="..\..\src\Imperium.Core\DaemonRequestGuard.cs" Link="Core\DaemonRequestGuard.cs" />
     <Compile Include="..\..\src\Imperium.Core\PendingConfirmation.cs" Link="Core\PendingConfirmation.cs" />

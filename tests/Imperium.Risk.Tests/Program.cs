@@ -1592,6 +1592,132 @@ internal static class Program
         Expect(RiskLevel.Confirm, DialogClick("Close", aid: "btnDelete"),
             "B4: dialog Close with destructive automation-id stays Confirm");
 
+        // --- FrameCachePolicy: bounded frame-token retention (memory fix) ---
+        // The newest frame is always kept; older frames stay only while within
+        // 4 frames / 1200 nodes and the 45 s TTL.
+        {
+            var nowT = new DateTime(2026, 12, 28, 10, 0, 0, DateTimeKind.Utc);
+            var many = new List<(DateTime, int)>();
+            for (int i = 0; i < 10; i++) many.Add((nowT.AddMilliseconds(-i * 100), 96));
+            Check(FrameCachePolicy.CountEvictions(many, nowT) == 6,
+                "frame cache: 10 recent 96-node frames evict oldest 6 (keep 4)", $"evict={FrameCachePolicy.CountEvictions(many, nowT)}");
+            var heavy = new List<(DateTime, int)> { (nowT, 200), (nowT, 300), (nowT, 500), (nowT, 550) };
+            // newest 550 kept; 500 would make 1050 > 1200? no: keep 550+500=1050, +300=1350 > 1200 stop.
+            Check(FrameCachePolicy.CountEvictions(heavy, nowT) == 2,
+                "frame cache: node budget keeps newest 550 + 500, evicts older 2", $"evict={FrameCachePolicy.CountEvictions(heavy, nowT)}");
+            var one = new List<(DateTime, int)> { (nowT, 5000) };
+            Check(FrameCachePolicy.CountEvictions(one, nowT) == 0,
+                "frame cache: newest oversized frame is still kept", "");
+            var old = new List<(DateTime, int)>
+            {
+                (nowT.AddSeconds(-50), 100),
+                (nowT.AddSeconds(-46), 100),
+                (nowT.AddSeconds(-10), 100),
+                (nowT, 100)
+            };
+            Check(FrameCachePolicy.CountEvictions(old, nowT) == 2,
+                "frame cache: expired >45 s old frames evicted, recent two kept", $"evict={FrameCachePolicy.CountEvictions(old, nowT)}");
+            var edge = new List<(DateTime, int)>
+            {
+                (nowT.AddSeconds(-45).AddMilliseconds(-1), 100), // 45 s + 1 ms: expired
+                (nowT.AddSeconds(-45), 100),                    // exactly 45 s: still valid
+                (nowT, 100)
+            };
+            Check(FrameCachePolicy.CountEvictions(edge, nowT) == 1,
+                "frame cache: exactly 45 s old frame still valid, 45 s + 1 ms expired", $"evict={FrameCachePolicy.CountEvictions(edge, nowT)}");
+            Check(FrameCachePolicy.CountEvictions(new List<(DateTime, int)>(), nowT) == 0,
+                "frame cache: empty input returns 0 evictions", "");
+
+            // --- CompactView.DiffLines: duplicate-key diff accuracy (QC-E) ---
+            UiNode Dn(int id, string role, string name, string value = "", bool enabled = true, bool off = false) => new()
+            {
+                Id = id, Role = role, Name = name, Value = value, Enabled = enabled, Offscreen = off,
+                Bounds = new RectInfo { Width = 100, Height = 24 }
+            };
+            string dTwo = CompactView.DiffLines(
+                new List<UiNode> { Dn(1, "Button", "Delete"), Dn(2, "Button", "Delete"), Dn(3, "Button", "Save") },
+                new List<UiNode> { Dn(11, "Button", "Delete"), Dn(13, "Button", "Save", value: "dirty") });
+            Check(dTwo.Contains("-2 Button Delete") && !dTwo.Contains("+11 Button Delete") && dTwo.Contains("~13 Button Save") && dTwo.Contains("=dirty"),
+                "diff duplicate keys: removed duplicate reported as gone, survivor change still shown, no false '+ appeared'",
+                dTwo.Replace("\n", " / "));
+            string dAdded = CompactView.DiffLines(
+                new List<UiNode> { Dn(1, "Button", "Delete") },
+                new List<UiNode> { Dn(11, "Button", "Delete"), Dn(12, "Button", "Delete") });
+            Check(dAdded.Contains("+12 Button Delete") && !dAdded.Contains("~11") && !dAdded.Contains("-1 "),
+                "diff duplicate keys: extra duplicate after the list is reported as appeared", dAdded.Replace("\n", " / "));
+            string dSame = CompactView.DiffLines(
+                new List<UiNode> { Dn(1, "Button", "OK"), Dn(2, "Button", "OK") },
+                new List<UiNode> { Dn(5, "Button", "OK"), Dn(6, "Button", "OK") });
+            Check(dSame == "(no UI changes)",
+                "diff duplicate keys: identical duplicates in the same order produce no UI changes", dSame);
+            string dChangedDup = CompactView.DiffLines(
+                new List<UiNode> { Dn(1, "Button", "OK", enabled: true), Dn(2, "Button", "OK", enabled: true) },
+                new List<UiNode> { Dn(5, "Button", "OK", enabled: true), Dn(6, "Button", "OK", enabled: false) });
+            Check(dChangedDup.Contains("~6 Button OK") && dChangedDup.Contains("!enabled") && !dChangedDup.Contains("~5"),
+                "diff duplicate keys: second duplicate enabled change is paired by occurrence order", dChangedDup.Replace("\n", " / "));
+            string dEmptyBefore = CompactView.DiffLines(new List<UiNode>(), new List<UiNode> { Dn(1, "Button", "X"), Dn(2, "Button", "X") });
+            Check(dEmptyBefore.Contains("+1 Button X") && dEmptyBefore.Contains("+2 Button X"),
+                "diff duplicate keys: both duplicates reported as appeared when before is empty", dEmptyBefore.Replace("\n", " / "));
+
+            // --- QC-E: absence proof needs a COMPLETE scan (not merely a short list) ---
+            var goneSpec = new ExpectSpec { Name = "VanishBtn", Role = "Button", Gone = true };
+            var liveSpec = new ExpectSpec { Name = "Save", Role = "Button" };
+            Check(TargetWaiterRules.IsConclusive(scanComplete: false, goneSpec) == false
+                  && TargetWaiterRules.IsConclusive(scanComplete: true, goneSpec)
+                  && TargetWaiterRules.IsConclusive(scanComplete: false, liveSpec),
+                "target waiter: gone is conclusive only on a complete scan; presence is conclusive on any scan", "");
+
+            // --- QC-B6: launch/do policy binds to a resolved process image; unresolved targets fail closed ---
+            var policyApps = new PolicyConfig
+            {
+                BlockedApps = new() { "cmd" },
+                ClickOnlyApps = new() { "brave" },
+                RequireApproval = false
+            };
+            string? doTargetKey = LaunchHandoff.ProcessKey("ms-settings:");
+            Check(doTargetKey == null && !policyApps.EvaluateAppPolicy(doTargetKey, isTextOrKeyInput: true, stopped: false).Allowed,
+                "launch/do policy: unresolved protocol/shell target maps to null and fails closed", "");
+            string? doExeKey = LaunchHandoff.ProcessKey("calc.exe") ?? LaunchHandoff.ProcessKey("calc");
+            Check(doExeKey == "calc" && policyApps.EvaluateAppPolicy(doExeKey, isTextOrKeyInput: true, stopped: false).Allowed,
+                "launch/do policy: resolved image 'calc' evaluated as process key, allowed", "");
+            Check(!policyApps.EvaluateAppPolicy(LaunchHandoff.ProcessKey("cmd.exe"), isTextOrKeyInput: true, stopped: false).Allowed
+                  && !policyApps.EvaluateAppPolicy(LaunchHandoff.ProcessKey("brave.exe"), isTextOrKeyInput: true, stopped: false).Allowed
+                  && policyApps.EvaluateAppPolicy(LaunchHandoff.ProcessKey("brave.exe"), isTextOrKeyInput: false, stopped: false).Allowed,
+                "launch/do policy: resolved BlockedApps refuses; ClickOnlyApps refuses text/launch, allows click", "");
+
+            // --- QC-B6: click-only apps: close is not a text/key input; only BlockedApps/RequireApproval refuse it ---
+            var clickOnly = new PolicyConfig { ClickOnlyApps = new() { "brave" } };
+            Check(clickOnly.EvaluateAppPolicy("brave", isTextOrKeyInput: false, stopped: false).Allowed
+                  && !clickOnly.EvaluateAppPolicy("brave", isTextOrKeyInput: true, stopped: false).Allowed,
+                "click-only close semantics: close (isTextOrKeyInput=false) is allowed for ClickOnlyApps; typed/launch input is refused", "");
+
+            // --- QC-E: attach_file picker newly opened + owner-bound + fresh same-draft chip evidence ---
+            var beforePickers = new HashSet<long> { 300 };
+            Check(!AttachEvidence.IsFreshOwnerBoundPicker(300, beforePickers, 10, "brave", "brave", true)
+                  && AttachEvidence.IsFreshOwnerBoundPicker(301, beforePickers, 10, "brave", "brave", true)
+                  && AttachEvidence.IsFreshOwnerBoundPicker(301, beforePickers, 10, "explorer", "brave", true)
+                  && !AttachEvidence.IsFreshOwnerBoundPicker(301, beforePickers, 10, "notepad", "brave", true)
+                  && !AttachEvidence.IsFreshOwnerBoundPicker(301, beforePickers, -1, "brave", "brave", true)
+                  && !AttachEvidence.IsFreshOwnerBoundPicker(301, beforePickers, 10, null, "brave", true),
+                "attach_file picker: rejects already-open picker, unrelated process, pre-click appearance, unknown process; accepts fresh same-process/shell-host picker", "");
+            UiNode Chip(int id, string name, bool enabled = true, bool off = false) => new()
+            {
+                Id = id, Role = "Button", Name = name, Enabled = enabled, Offscreen = off,
+                Bounds = new RectInfo { Width = 80, Height = 20 }
+            };
+            var preCompose = new List<UiNode> { Chip(1, "Attachment: a.jpg") };
+            var postCompose = new List<UiNode> { Chip(2, "Attachment: a.jpg"), Chip(3, "Attachment: a.jpg (1.2 MB)") };
+            int preCount = AttachEvidence.CountSameDraftAttachmentChips(preCompose, "a.jpg");
+            Check(preCount == 1
+                  && AttachEvidence.CountSameDraftAttachmentChips(new List<UiNode> { Chip(1, "Attachment: ba.jpg") }, "a.jpg") == 0
+                  && AttachEvidence.HasFreshSameDraftAttachmentChip(postCompose, 77, 77, "a.jpg", 2000, 1000, preCount)
+                  && !AttachEvidence.HasFreshSameDraftAttachmentChip(preCompose, 77, 77, "a.jpg", 2000, 1000, preCount)
+                  && !AttachEvidence.HasFreshSameDraftAttachmentChip(postCompose, 78, 77, "a.jpg", 2000, 1000, preCount)
+                  && !AttachEvidence.HasFreshSameDraftAttachmentChip(postCompose, 77, 77, "a.jpg", 500, 1000, preCount)
+                  && !AttachEvidence.HasFreshSameDraftAttachmentChip(new List<UiNode> { Chip(1, "Attachment: a.jpg", enabled: false) }, 77, 77, "a.jpg", 2000, 1000, 0),
+                "attach_file chip: fresh same-draft frame + exact leaf boundary + increased count; rejects stale/pre-existing/other-window/disabled chips", "");
+        }
+
         // --- Labels with emoji/non-Latin text remain handled without throwing ---
         Expect(RiskLevel.Confirm, new() { Command = "click", Id = 1, ResolvedName = "🚀 Delete", ResolvedRole = "Button" },
             "B3: emoji-prefixed Delete Confirm (no normalization exception)");
@@ -1785,17 +1911,32 @@ internal static class Program
         };
         Check(LaunchHandoff.Find(before, newWindow, "brave", launcherExited: true) == null,
             "launch handoff: brand-new hwnd excluded (new-window path owns it)", "");
-        // 7) Already-foreground, unchanged title: only accepted with the
-        // explicit grace flag, and only after the launcher exited.
+        // 7) Already-foreground, unchanged title: NEVER hand-off evidence (QC-E
+        // Round 3). The old grace-flag acceptance was removed: it could return
+        // the app the user was already looking at without any launch evidence.
         var alreadyFg = new List<WindowInfo>
         {
             Win(30, "notepad", "notes.txt - Notepad", fg: true),
             Win(10, "brave", "Old tab - Brave", fg: false)
         };
         Check(LaunchHandoff.Find(before, alreadyFg, "notepad", launcherExited: true) == null
-              && LaunchHandoff.Find(before, alreadyFg, "notepad", launcherExited: true, acceptUnchangedForeground: true)?.Hwnd == 30
-              && LaunchHandoff.Find(before, alreadyFg, "notepad", launcherExited: false, acceptUnchangedForeground: true) == null,
-            "launch handoff: already-foreground unchanged window needs launcher exit + grace flag", "");
+              && LaunchHandoff.Find(before, alreadyFg, "notepad", launcherExited: false) == null,
+            "launch handoff: already-foreground unchanged window is never accepted (no grace flag)", "");
+
+        // 7b) QC-E: new-window attribution requires launch-bound evidence:
+        // PID of the launched process, or (launcher exited) same image key.
+        // An unrelated process's new window and an unobserved launcher fail closed.
+        var launchedPidWin = new WindowInfo { Hwnd = 50, Pid = 4242, Process = "brave", Title = "New - Brave", IsForeground = true };
+        var unrelatedWin = new WindowInfo { Hwnd = 51, Pid = 9999, Process = "notepad", Title = "Untitled - Notepad", IsForeground = true };
+        var sameImageAfterExit = new WindowInfo { Hwnd = 52, Pid = 5000, Process = "brave", Title = "New - Brave", IsForeground = true };
+        Check(LaunchHandoff.IsLaunchBoundNewWindow(launchedPidWin, 4242, "brave", launcherExited: false)
+              && LaunchHandoff.IsLaunchBoundNewWindow(sameImageAfterExit, 4242, "brave", launcherExited: true)
+              && !LaunchHandoff.IsLaunchBoundNewWindow(unrelatedWin, 4242, "brave", launcherExited: true)
+              && !LaunchHandoff.IsLaunchBoundNewWindow(unrelatedWin, 4242, "brave", launcherExited: false)
+              && !LaunchHandoff.IsLaunchBoundNewWindow(sameImageAfterExit, null, "brave", launcherExited: false)
+              && !LaunchHandoff.IsLaunchBoundNewWindow(sameImageAfterExit, 4242, null, launcherExited: true)
+              && !LaunchHandoff.IsLaunchBoundNewWindow(launchedPidWin, null, null, launcherExited: true),
+            "launch new-window attribution: launched PID or same image after exit only; unrelated/unobserved fail closed", "");
         // 8) Missing process key: never matches.
         Check(LaunchHandoff.Find(before, whileRunning, null, launcherExited: true) == null
               && LaunchHandoff.Find(before, whileRunning, "", launcherExited: true) == null,

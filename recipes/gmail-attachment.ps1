@@ -13,8 +13,39 @@ param(
     [string]$Subject = 'Tes Imperium kupu-kupu',
     [string]$Body = 'Halo, ini tes Imperium kupu-kupu. Gambarnya terlampir.',
     [string]$ImagePath = '',
-    [long]$Hwnd = 0
+    [long]$Hwnd = 0,
+    # QC-E (Round 3): SAFE BY DEFAULT. Without -Live this script is a pure
+    # dry run: prints the step plan and exits 0 without spawning imperium.exe,
+    # touching Brave/Gmail, or sending any email. Live execution requires BOTH
+    # -Live and -ConfirmLiveRecipient. The live path binds the picker to a NEW
+    # owner-process window, checks the attachment chip in THIS draft before
+    # sending, and sends by id + frame_token from the same fresh snapshot.
+    [switch]$Live,
+    [switch]$ConfirmLiveRecipient,
+    [string]$FixtureRoot = ''
 )
+
+$ErrorActionPreference = 'SilentlyContinue'
+$script:TraceStep = 'init-params'
+$Leaf = Split-Path $ImagePath -Leaf
+if (-not $Live) {
+    if ($FixtureRoot -ne '' -and -not (Test-Path -LiteralPath $FixtureRoot)) { Write-Host '[DRY-RUN] fixture root not found'; exit 1 }
+    Write-Host '[DRY-RUN] gmail-attachment: no Imperium process was started; no Gmail action was performed.'
+    Write-Host ('[DRY-RUN] recipient=' + $Recipient + ' subject_len=' + $Subject.Length + ' body_len=' + $Body.Length + ' attachment_leaf=' + $Leaf)
+    Write-Host '[DRY-RUN] live path (requires -Live -ConfirmLiveRecipient): open Gmail compose via Compose click -> fill recipient/subject/body ->'
+    Write-Host '   click Attach files -> drive ONLY a NEW owner-bound picker (not open before Attach; same process or shell host) ->'
+    Write-Host '   set File name: + Open -> verify fresh same-draft attachment chip + recipient + subject + body in THIS draft ->'
+    Write-Host '   send once by id + frame_token from the same fresh snapshot -> wait for Message sent + read-only Sent-folder row.'
+    Write-Host '[DRY-RUN] pre-send checks preserved; approval gate remains enforced by the daemon.'
+    exit 0
+}
+if (-not $ConfirmLiveRecipient) { Write-Host '[FAIL] live send requires explicit -ConfirmLiveRecipient in addition to -Live (nothing was sent).'; exit 1 }
+if ([string]::IsNullOrWhiteSpace($Recipient) -or $Recipient -notmatch '^[^@\s]+@[^@\s]+\.[^@\s]+$') { Write-Host '[FAIL] live send requires a concrete recipient address.'; exit 1 }
+$RepoRoot = '.'
+try { if (-not [string]::IsNullOrWhiteSpace($PSScriptRoot)) { $candidate = Split-Path $PSScriptRoot -Parent; if (-not [string]::IsNullOrWhiteSpace($candidate)) { $RepoRoot = $candidate } } } catch { }
+if ([string]::IsNullOrWhiteSpace($ImagePath)) { $ImagePath = Join-Path $RepoRoot 'e2e-assets/kupu-kupu.jpg' }
+$Leaf = Split-Path $ImagePath -Leaf
+Write-Host ('[LIVE] explicit opt-in accepted: recipient=' + $Recipient + ' leaf=' + $Leaf)
 
 $ErrorActionPreference = 'Continue'
 $ErrorActionPreference = 'SilentlyContinue'
@@ -172,14 +203,24 @@ try {
     Assert-Text $resp.diff_text ([regex]::Escape($Body)) 'set-body'
     $frame = $resp.frame_token
 
+    # QC-E (Round 3): record picker windows already open BEFORE Attach; only a
+    # NEW window of the compose process (or a shell host) may be driven.
+    $ownerProc1 = ''
+    try { $preApps = RunJson @('apps') 'pre-attach-apps'; $nowA = @($preApps.windows); $ownWin = @($nowA | Where-Object { [long]$_.hwnd -eq $Hwnd }) | Select-Object -First 1; if ($ownWin) { $ownerProc1 = [string]$ownWin.process } } catch { }
+    $pickersBeforeAttach = @{}
+    try { foreach ($pw0 in @($preApps.windows | Where-Object { $_.title -match 'wants to open' })) { $pickersBeforeAttach[[long]$pw0.hwnd] = $true } } catch { }
     $f = Find-Imp $Hwnd @('--role', 'Button', '--name', 'Attach files') 'find-attach'
     $attachId = Find-OneId $f '\sButton\s+Attach files\s' 'find-attach'
     $null = RunJson @('click', '--hwnd', [string]$Hwnd, '--id', [string]$attachId, '--frame-token', $f.Token, '--semantic', '--timing') 'click-attach'
     Start-Sleep -Milliseconds 1500
 
     $apps2 = RunJson @('apps') 'locate-picker'
-    $pickers = @($apps2.windows | Where-Object { $_.title -match 'wants to open' })
-    Assert-True ($pickers.Count -ge 1) 'locate-picker' 'file picker window not found'
+    $pickers = @($apps2.windows | Where-Object {
+        ($_.title -match 'wants to open') -and
+        (-not $pickersBeforeAttach.ContainsKey([long]$_.hwnd)) -and
+        ([string]::IsNullOrWhiteSpace($ownerProc1) -or ($_.process -eq $ownerProc1) -or ($_.process -in @('explorer', 'OpenWith', 'ApplicationFrameHost')))
+    })
+    Assert-True ($pickers.Count -ge 1) 'locate-picker' 'no NEW owner-bound file picker window found after Attach (stale pickers are never driven)'
     $pickerHwnd = [long]$pickers[0].hwnd
 
     $null = RunJson @('focus', '--hwnd', [string]$pickerHwnd, '--timing') 'focus-picker'

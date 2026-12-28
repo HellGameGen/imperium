@@ -128,7 +128,7 @@ public static class RiskClassifier
         @"(?<![a-z])(?i:delete|hapus|remove|erase|wipe|discard|buang|uninstall|format|" +
         @"send|kirim|submit|pay|bayar|checkout|purchase|beli|order|transfer|" +
         @"save|simpan|overwrite|timpa|confirm|ok|" +
-        @"close|tutup|exit|quit|keluar|sign[\s_-]?out|log[\s_-]?out)(?![a-z])",
+        @"close|tutup|exit|quit|keluar|sign[^\p{L}\p{N}]*out|log[^\p{L}\p{N}]*out)(?![a-z])",
         RegexOptions.Compiled);
 
     private static readonly Regex PasswordLabel = new(
@@ -171,18 +171,67 @@ public static class RiskClassifier
     {
         if (string.IsNullOrEmpty(label)) return string.Empty;
         var sb = new StringBuilder(label.Length);
-        foreach (var ch in label)
+        foreach (var rune in label.EnumerateRunes())
         {
-            var cat = CharUnicodeInfo.GetUnicodeCategory(ch);
+            int cp = rune.Value;
+            var cat = Rune.GetUnicodeCategory(rune);
+            // B8a/B8b: Unicode TAG characters (U+E0001 language tag,
+            // U+E0020..U+E007F) are invisible and category Format. They are
+            // stripped here; IsDangerousLabel/IsPasswordLabel ALSO evaluate
+            // the tag->ASCII folded form ("Sen<tag d>" -> Send drop-fold
+            // gives "Sen", fold gives "Send" -> Confirm; "De<tag e>lete"
+            // drop-fold gives Delete -> Confirm).
+            if (cp == 0xE0001) continue;
             if (cat is UnicodeCategory.Format or UnicodeCategory.Control
                 or UnicodeCategory.NonSpacingMark or UnicodeCategory.EnclosingMark
-                or UnicodeCategory.SpacingCombiningMark)
+                or UnicodeCategory.SpacingCombiningMark
+                or UnicodeCategory.Surrogate)
                 continue;
-            sb.Append(ch);
+            // B8a (Round 3): invisible filler characters that render as blank
+            // but are not category Format: Braille pattern blank U+2800,
+            // Hangul fillers U+3164/U+1160/U+115F/U+FFA0, Ogham space U+1680,
+            // NBSP/NNBSP/ideographic space, U+2065, U+180E. They split
+            // "De lete" / "Pass word" and made destructive labels read Safe.
+            if (cp is 0x2800 or 0x3164 or 0xFFA0 or 0x1160 or 0x115F or 0x180E or 0x2065 or 0x034F or 0xFEFF)
+                continue;
+            if (cp >= 0xE0000 && cp <= 0xE007F) continue;
+            // Non-ASCII space separators (NBSP, Ogham space, NNBSP, ideographic
+            // space, ...) are invisible word-joiners for matching purposes:
+            // strip them so "De\u3000lete" collapses to Delete. Plain ASCII
+            // space stays a normal word separator.
+            if (cat == UnicodeCategory.SpaceSeparator && cp != 0x20) continue;
+            // B8b: apostrophe-like characters (ASCII ', U+2019 right single
+            // quote, U+02BC modifier apostrophe, U+02BB turned comma, U+FF07,
+            // U+FE58) inside a word must not split it. Unlike a dash (which is
+            // a word separator: "Sign-out" -> sign out), an apostrophe is
+            // elided: "Sign\u02BCout" renders as Sign'out and reads as Sign out.
+            if (cp is 0x27 or 0x2019 or 0x02BC or 0x02BB or 0xFF07 or 0xFE58) continue;
+            sb.Append(rune.ToString());
         }
         var stripped = sb.ToString();
         try { return stripped.Normalize(NormalizationForm.FormKC); }
         catch { return stripped; }
+    }
+
+    // B8b (Round 3): a label word separator for dangerous/password matching
+    // is any run of non-letter/digit characters (ASCII space/underscore/
+    // hyphen, Unicode dashes U+2010..U+2015, minus U+2212, middle dot,
+    // bullet, slash, colon, period, apostrophe, ...) OR a case transition.
+    // "Sign‑out" (non-breaking hyphen), "Log—out", "Sign/out" all fold to
+    // words sign+out; the joined forms "signout"/"logout" are checked too.
+    internal static bool HasSignOrLogOut(IReadOnlyList<string> words)
+    {
+        for (int i = 0; i < words.Count; i++)
+        {
+            var w = words[i];
+            if (w.Equals("signout", StringComparison.OrdinalIgnoreCase)
+                || w.Equals("logout", StringComparison.OrdinalIgnoreCase)) return true;
+            if (i + 1 < words.Count
+                && (w.Equals("sign", StringComparison.OrdinalIgnoreCase)
+                    || w.Equals("log", StringComparison.OrdinalIgnoreCase))
+                && words[i + 1].Equals("out", StringComparison.OrdinalIgnoreCase)) return true;
+        }
+        return false;
     }
 
     // Dialog-safe endings (UX fix): a click whose RESOLVED label's final
@@ -310,10 +359,14 @@ public static class RiskClassifier
     /// stay single words and never match.</summary>
     internal static List<string> SplitLabelWords(string? label)
     {
+        if (string.IsNullOrEmpty(label)) return new List<string>();
+        return SplitLabelWordsNormalized(NormalizeLabelForMatch(label));
+    }
+
+    private static List<string> SplitLabelWordsNormalized(string label)
+    {
         var words = new List<string>();
         if (string.IsNullOrEmpty(label)) return words;
-        label = NormalizeLabelForMatch(label);
-        if (label.Length == 0) return words;
         var cur = new StringBuilder();
         void Flush() { if (cur.Length > 0) { words.Add(cur.ToString()); cur.Clear(); } }
         for (int i = 0; i < label.Length; i++)
@@ -334,6 +387,19 @@ public static class RiskClassifier
         return words;
     }
 
+    private static string FoldTagChars(string? label)
+    {
+        if (string.IsNullOrEmpty(label)) return string.Empty;
+        var sb = new StringBuilder(label.Length);
+        foreach (var rune in label.EnumerateRunes())
+        {
+            int cp = rune.Value;
+            if (cp >= 0xE0020 && cp <= 0xE007E) sb.Append((char)(cp - 0xE0000));
+            else sb.Append(rune.ToString());
+        }
+        return sb.ToString();
+    }
+
     // Legacy regex fallback for multi-word dangerous phrases joined by
     // separators ("sign out", "log out", "kata sandi" splits cleanly too,
     // but the phrase regexes keep the old behavior for spaced forms).
@@ -341,15 +407,36 @@ public static class RiskClassifier
         !string.IsNullOrEmpty(label)
         && (password ? PasswordLabel : DangerousLabel).IsMatch(NormalizeLabelForMatch(label));
 
-    internal static bool IsDangerousLabel(string? label) =>
-        !string.IsNullOrEmpty(label)
-        && (SplitLabelWords(label).Any(w => DangerousWords.Contains(w))
-            || LabelRegexDangerous(label));
+    private static bool IsDangerousNormalized(string norm) =>
+        norm.Length > 0
+        && (SplitLabelWordsNormalized(norm).Any(w => DangerousWords.Contains(w))
+            || HasSignOrLogOut(SplitLabelWordsNormalized(norm))
+            || DangerousLabel.IsMatch(norm));
 
-    internal static bool IsPasswordLabel(string? label) =>
-        !string.IsNullOrEmpty(label)
-        && (SplitLabelWords(label).Any(w => PasswordWords.Contains(w))
-            || LabelRegexDangerous(label, password: true));
+    private static bool IsPasswordNormalized(string norm) =>
+        norm.Length > 0
+        && (SplitLabelWordsNormalized(norm).Any(w => PasswordWords.Contains(w))
+            || PasswordLabel.IsMatch(norm));
+
+    internal static bool IsDangerousLabel(string? label)
+    {
+        if (string.IsNullOrEmpty(label)) return false;
+        if (IsDangerousNormalized(NormalizeLabelForMatch(label))) return true;
+        // Invisible Unicode TAG characters fold to ASCII as a second chance:
+        // "Sen<tag d>" drops to "Sen" but folds to "Send" -> Confirm.
+        var folded = FoldTagChars(label);
+        return !string.Equals(folded, label, StringComparison.Ordinal)
+            && IsDangerousNormalized(NormalizeLabelForMatch(folded));
+    }
+
+    internal static bool IsPasswordLabel(string? label)
+    {
+        if (string.IsNullOrEmpty(label)) return false;
+        if (IsPasswordNormalized(NormalizeLabelForMatch(label))) return true;
+        var folded = FoldTagChars(label);
+        return !string.Equals(folded, label, StringComparison.Ordinal)
+            && IsPasswordNormalized(NormalizeLabelForMatch(folded));
+    }
 
     // Search composites only act on elements whose OWN UIA label (or
     // automation-id) identifies search semantics; browser omnibox labels are
@@ -1152,9 +1239,15 @@ public static class RiskClassifier
     /// replaces it.</summary>
     public static string BuildLaunchSummary(ImperiumRequest req)
     {
+        // B9 (Round 3): approval-prompt integrity. The launch summary/detail
+        // must expose the COMPLETE command arguments; truncating at 80 chars
+        // let a harmless prefix hide the payload tail from the user. The panel
+        // refuses Approve when the resulting detail cannot fit on screen
+        // (ConfirmForm detailFits=false) instead of showing an incomplete
+        // action.
         var app = Trim(req.App);
         var args = (req.Args ?? string.Empty).Trim();
-        return args.Length == 0 ? $"launch {app}" : $"launch {app} {Trim(args)}";
+        return args.Length == 0 ? $"launch {app}" : $"launch {app} {args}";
     }
 
     /// <summary>Human-readable detail lines for the confirmation panel.

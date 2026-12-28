@@ -167,7 +167,10 @@ internal sealed class FastIntentRunner
                     // policy before launching it. Shell verbs/URIs (ms-settings:)
                     // map to null and are refused by CheckApp; known apps map
                     // to "<exe>" which is what WindowInfo.Process reports.
-                    var key = LaunchHandoff.ProcessKey(target) ?? LaunchHandoff.ProcessKey(target + ".exe") ?? target;
+                    // Unresolved targets (shell verbs / protocol URIs) map to
+                    // null and PolicyGuard.CheckApp fails closed; never pass
+                    // the raw supplied string as a process name.
+                    var key = LaunchHandoff.ProcessKey(target) ?? LaunchHandoff.ProcessKey(target + ".exe");
                     var appCheck = PolicyRefusal(key, isTextOrKeyInput: true);
                     if (appCheck != null)
                         return new ImperiumResponse { Ok = false, Code = "policy_blocked", Error = appCheck, ElapsedMs = Math.Round(sw.Elapsed.TotalMilliseconds, 2) };
@@ -291,8 +294,15 @@ internal sealed class FastIntentRunner
 
         if (existing != null)
         {
-            WindowManager.FocusWindow(existing.Hwnd);
+            // QC-A (Round 3): do not type URLs / hotkeys into a window that
+            // is not foreground. Foreground success is REQUIRED before any
+            // browser input; fail closed with zero input when focus did not
+            // take (another app holds foreground, foreground lock, ...).
+            bool fgOk = WindowManager.FocusWindow(existing.Hwnd)
+                && NativeMethods.GetForegroundWindow().ToInt64() == existing.Hwnd;
             _overlay.SetTargetWindow(existing.Bounds);
+            if (!fgOk)
+                return null;
             foreach (var u in urls)
             {
                 ct.ThrowIfCancellationRequested();
@@ -311,6 +321,8 @@ internal sealed class FastIntentRunner
         var win = WindowManager.LaunchAndFind(browser, args, 6000);
         if (win != null)
         {
+            // Launch already foregrounds a new window, but verify before any
+            // future input path relies on it.
             WindowManager.FocusWindow(win.Hwnd);
             _overlay.SetTargetWindow(win.Bounds);
         }

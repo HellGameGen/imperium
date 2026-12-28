@@ -51,7 +51,22 @@ internal static class Program
         };
 
         _window = new TestWindow();
-        var policyFileBefore = PolicyFileStamp();
+        // Round 3 (QC C): the harness never reads the user's live policy or
+        // telemetry bytes. Isolation is proven structurally on a FIXTURE file
+        // in a temp directory: the isolated guard must leave a fixture policy
+        // byte-identical across a full Loop run's policy churn, and the
+        // production guard must be the only thing that reports PersistsPolicyToDisk.
+        var fixtureDir = Path.Combine(Path.GetTempPath(), $"imperium-loop-isolation-{Environment.ProcessId}-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(fixtureDir);
+        var fixturePolicyPath = Path.Combine(fixtureDir, "policy.json");
+        var fixtureModelPath = Path.Combine(fixtureDir, "local-model.json");
+        var fixtureTelemetryPath = Path.Combine(fixtureDir, "telemetry.jsonl");
+        File.WriteAllText(fixturePolicyPath, "{\"require_confirmation\":true,\"fixture\":\"loop-isolation-sentinel\"}");
+        File.WriteAllText(fixtureModelPath, "{\"enabled\":false,\"fixture\":\"loop-isolation-sentinel\"}");
+        var fixturePolicyBefore = FixtureStamp(fixturePolicyPath);
+        var fixtureModelBefore = FixtureStamp(fixtureModelPath);
+        var livePolicyPath = ImperiumDefaults.PolicyFile;
+        bool policyPathIsLive = Path.GetFullPath(fixturePolicyPath).Equals(Path.GetFullPath(livePolicyPath), StringComparison.OrdinalIgnoreCase);
         try
         {
             RunKillSwitchTests();
@@ -69,24 +84,31 @@ internal static class Program
         finally
         {
             // In-memory seam only: an isolated PolicyGuard(persistPolicy:false)
-            // is used for the whole run, so policy.json was never written.
+            // is used for the whole run, so no policy file was ever written.
             try { _policy.SetPolicyInMemory(originalPolicy); } catch { }
             try { _policy.Resume(); } catch { }
             _window.Dispose();
             capture.Dispose();
             try { File.Delete(_dispatcher.TelemetryPathOverride!); } catch { }
             try { if (File.Exists(_dispatcher.TelemetryPathOverride + ".1")) File.Delete(_dispatcher.TelemetryPathOverride + ".1"); } catch { }
-            var policyFileAfter = PolicyFileStamp();
-            if (policyFileBefore == policyFileAfter)
+            var fixturePolicyAfter = FixtureStamp(fixturePolicyPath);
+            var fixtureModelAfter = FixtureStamp(fixtureModelPath);
+            bool fixturePolicyOk = fixturePolicyBefore == fixturePolicyAfter && fixturePolicyBefore != "error" && fixturePolicyBefore != "missing";
+            bool fixtureModelOk = fixtureModelBefore == fixtureModelAfter && fixtureModelBefore != "error" && fixtureModelBefore != "missing";
+            bool telemetryOutsideFixture = !string.Equals(Path.GetFullPath(_dispatcher.TelemetryPathOverride!), Path.GetFullPath(fixtureTelemetryPath), StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(Path.GetFullPath(_dispatcher.TelemetryPathOverride!), Path.GetFullPath(ImperiumDefaults.TelemetryFile), StringComparison.OrdinalIgnoreCase);
+            bool isolatedGuard = !_policy.PersistsPolicyToDisk;
+            if (fixturePolicyOk && fixtureModelOk && isolatedGuard && !policyPathIsLive && telemetryOutsideFixture)
             {
                 _passed++;
-                Console.WriteLine($"[PASS] policy isolation: live policy.json untouched by full Loop run :: stamp={policyFileAfter}");
+                Console.WriteLine($"[PASS] policy isolation: fixture policy/model untouched by full Loop run, isolated guard, telemetry redirected to temp :: policy={fixturePolicyAfter} model={fixtureModelAfter}");
             }
             else
             {
                 _failed++;
-                Console.WriteLine($"[FAIL] policy isolation: live policy.json CHANGED during Loop run :: before={policyFileBefore} after={policyFileAfter}");
+                Console.WriteLine($"[FAIL] policy isolation: fixture/invariant failure :: fixturePolicyOk={fixturePolicyOk} fixtureModelOk={fixtureModelOk} isolatedGuard={isolatedGuard} policyPathIsLive={policyPathIsLive} telemetryOutside={telemetryOutsideFixture} before={fixturePolicyBefore} after={fixturePolicyAfter}");
             }
+            try { Directory.Delete(fixtureDir, recursive: true); } catch { }
         }
 
         Console.WriteLine($"TESTS: {_passed} passed, {_failed} failed");
@@ -1715,18 +1737,35 @@ internal static class Program
         }
 
         // --- QC: PolicyGuard isolated constructor never reads the live policy
-        // file and never persists (even if UpdatePolicy/ApproveApp is called). ---
+        // file and never persists (even if UpdatePolicy/ApproveApp is called).
+        // Round 3: proven on FIXTURE files only (no live-file reads, no
+        // vacuous "two error stamps match" pass). ---
         {
-            var isolatedGuard = new PolicyGuard(new PolicyConfig { BlockedApps = new() { "sentinel-from-test" } }, persistPolicy: false);
-            bool constructedFromArgument = isolatedGuard.Policy.BlockedApps.SequenceEqual(new[] { "sentinel-from-test" })
-                && !isolatedGuard.Policy.BlockedApps.Contains("blocked-live-app-must-not-load");
-            var before = PolicyFileStamp();
-            isolatedGuard.UpdatePolicy(new PolicyConfig { RequireConfirmation = true, BlockedApps = new() { "update-in-memory-only" } });
-            isolatedGuard.ApproveApp("some-app");
-            var after = PolicyFileStamp();
-            Check(constructedFromArgument && before == after && isolatedGuard.Policy.RequireConfirmation,
-                "policy isolation: isolated PolicyGuard uses in-memory policy only and never persists to live policy.json",
-                $"fromArg={constructedFromArgument} unchanged={before == after} first={before}");
+            var fxDir = Path.Combine(Path.GetTempPath(), $"imperium-loop-guard-fixture-{Environment.ProcessId}-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(fxDir);
+            var fxPolicy = Path.Combine(fxDir, "policy.json");
+            var fxModel = Path.Combine(fxDir, "local-model.json");
+            File.WriteAllText(fxPolicy, "{\"blocked_apps\":[\"blocked-live-app-must-not-load\"],\"require_confirmation\":false}");
+            File.WriteAllText(fxModel, "{\"enabled\":false}");
+            try
+            {
+                var beforePolicy = FixtureStamp(fxPolicy);
+                var beforeModel = FixtureStamp(fxModel);
+                var isolatedGuard = new PolicyGuard(new PolicyConfig { BlockedApps = new() { "sentinel-from-test" } }, persistPolicy: false);
+                bool constructedFromArgument = isolatedGuard.Policy.BlockedApps.SequenceEqual(new[] { "sentinel-from-test" })
+                    && !isolatedGuard.Policy.BlockedApps.Contains("blocked-live-app-must-not-load")
+                    && !isolatedGuard.PersistsPolicyToDisk && !_policy.PersistsPolicyToDisk;
+                isolatedGuard.UpdatePolicy(new PolicyConfig { RequireConfirmation = true, BlockedApps = new() { "update-in-memory-only" } });
+                isolatedGuard.ApproveApp("some-app");
+                var afterPolicy = FixtureStamp(fxPolicy);
+                var afterModel = FixtureStamp(fxModel);
+                Check(constructedFromArgument && beforePolicy == afterPolicy && beforePolicy != "error" && beforePolicy != "missing"
+                      && beforeModel == afterModel && beforeModel != "error" && beforeModel != "missing"
+                      && isolatedGuard.Policy.RequireConfirmation && isolatedGuard.Policy.AllowedApps.Contains("some-app"),
+                    "policy isolation: isolated PolicyGuard uses in-memory policy only and leaves fixture policy/model byte-identical",
+                    $"fromArg={constructedFromArgument} policyBefore={beforePolicy} policyAfter={afterPolicy} modelBefore={beforeModel} modelAfter={afterModel}");
+            }
+            finally { try { Directory.Delete(fxDir, recursive: true); } catch { } }
         }
 
         // --- QC: max_batch_steps enforced by BOTH legacy and find-first
@@ -1781,13 +1820,128 @@ internal static class Program
                 _overlayForTestHide?.HideConfirmation();
             }
         }
+
+        // --- QC Round 3 (B panel-on): an OVERSIZED request must return
+        // batch_too_large with NO pending created and ZERO input, in both the
+        // legacy batch runner and the find-first daemon runner, even when
+        // require_confirmation=true would otherwise turn Confirm steps into a
+        // pending. Previously the gate ran before the cap, so a giant batch
+        // could create a pending confirmation for a request the cap forbids. ---
+        {
+            var savedPolicy = CloneTestPolicy(_policy.Policy);
+            var tightOn = CloneTestPolicy(savedPolicy);
+            tightOn.RequireConfirmation = true;
+            tightOn.MaxBatchSteps = 2;
+            _policy.SetPolicyInMemory(tightOn);
+            _dispatcher.PendingStore.CancelActive(DateTimeOffset.UtcNow, "test_cleanup");
+            _overlayForTestHide?.HideConfirmation();
+            using var pw = new TestWindow(760, 120);
+            long phwnd = pw.Hwnd;
+            var pbtn = pw.AddCounterButton("DeleteBtn");
+            var pbox = pw.AddTextBox("LimitBox");
+            pw.Invoke(() => pbox.Text = "untouched");
+            try
+            {
+                var legacyOver = Send(new ImperiumRequest
+                {
+                    Command = "batch", Hwnd = phwnd,
+                    Steps = new List<ImperiumRequest>
+                    {
+                        new() { Command = "click", Hwnd = phwnd, Name = "DeleteBtn", Role = "Button", Semantic = true },
+                        new() { Command = "click", Hwnd = phwnd, Name = "DeleteBtn", Role = "Button", Semantic = true },
+                        new() { Command = "click", Hwnd = phwnd, Name = "DeleteBtn", Role = "Button", Semantic = true }
+                    }
+                });
+                var activeAfterLegacy = _dispatcher.PendingStore.Active(DateTimeOffset.UtcNow);
+                Check(!legacyOver.Ok && legacyOver.Code == "batch_too_large" && string.IsNullOrEmpty(legacyOver.PendingId)
+                      && activeAfterLegacy == null && pbtn.Count == 0 && pw.ReadText(pbox) == "untouched",
+                    "batch panel-on: legacy oversized request -> batch_too_large, no pending, zero input",
+                    $"ok={legacyOver.Ok} code={legacyOver.Code} pending={(string.IsNullOrEmpty(legacyOver.PendingId) ? "none" : "yes")} active={(activeAfterLegacy == null ? "none" : activeAfterLegacy.Id)} clicks={pbtn.Count}");
+
+                var findFirstOver = Send(new ImperiumRequest
+                {
+                    Command = "batch", Hwnd = phwnd,
+                    Steps = new List<ImperiumRequest>
+                    {
+                        new() { Command = "find", Hwnd = phwnd, Role = "Button", Name = "DeleteBtn" },
+                        new() { Command = "click", Hwnd = phwnd, Name = "DeleteBtn", Role = "Button", Semantic = true },
+                        new() { Command = "click", Hwnd = phwnd, Name = "DeleteBtn", Role = "Button", Semantic = true }
+                    }
+                });
+                var activeAfterFindFirst = _dispatcher.PendingStore.Active(DateTimeOffset.UtcNow);
+                Check(!findFirstOver.Ok && findFirstOver.Code == "batch_too_large" && string.IsNullOrEmpty(findFirstOver.PendingId)
+                      && activeAfterFindFirst == null && pbtn.Count == 0 && (findFirstOver.StepResults?.Count ?? 0) == 0,
+                    "batch panel-on: find-first oversized request -> batch_too_large, no pending, zero steps, zero input",
+                    $"ok={findFirstOver.Ok} code={findFirstOver.Code} pending={(string.IsNullOrEmpty(findFirstOver.PendingId) ? "none" : "yes")} active={(activeAfterFindFirst == null ? "none" : activeAfterFindFirst.Id)} stepResults={findFirstOver.StepResults?.Count ?? 0} clicks={pbtn.Count}");
+
+                // Control: an in-limit batch under panel ON does create a pending
+                // and still delivers zero input (proves the cap check is the
+                // only thing refusing above, not a broken runner).
+                var inLimit = Send(new ImperiumRequest
+                {
+                    Command = "batch", Hwnd = phwnd,
+                    Steps = new List<ImperiumRequest>
+                    {
+                        new() { Command = "click", Hwnd = phwnd, Name = "DeleteBtn", Role = "Button", Semantic = true },
+                        new() { Command = "apps" }
+                    }
+                });
+                var activeAfterInLimit = _dispatcher.PendingStore.Active(DateTimeOffset.UtcNow);
+                Check(!inLimit.Ok && inLimit.Code == "confirmation_required" && activeAfterInLimit != null && pbtn.Count == 0,
+                    "batch panel-on control: in-limit Confirm batch creates a pending with zero input",
+                    $"ok={inLimit.Ok} code={inLimit.Code} active={(activeAfterInLimit == null ? "none" : activeAfterInLimit.Id)} clicks={pbtn.Count}");
+            }
+            finally
+            {
+                _policy.SetPolicyInMemory(savedPolicy);
+                _dispatcher.PendingStore.CancelActive(DateTimeOffset.UtcNow, "test_cleanup");
+                _overlayForTestHide?.HideConfirmation();
+            }
+        }
+
+        // --- QC Round 3 (B5): unknown / label-only approval identity must be
+        // rejected fail-closed, and a settled focus change after approval must
+        // cancel the write with zero typing. Pure checks of the same policy
+        // the dispatcher uses. ---
+        {
+            Check(!CommandDispatcher.IsValidFocusIdentity(null)
+                  && !CommandDispatcher.IsValidFocusIdentity("")
+                  && !CommandDispatcher.IsValidFocusIdentity("unknown")
+                  && !CommandDispatcher.IsValidFocusIdentity("none")
+                  && !CommandDispatcher.IsValidFocusIdentity("n/a|Delete filter||Edit")
+                  && !CommandDispatcher.IsValidFocusIdentity("Delete filter|Delete filter||Edit")
+                  && CommandDispatcher.IsValidFocusIdentity("rid=42,1,3|Delete filter|edit1|Edit")
+                  && FocusProofPolicy.ValidFocusSignature(null, "x", "y", "Edit") == null
+                  && FocusProofPolicy.ValidFocusSignature("n/a", "x", "y", "Edit") == null
+                  && FocusProofPolicy.ValidFocusSignature("none", "x", "y", "Edit") == null
+                  && FocusProofPolicy.ValidFocusSignature("42,1", "x", "y", "Edit")?.StartsWith("rid=42,1|", StringComparison.Ordinal) == true
+                  && !FocusProofPolicy.IsValidFocusIdentity(FocusProofPolicy.ValidFocusSignature("n/a", "x", "y", "Edit")),
+                "B5: approval focus identity requires a UIA runtime id; unknown/label-only signatures are invalid",
+                "");
+            Check(CommandDispatcher.FocusIdentityProvesTarget(runtimeIdsComparable: true, exactRuntimeIdMatch: true, provenComboBoxAncestor: false)
+                  && CommandDispatcher.FocusIdentityProvesTarget(true, false, true)
+                  && !CommandDispatcher.FocusIdentityProvesTarget(true, false, false)
+                  && !CommandDispatcher.FocusIdentityProvesTarget(false, false, true)
+                  && !CommandDispatcher.FocusIdentityProvesTarget(false, false, false),
+                "B5/QC-A: focus proof requires comparable runtime ids and exact id or proven ComboBox ancestor; labels/unknown never match",
+                "");
+
+            var tracker = new FocusProofPolicy.SettleTracker();
+            bool T(string? sig, long ms) => tracker.Observe(sig, ms);
+            bool delayedTransitionOk = !T("rid=a", 0) && !T("rid=a", 50) && T("rid=a", 95)
+                && T("rid=a", 120)
+                && !T("rid=b", 140) && !T("rid=b", 180) && T("rid=b", 235)
+                && !T(null, 250) && !T("rid=b", 300) && T("rid=b", 395);
+            Check(delayedTransitionOk,
+                "B7: focus-settle tracker settles only after the same runtime-id signature holds >=90 ms; change/unknown resets, delayed transition never inherits old settle",
+                "");
+        }
     }
 
-    private static string PolicyFileStamp()
+    private static string FixtureStamp(string path)
     {
         try
         {
-            var path = ImperiumDefaults.PolicyFile;
             if (!File.Exists(path)) return "missing";
             var bytes = File.ReadAllBytes(path);
             return $"{Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes))}|{File.GetLastWriteTimeUtc(path).Ticks}|{bytes.Length}";
