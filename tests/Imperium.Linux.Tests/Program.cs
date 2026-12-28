@@ -746,6 +746,23 @@ internal static class Program
             var e10 = U(new[] { "click", "--name=GoodBtn", "--role=Button", "--bogus=x" });
             Check(e10 != null && e10.Contains("--bogus"),
                 "LC-11 cli: unknown inline option --bogus=x is reported as unknown option", e10 ?? "(null)");
+
+            // The short help flag "-h" is an option too: it must not be
+            // swallowed as a value; it triggers help (cleanly) instead, and
+            // can still be passed literally inline.
+            var dashHReq = LinuxCli.Parse(new[] { "click", "--name", "-h" }, out var dashHErr, out var dashHHelp);
+            Check(dashHHelp && string.IsNullOrEmpty(dashHReq.Name) && string.IsNullOrEmpty(dashHReq.Command),
+                "LC-11 cli: 'click --name -h' shows help instead of silently setting Name='-h'",
+                $"err={dashHErr} help={dashHHelp} name={dashHReq.Name} cmd={dashHReq.Command}");
+            var inlineDashH = LinuxCli.Parse(new[] { "click", "--name=-h" }, out var inErr4, out _);
+            Check(inErr4 == null && inlineDashH.Command == "click" && inlineDashH.Name == "-h",
+                "LC-11 cli: --name=-h passes the literal '-h' via inline form",
+                $"err={inErr4} name={inlineDashH.Name}");
+            // Ordinary words like "help" remain valid element names/targets.
+            var helpNameReq = LinuxCli.Parse(new[] { "click", "--name", "help" }, out var helpNameErr, out var helpNameFlag);
+            Check(helpNameErr == null && !helpNameFlag && helpNameReq.Name == "help",
+                "LC-11 cli: 'click --name help' targets an element named help (not the help flag)",
+                $"err={helpNameErr} flag={helpNameFlag} name={helpNameReq.Name}");
         }
 
         // ---------- Linux Coder regressions: signed 16-bit D-Bus 'n' decode ----------

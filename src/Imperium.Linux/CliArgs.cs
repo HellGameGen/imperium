@@ -8,9 +8,9 @@ namespace Imperium.Linux;
 ///   * unknown options, missing option values and non-positive --max-nodes
 ///     are usage errors (never silently dropped);
 ///   * an option that expects a value never consumes the FOLLOWING option
-///     (a token starting with "--"): `click --name --role` is a missing value
-///     for --name, not name="--role". Use the inline form `--text=--foo` when
-///     a literal value must start with '-';
+///     (a token starting with "--" or the short flag "-h"): `click --name
+///     --role` is a missing value for --name, not name="--role". Use the
+///     inline form `--text=--foo` when a literal value must start with '-';
 ///   * an option the chosen command does not consume (e.g. --app on click,
 ///     --text on snapshot) is a usage error, never silently ignored;
 ///   * registered-but-unimplemented commands pass through to the dispatcher
@@ -69,7 +69,7 @@ internal static class LinuxCli
                 }
                 if (i + 1 >= args.Length) { localError ??= $"Argumen '{a}' butuh nilai."; return null; }
                 string next = args[i + 1];
-                if (next.StartsWith("--", StringComparison.Ordinal))
+                if (next.StartsWith("--", StringComparison.Ordinal) || next == "-h")
                 {
                     localError ??= $"Argumen '{a}' butuh nilai (opsi '{next}' tidak dipakai sebagai nilai; pakai {a}=VALUE untuk nilai yang diawali '-').";
                     return null;
