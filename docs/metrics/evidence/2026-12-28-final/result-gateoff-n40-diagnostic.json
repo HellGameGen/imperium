@@ -1,0 +1,149 @@
+﻿{
+    "label":  "final",
+    "gate":  "off",
+    "repo":  "%TEMP%\\opencode\\imperium-final-wincoder-55e6d9e",
+    "started_utc":  "2026-12-28T06:30:20.2016977+00:00",
+    "daemon_pid":  8776,
+    "daemon_port":  47921,
+    "demo_pid":  20540,
+    "demo_hwnd":  12126738,
+    "daemon_exe_sha256":  "97B0489B62EE948B60FC334D7FA1C83BF7F608DF63461CB81D49CC612259EC30",
+    "daemon_managed_dll_sha256":  "6148A06CB3442A474B7CEBC9CC3D72B183A2B6216CEB9032B542753D92C83B6E",
+    "cli_exe_sha256":  "7AD9321255916C0967E01A8A782FA5E837F7EC7E58B7F4808CD1EA77CE4D3211",
+    "cli_managed_dll_sha256":  "5C07F4BBFC4BDDA3B4737FC1706D2491631D4669C8419C074AFA7262DBA3A03A",
+    "warmup_cycles":  3,
+    "latency_samples":  40,
+    "workload_window_utc_ms":  {
+                                   "start":  1798439434064,
+                                   "end":  1798439449743,
+                                   "duration_ms":  15679
+                               },
+    "latency_ms":  {
+                       "snapshot_wall":  {
+                                             "n":  40,
+                                             "min":  151.53,
+                                             "median":  155.45,
+                                             "p95":  173.66,
+                                             "max":  174.98,
+                                             "mean":  159.32,
+                                             "p95_method":  "nearest-rank (ceil(0.95*n))"
+                                         },
+                       "snapshot_daemon":  {
+                                               "n":  40,
+                                               "min":  11.13,
+                                               "median":  11.79,
+                                               "p95":  12.4,
+                                               "max":  12.7,
+                                               "mean":  11.83,
+                                               "p95_method":  "nearest-rank (ceil(0.95*n))"
+                                           },
+                       "click_wall":  {
+                                          "n":  40,
+                                          "min":  140.74,
+                                          "median":  144.18,
+                                          "p95":  157.42,
+                                          "max":  167.95,
+                                          "mean":  145.88,
+                                          "p95_method":  "nearest-rank (ceil(0.95*n))"
+                                      },
+                       "click_daemon":  {
+                                            "n":  40,
+                                            "min":  1.98,
+                                            "median":  2.3,
+                                            "p95":  2.66,
+                                            "max":  4.04,
+                                            "mean":  2.4,
+                                            "p95_method":  "nearest-rank (ceil(0.95*n))"
+                                        },
+                       "click_http":  {
+                                          "n":  40,
+                                          "min":  61,
+                                          "median":  64,
+                                          "p95":  67,
+                                          "max":  72,
+                                          "mean":  64.2,
+                                          "p95_method":  "nearest-rank (ceil(0.95*n))"
+                                      },
+                       "pending_status_wall":  null,
+                       "pending_status_daemon":  null,
+                       "cancel_pending_wall":  null,
+                       "cancel_pending_daemon":  null
+                   },
+    "memory":  {
+                   "units":  "MiB = bytes / 1048576",
+                   "startup_ws_mib":  82.15,
+                   "idle":  {
+                                "sampler":  "Get-Process WorkingSet64, external sampler",
+                                "samples":  100,
+                                "interval_ms":  100,
+                                "ws_mib":  {
+                                               "n":  100,
+                                               "min":  82.15,
+                                               "median":  82.2,
+                                               "p95":  82.26,
+                                               "max":  82.26,
+                                               "mean":  82.22,
+                                               "p95_method":  "nearest-rank (ceil(0.95*n))"
+                                           },
+                                "os_peak_ws_mib":  82.27
+                            },
+                   "workload":  {
+                                    "sampler":  "sample-memory.ps1 external process, 50 ms target interval",
+                                    "samples":  246,
+                                    "interval_ms_target":  50,
+                                    "ws_mib":  {
+                                                   "n":  246,
+                                                   "min":  82.2,
+                                                   "median":  95.06,
+                                                   "p95":  104.47,
+                                                   "max":  104.88,
+                                                   "mean":  95.11,
+                                                   "p95_method":  "nearest-rank (ceil(0.95*n))"
+                                               },
+                                    "private_mib":  {
+                                                        "n":  246,
+                                                        "min":  25.03,
+                                                        "median":  34.6,
+                                                        "p95":  43.04,
+                                                        "max":  43.41,
+                                                        "mean":  35.11,
+                                                        "p95_method":  "nearest-rank (ceil(0.95*n))"
+                                                    },
+                                    "os_peak_ws_mib":  105.8
+                                },
+                   "final_ws_mib":  105.75,
+                   "final_os_peak_ws_mib":  105.8,
+                   "daemon_reported_ws_mb":  105.7,
+                   "daemon_reported_ws_bytes":  110825472,
+                   "daemon_memory_over_limit":  true,
+                   "daemon_memory_warning":  "WARNING: Imperium daemon working set 105.7 MB exceeds the 100 MB budget",
+                   "daemon_reported_peak_ws_bytes":  110825472,
+                   "daemon_reported_peak_ws_mb":  105.7,
+                   "daemon_reported_peak_ws_bytes_second_status":  110931968,
+                   "daemon_peak_memory_over_limit":  true,
+                   "daemon_peak_memory_warning":  "WARNING: Imperium daemon working set 105.7 MB exceeds the 100 MB budget",
+                   "os_peak_ws_bytes_at_status_check":  110940160,
+                   "os_peak_over_limit_at_status_check":  true,
+                   "peak_delta_bytes_os_minus_reported":  114688,
+                   "peak_report_matches_os":  true,
+                   "peak_over_flag_matches_os":  true,
+                   "status_cli_lines":  [
+                                            "daemon working set: 105.7 MB (limit 100 MB)",
+                                            "WARNING: Imperium daemon working set 105.7 MB exceeds the 100 MB budget",
+                                            "daemon peak working set: 105.7 MB (limit 100 MB)",
+                                            "PEAK: WARNING: Imperium daemon working set 105.7 MB exceeds the 100 MB budget"
+                                        ],
+                   "status_cli_peak_line_present":  true,
+                   "status_cli_peak_warning_matches_os":  true,
+                   "island_log_entries":  50
+               },
+    "checks":  {
+                   "warmup_final_counter":  3,
+                   "final_counter":  43,
+                   "expected_final_counter":  43,
+                   "gate_on_requests_required_pending":  false,
+                   "gate_on_requests_physically_approved":  false,
+                   "gate_on_pending_was_cancelled_by_owner":  false,
+                   "human_approval_time_measured":  false
+               }
+}

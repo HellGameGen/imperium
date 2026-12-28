@@ -1,0 +1,28 @@
+﻿Imperium final test summaries (Windows branch 55e6d9e, snapshot from git archive HEAD)
+Each suite run from snapshot root with dotnet run -c Release --project <test csproj>.
+
+=== final-risk exit=0 elapsed_s=1.57 command=dotnet run -c Release --project tests/Imperium.Risk.Tests/Imperium.Risk.Tests.csproj ===
+TESTS: 747 passed, 0 failed
+
+=== final-linux exit=0 elapsed_s=1.44 command=dotnet run -c Release --project tests/Imperium.Linux.Tests/Imperium.Linux.Tests.csproj ===
+TESTS: 69 passed, 0 failed
+
+=== final-uia exit=0 elapsed_s=14.08 command=dotnet run -c Release --project tests/Imperium.Uia.Tests/Imperium.Uia.Tests.csproj ===
+Test window hwnd=461416 title='ImperiumUiaTestWindow'
+BENCH walker:  nodes=96 median=195,60 ms max=230,09 ms (runs=15)
+BENCH subtree: nodes=96 median=240,06 ms max=273,57 ms (runs=15)
+BENCH speedup (median): 0,81x
+ALL TESTS PASSED (38 checks)
+
+=== final-loop exit=0 elapsed_s=25.13 command=dotnet run -c Release --project tests/Imperium.Loop.Tests/Imperium.Loop.Tests.csproj ===
+TESTS: 122 passed, 0 failed
+
+=== final-gateattack exit=0 elapsed_s=18.26 command=dotnet run -c Release --project tests/Imperium.GateAttack.Tests/Imperium.GateAttack.Tests.csproj ===
+GATEATTACK: 25 held, 0 bypass findings
+ISOLATION: policy_unchanged=True (637D8F0E2942838B6CF106957E6B0D6C255C12249CA625429C7C59B0F53AEFCE|639340306031546509) model_unchanged=True
+
+AppData isolation stamps (external before/after checks; all unchanged for every suite):
+policy.json 637D8F0E2942838B6CF106957E6B0D6C255C12249CA625429C7C59B0F53AEFCE|2026-12-28T04:56:43.1546509Z|354
+local-model.json 1B55293429C478D2FCABFF93C6D84FD8A64D6D2FE00045A58CA8A4080229061F|2026-12-28T05:49:30.8547364Z|207
+telemetry.jsonl 650421D118CF48BA1831226E8EC1F0D719A75D9340168755CB9EA5904F905DDC|2026-12-28T05:49:30.8451416Z|831683
+session.json E0ECCBF14DB8C1353B6AE50C8C600350C20EBB9309B422496F3045852D1870C2|2026-12-25T10:06:21.9114567Z|247

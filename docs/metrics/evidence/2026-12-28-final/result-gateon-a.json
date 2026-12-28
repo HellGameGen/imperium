@@ -1,0 +1,181 @@
+﻿{
+    "label":  "final",
+    "gate":  "on",
+    "repo":  "%TEMP%\\opencode\\imperium-final-wincoder-55e6d9e",
+    "started_utc":  "2026-12-28T06:28:51.7522555+00:00",
+    "daemon_pid":  26424,
+    "daemon_port":  47921,
+    "demo_pid":  2968,
+    "demo_hwnd":  5572978,
+    "daemon_exe_sha256":  "97B0489B62EE948B60FC334D7FA1C83BF7F608DF63461CB81D49CC612259EC30",
+    "daemon_managed_dll_sha256":  "6148A06CB3442A474B7CEBC9CC3D72B183A2B6216CEB9032B542753D92C83B6E",
+    "cli_exe_sha256":  "7AD9321255916C0967E01A8A782FA5E837F7EC7E58B7F4808CD1EA77CE4D3211",
+    "cli_managed_dll_sha256":  "5C07F4BBFC4BDDA3B4737FC1706D2491631D4669C8419C074AFA7262DBA3A03A",
+    "warmup_cycles":  3,
+    "latency_samples":  20,
+    "workload_window_utc_ms":  {
+                                   "start":  1798439346615,
+                                   "end":  1798439359660,
+                                   "duration_ms":  13045
+                               },
+    "latency_ms":  {
+                       "snapshot_wall":  {
+                                             "n":  20,
+                                             "min":  151.5,
+                                             "median":  156.46,
+                                             "p95":  176.84,
+                                             "max":  183.71,
+                                             "mean":  160.86,
+                                             "p95_method":  "nearest-rank (ceil(0.95*n))"
+                                         },
+                       "snapshot_daemon":  {
+                                               "n":  20,
+                                               "min":  11.04,
+                                               "median":  11.76,
+                                               "p95":  15.44,
+                                               "max":  18.96,
+                                               "mean":  12.44,
+                                               "p95_method":  "nearest-rank (ceil(0.95*n))"
+                                           },
+                       "click_wall":  {
+                                          "n":  20,
+                                          "min":  139.06,
+                                          "median":  145.62,
+                                          "p95":  162.49,
+                                          "max":  166.23,
+                                          "mean":  147.49,
+                                          "p95_method":  "nearest-rank (ceil(0.95*n))"
+                                      },
+                       "click_daemon":  {
+                                            "n":  20,
+                                            "min":  0.64,
+                                            "median":  0.72,
+                                            "p95":  0.9,
+                                            "max":  1.09,
+                                            "mean":  0.74,
+                                            "p95_method":  "nearest-rank (ceil(0.95*n))"
+                                        },
+                       "click_http":  {
+                                          "n":  20,
+                                          "min":  60,
+                                          "median":  62.5,
+                                          "p95":  67,
+                                          "max":  67,
+                                          "mean":  63.2,
+                                          "p95_method":  "nearest-rank (ceil(0.95*n))"
+                                      },
+                       "pending_status_wall":  {
+                                                   "n":  20,
+                                                   "min":  136.17,
+                                                   "median":  146.9,
+                                                   "p95":  185.53,
+                                                   "max":  187.28,
+                                                   "mean":  153.21,
+                                                   "p95_method":  "nearest-rank (ceil(0.95*n))"
+                                               },
+                       "pending_status_daemon":  {
+                                                     "n":  20,
+                                                     "min":  0.01,
+                                                     "median":  0.02,
+                                                     "p95":  0.06,
+                                                     "max":  0.06,
+                                                     "mean":  0.02,
+                                                     "p95_method":  "nearest-rank (ceil(0.95*n))"
+                                                 },
+                       "cancel_pending_wall":  {
+                                                   "n":  20,
+                                                   "min":  136.38,
+                                                   "median":  144.49,
+                                                   "p95":  168.09,
+                                                   "max":  179.86,
+                                                   "mean":  148.24,
+                                                   "p95_method":  "nearest-rank (ceil(0.95*n))"
+                                               },
+                       "cancel_pending_daemon":  {
+                                                     "n":  20,
+                                                     "min":  0.02,
+                                                     "median":  0.04,
+                                                     "p95":  0.05,
+                                                     "max":  0.22,
+                                                     "mean":  0.04,
+                                                     "p95_method":  "nearest-rank (ceil(0.95*n))"
+                                                 }
+                   },
+    "memory":  {
+                   "units":  "MiB = bytes / 1048576",
+                   "startup_ws_mib":  84.78,
+                   "idle":  {
+                                "sampler":  "Get-Process WorkingSet64, external sampler",
+                                "samples":  100,
+                                "interval_ms":  100,
+                                "ws_mib":  {
+                                               "n":  100,
+                                               "min":  84.78,
+                                               "median":  84.78,
+                                               "p95":  84.83,
+                                               "max":  84.83,
+                                               "mean":  84.8,
+                                               "p95_method":  "nearest-rank (ceil(0.95*n))"
+                                           },
+                                "os_peak_ws_mib":  85.11
+                            },
+                   "workload":  {
+                                    "sampler":  "sample-memory.ps1 external process, 50 ms target interval",
+                                    "samples":  204,
+                                    "interval_ms_target":  50,
+                                    "ws_mib":  {
+                                                   "n":  204,
+                                                   "min":  84.78,
+                                                   "median":  96.08,
+                                                   "p95":  101.31,
+                                                   "max":  101.58,
+                                                   "mean":  94.51,
+                                                   "p95_method":  "nearest-rank (ceil(0.95*n))"
+                                               },
+                                    "private_mib":  {
+                                                        "n":  204,
+                                                        "min":  25.65,
+                                                        "median":  34.39,
+                                                        "p95":  39,
+                                                        "max":  39.26,
+                                                        "mean":  33.12,
+                                                        "p95_method":  "nearest-rank (ceil(0.95*n))"
+                                                    },
+                                    "os_peak_ws_mib":  102.66
+                                },
+                   "final_ws_mib":  102.46,
+                   "final_os_peak_ws_mib":  102.66,
+                   "daemon_reported_ws_mb":  102.4,
+                   "daemon_reported_ws_bytes":  107376640,
+                   "daemon_memory_over_limit":  true,
+                   "daemon_memory_warning":  "WARNING: Imperium daemon working set 102.4 MB exceeds the 100 MB budget",
+                   "daemon_reported_peak_ws_bytes":  107642880,
+                   "daemon_reported_peak_ws_mb":  102.7,
+                   "daemon_reported_peak_ws_bytes_second_status":  107642880,
+                   "daemon_peak_memory_over_limit":  true,
+                   "daemon_peak_memory_warning":  "WARNING: Imperium daemon working set 102.7 MB exceeds the 100 MB budget",
+                   "os_peak_ws_bytes_at_status_check":  107642880,
+                   "os_peak_over_limit_at_status_check":  true,
+                   "peak_delta_bytes_os_minus_reported":  0,
+                   "peak_report_matches_os":  true,
+                   "peak_over_flag_matches_os":  true,
+                   "status_cli_lines":  [
+                                            "daemon working set: 102.4 MB (limit 100 MB)",
+                                            "WARNING: Imperium daemon working set 102.4 MB exceeds the 100 MB budget",
+                                            "daemon peak working set: 102.7 MB (limit 100 MB)",
+                                            "PEAK: WARNING: Imperium daemon working set 102.7 MB exceeds the 100 MB budget"
+                                        ],
+                   "status_cli_peak_line_present":  true,
+                   "status_cli_peak_warning_matches_os":  true,
+                   "island_log_entries":  50
+               },
+    "checks":  {
+                   "warmup_final_counter":  0,
+                   "final_counter":  0,
+                   "expected_final_counter":  0,
+                   "gate_on_requests_required_pending":  true,
+                   "gate_on_requests_physically_approved":  false,
+                   "gate_on_pending_was_cancelled_by_owner":  true,
+                   "human_approval_time_measured":  false
+               }
+}
