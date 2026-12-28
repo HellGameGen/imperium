@@ -7,6 +7,10 @@ namespace Imperium.Linux;
 /// suite can assert parse behavior directly. Rules:
 ///   * unknown options, missing option values and non-positive --max-nodes
 ///     are usage errors (never silently dropped);
+///   * an option that expects a value never consumes the FOLLOWING option
+///     (a token starting with "--"): `click --name --role` is a missing value
+///     for --name, not name="--role". Use the inline form `--text=--foo` when
+///     a literal value must start with '-';
 ///   * an option the chosen command does not consume (e.g. --app on click,
 ///     --text on snapshot) is a usage error, never silently ignored;
 ///   * registered-but-unimplemented commands pass through to the dispatcher
@@ -39,22 +43,50 @@ internal static class LinuxCli
 
         for (int i = 1; i < args.Length; i++)
         {
-            string a = args[i];
-            string? Next()
+            string raw = args[i];
+            string a = raw;
+            string? inlineValue = null;
+            if (raw.StartsWith("--", StringComparison.Ordinal))
             {
+                int eq = raw.IndexOf('=');
+                if (eq > 0)
+                {
+                    a = raw[..eq];
+                    inlineValue = raw[(eq + 1)..];
+                }
+            }
+
+            // Resolves the value for option `a`: an inline `--opt=value` value
+            // is used literally; otherwise the next token is consumed ONLY if
+            // it is not itself an option. Missing values are usage errors and
+            // never swallow the following option (or a later valid option).
+            string? Value()
+            {
+                if (inlineValue != null)
+                {
+                    if (inlineValue.Length == 0) { localError ??= $"Argumen '{a}' butuh nilai."; return null; }
+                    return inlineValue;
+                }
                 if (i + 1 >= args.Length) { localError ??= $"Argumen '{a}' butuh nilai."; return null; }
-                return args[++i];
+                string next = args[i + 1];
+                if (next.StartsWith("--", StringComparison.Ordinal))
+                {
+                    localError ??= $"Argumen '{a}' butuh nilai (opsi '{next}' tidak dipakai sebagai nilai; pakai {a}=VALUE untuk nilai yang diawali '-').";
+                    return null;
+                }
+                i++;
+                return next;
             }
 
             switch (a)
             {
-                case "--name": seen.Add(a); name = Next(); break;
-                case "--role": seen.Add(a); role = Next(); break;
-                case "--text": seen.Add(a); text = Next(); break;
-                case "--app": seen.Add(a); app = Next(); break;
+                case "--name": seen.Add(a); name = Value(); break;
+                case "--role": seen.Add(a); role = Value(); break;
+                case "--text": seen.Add(a); text = Value(); break;
+                case "--app": seen.Add(a); app = Value(); break;
                 case "--max-nodes":
                     seen.Add(a);
-                    var v = Next();
+                    var v = Value();
                     if (v != null)
                     {
                         if (int.TryParse(v, out var n) && n >= 1) maxNodes = n;
@@ -65,7 +97,7 @@ internal static class LinuxCli
                     helpRequested = true;
                     return req;
                 default:
-                    localError ??= $"Argumen tidak dikenal: '{a}'.";
+                    localError ??= $"Argumen tidak dikenal: '{raw}'.";
                     break;
             }
         }

@@ -195,6 +195,16 @@ internal sealed class DbusConnection : IDisposable
         return msg.ToArray();
     }
 
+    /// <summary>Encodes a D-Bus body from typed values with spec alignment
+    /// (same BodyWriter the method-call body path uses). Test seam for
+    /// verifying encode alignment/sign against hand-built wire fixtures.</summary>
+    internal static byte[] EncodeBody(params DbusValue[] values)
+    {
+        var body = new BodyWriter();
+        foreach (var v in values) body.WriteValue(v);
+        return body.ToArray();
+    }
+
     /// <summary>Decodes a D-Bus message body from an explicit signature
     /// (the same parser <see cref="Call"/> uses on reply bodies). Exposed so
     /// the fixture suite can test body decoding without a socket.</summary>
@@ -566,6 +576,8 @@ internal sealed class DbusConnection : IDisposable
         public static DbusValue FromObjectPath(string p) => new() { Signature = "o", Value = p };
         public static DbusValue FromUInt32(uint v) => new() { Signature = "u", Value = v };
         public static DbusValue FromInt32(int v) => new() { Signature = "i", Value = v };
+        public static DbusValue FromInt16(short v) => new() { Signature = "n", Value = v };
+        public static DbusValue FromUInt16(ushort v) => new() { Signature = "q", Value = v };
         public static DbusValue FromSignature(string sig) => new() { Signature = "g", Value = sig };
         public static DbusValue FromRaw(string sig, byte[] raw) => new() { Signature = sig, Raw = raw };
 
@@ -575,6 +587,11 @@ internal sealed class DbusConnection : IDisposable
         public string? AsString() => Unwrapped.Value as string;
         public uint AsUInt32() => Unwrapped.Value is uint u ? u : 0;
         public int AsInt32() => Unwrapped.Value is int i ? i : 0;
+        public short AsInt16() => Unwrapped.Value is short n ? n : (short)0;
+        public ushort AsUInt16() => Unwrapped.Value is ushort q ? q : (ushort)0;
+        /// <summary>Tri-state boolean for AT-SPI methods that declare `b`:
+        /// true/false from the wire, null when the reply was empty or not a boolean.</summary>
+        public bool? AsBool() => Unwrapped.Value is bool b ? b : null;
         public IReadOnlyList<DbusValue>? AsArray() => Unwrapped.Value as IReadOnlyList<DbusValue>;
         // Structs are represented as nested DbusValue lists under Signature "(...)".
         public IReadOnlyList<DbusValue>? AsStruct() => Unwrapped.Value as IReadOnlyList<DbusValue>;
@@ -617,6 +634,14 @@ internal sealed class DbusConnection : IDisposable
             Align(2);
             if (_pos + 2 > _data.Length) throw new InvalidDataException("D-Bus body underrun (u16).");
             var v = BinaryPrimitives.ReadUInt16LittleEndian(_data.AsSpan(_pos, 2));
+            _pos += 2; return v;
+        }
+
+        public short ReadInt16()
+        {
+            Align(2);
+            if (_pos + 2 > _data.Length) throw new InvalidDataException("D-Bus body underrun (i16).");
+            var v = BinaryPrimitives.ReadInt16LittleEndian(_data.AsSpan(_pos, 2));
             _pos += 2; return v;
         }
 
@@ -752,7 +777,11 @@ internal sealed class DbusConnection : IDisposable
             {
                 "y" => new DbusValue { Signature = "y", Value = ReadByte() },
                 "b" => new DbusValue { Signature = "b", Value = ReadUInt32() != 0 },
-                "n" => new DbusValue { Signature = "n", Value = (short)ReadInt32() },
+                // D-Bus INT16 ('n') is a signed two's-complement 16-bit
+                // integer, 2-byte aligned, 2 bytes on the wire. The old code
+                // used ReadInt32 (4-byte aligned, 4 bytes read, truncated to
+                // short), which misdecoded and desynced every following value.
+                "n" => new DbusValue { Signature = "n", Value = ReadInt16() },
                 "q" => new DbusValue { Signature = "q", Value = ReadUInt16() },
                 "i" => new DbusValue { Signature = "i", Value = ReadInt32() },
                 "u" => new DbusValue { Signature = "u", Value = ReadUInt32() },
@@ -796,6 +825,22 @@ internal sealed class DbusConnection : IDisposable
         }
 
         public void WriteByte(byte b) => _buf.Add(b);
+
+        public void WriteUInt16(ushort v)
+        {
+            Align(2);
+            Span<byte> tmp = stackalloc byte[2];
+            BinaryPrimitives.WriteUInt16LittleEndian(tmp, v);
+            _buf.AddRange(tmp.ToArray());
+        }
+
+        public void WriteInt16(short v)
+        {
+            Align(2);
+            Span<byte> tmp = stackalloc byte[2];
+            BinaryPrimitives.WriteInt16LittleEndian(tmp, v);
+            _buf.AddRange(tmp.ToArray());
+        }
 
         public void WriteUInt32(uint v)
         {
@@ -848,6 +893,12 @@ internal sealed class DbusConnection : IDisposable
                     break;
                 case "i":
                     WriteInt32(value.AsInt32());
+                    break;
+                case "n":
+                    WriteInt16(value.AsInt16());
+                    break;
+                case "q":
+                    WriteUInt16(value.AsUInt16());
                     break;
                 case "g":
                     WriteSignature(value.AsString() ?? string.Empty);

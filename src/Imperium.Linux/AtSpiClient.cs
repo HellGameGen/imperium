@@ -358,28 +358,34 @@ internal sealed class AtSpiClient : IDisposable
         return list;
     }
 
-    /// <summary>AT-SPI Action.DoAction(index) on an element (semantic click).</summary>
+    /// <summary>AT-SPI Action.DoAction(index) on an element (semantic click).
+    /// The spec reply is `b` (true = the action was performed). Only an
+    /// explicit true counts as success; false, an empty reply (missing
+    /// out-arg), or a non-boolean body all fail closed to false so the
+    /// dispatcher reports action_unavailable instead of claiming a click
+    /// that may never have happened.</summary>
     public bool DoAction(string bus, string path, int index)
     {
         var result = _transport.Invoke(bus, path, "org.a11y.atspi.Action", "DoAction",
             args: new[] { DbusConnection.DbusValue.FromInt32(index) }, signature: "i", timeout: _timeout);
-        // DoAction returns boolean; an empty reply is treated as success
-        // (some toolkits return nothing on success).
-        return result.Length == 0 || (result[0].Value is bool b && b);
+        return result.Length > 0 && result[0].AsBool() == true;
     }
 
     /// <summary>EditableText.SetTextContents(text) — replaces the element's text.
-    /// AT-SPI declares a boolean reply; false means the toolkit refused the
-    /// edit and MUST NOT be reported as success. An empty reply is treated
-    /// as legacy success, matching <see cref="DoAction"/>.</summary>
-    public bool SetTextContents(string bus, string path, string text)
+    /// AT-SPI declares `b SetTextContents(s text)`. true = text written,
+    /// false = toolkit refused the edit, and an EMPTY reply (missing out-arg)
+    /// proves nothing — it is NOT success and returns null (fail-closed), so
+    /// the dispatcher reports action_failed instead of claiming a write that
+    /// may never have happened. Nothing is echoed from the typed text.</summary>
+    public bool? SetTextContents(string bus, string path, string text)
     {
         var result = _transport.Invoke(bus, path, "org.a11y.atspi.EditableText", "SetTextContents",
             args: new[]
             {
                 DbusConnection.DbusValue.FromString(text)
             }, signature: "s", timeout: _timeout);
-        return result.Length == 0 || (result[0].Value is bool b && b);
+        if (result.Length == 0) return null;
+        return result[0].AsBool();
     }
 
     private string? CallString(string bus, string path, string iface, string member, params DbusConnection.DbusValue[] args)

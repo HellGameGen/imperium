@@ -406,10 +406,11 @@ internal sealed class LinuxDispatcher
                 if (!target.HasEditableTextInterface)
                     return Error("action_unavailable",
                         $"Elemen '{target.Name}' tidak mengekspos EditableText; set_value tidak tersedia untuknya.");
-                bool setOk = Client().SetTextContents(target.BusName, target.ObjectPath, req.Text);
-                if (!setOk)
-                    return Error("action_failed",
-                        $"Elemen '{target.Name}' menolak teks: EditableText.SetTextContents mengembalikan false; teks tidak ditulis.");
+                bool? setOk = Client().SetTextContents(target.BusName, target.ObjectPath, req.Text);
+                if (setOk != true)
+                    return Error("action_failed", setOk == null
+                        ? $"Elemen '{target.Name}' tidak mengonfirmasi teks: EditableText.SetTextContents tidak mengembalikan balasan boolean (balasan kosong/tidak valid); teks tidak ditulis."
+                        : $"Elemen '{target.Name}' menolak teks: EditableText.SetTextContents mengembalikan false; teks tidak ditulis.");
                 return new ImperiumResponse
                 {
                     Ok = true,

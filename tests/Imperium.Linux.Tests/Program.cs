@@ -593,7 +593,31 @@ internal static class Program
                   && (setFalse.Error ?? string.Empty).IndexOf("s3cr3t-hello", StringComparison.Ordinal) < 0,
                 "LC-2 linux: SetTextContents returning false is reported as action_failed, never Ok (text not echoed)",
                 $"ok={setFalse.Ok} code={setFalse.Code} err={setFalse.Error}");
+
+            // Empty reply (missing boolean out-arg) is NOT a text-write success.
+            desk.SetTextResult = null;
+            var setEmpty = clean.Dispatch(new ImperiumRequest { Command = "set_value", Name = "Search", Text = "s3cr3t-empty" });
+            Check(!setEmpty.Ok && setEmpty.Code == "action_failed"
+                  && (setEmpty.Error ?? string.Empty).IndexOf("s3cr3t-empty", StringComparison.Ordinal) < 0,
+                "LC-2 linux: SetTextContents empty reply (missing boolean) is action_failed, never Ok (text not echoed)",
+                $"ok={setEmpty.Ok} code={setEmpty.Code} err={setEmpty.Error}");
+            bool? directEmpty = AtSpiClient.FromTransport(desk.Fake)
+                .SetTextContents(FakeDesktop.AppBus, FakeDesktop.EntryPath, "x");
+            Check(directEmpty == null,
+                "LC-2 linux: AtSpiClient.SetTextContents empty reply surfaces as null (missing reply), not success",
+                $"reply={(directEmpty?.ToString() ?? "null")}");
             desk.SetTextResult = true;
+
+            // Nearby equivalent: DoAction with an empty reply used to count as
+            // a successful click too; it must fail closed (action_unavailable).
+            desk.DoActionResult = null;
+            int doBeforeEmpty = desk.DoActionCount;
+            var clickEmpty = clean.Dispatch(new ImperiumRequest { Command = "click", Name = "GoodBtn", Role = "Button", Semantic = true });
+            Check(!clickEmpty.Ok && clickEmpty.Code == "action_unavailable"
+                  && desk.DoActionCount > doBeforeEmpty,
+                "LC-2 linux: DoAction empty reply (missing boolean) is action_unavailable, never Ok",
+                $"ok={clickEmpty.Ok} code={clickEmpty.Code} err={clickEmpty.Error} doActions={desk.DoActionCount - doBeforeEmpty}");
+            desk.DoActionResult = true;
         }
 
         // Malformed D-Bus data from the transport must surface as an honest
@@ -665,6 +689,158 @@ internal static class Program
             var emptyReq = LinuxCli.Parse(Array.Empty<string>(), out var emptyErr, out _);
             Check(emptyErr != null && emptyReq.Command == string.Empty,
                 "LC-5 cli: empty command line is a usage error", emptyErr ?? "(null)");
+        }
+
+        // ---------- Linux Coder regressions: CLI option values are not swallowed ----------
+        {
+            string? U(string[] a) { _ = LinuxCli.Parse(a, out var err, out _); return err; }
+
+            // Next() used to consume the following option as the value.
+            var e1 = U(new[] { "snapshot", "--app", "--max-nodes" });
+            Check(e1 != null && e1.Contains("--app") && e1.Contains("butuh nilai"),
+                "LC-11 cli: 'snapshot --app --max-nodes' reports missing value for --app (was silently App='--max-nodes')",
+                e1 ?? "(null)");
+            var e2 = U(new[] { "click", "--name", "--role" });
+            Check(e2 != null && e2.Contains("--name") && e2.Contains("butuh nilai"),
+                "LC-11 cli: 'click --name --role' reports missing value for --name (was silently Name='--role')",
+                e2 ?? "(null)");
+            var e3 = U(new[] { "snapshot", "--app", "--max-nodes", "10" });
+            Check(e3 != null && e3.Contains("--app") && !e3.Contains("tidak dikenal"),
+                "LC-11 cli: 'snapshot --app --max-nodes 10' reports missing value for --app without blaming/consuming --max-nodes",
+                e3 ?? "(null)");
+            var e4 = U(new[] { "set-value", "--name", "Search", "--text", "--role" });
+            Check(e4 != null && e4.Contains("--text") && e4.Contains("butuh nilai"),
+                "LC-11 cli: 'set-value --name Search --text --role' reports missing value for --text (was silently Text='--role')",
+                e4 ?? "(null)");
+            var e5 = U(new[] { "set-value", "--name", "--text", "hello" });
+            Check(e5 != null && e5.Contains("--name") && !e5.Contains("tidak dikenal"),
+                "LC-11 cli: 'set-value --name --text hello' reports missing value for --name without consuming --text",
+                e5 ?? "(null)");
+            var e6 = U(new[] { "snapshot", "--max-nodes", "--app", "Notes" });
+            Check(e6 != null && e6.Contains("--max-nodes") && e6.Contains("butuh nilai"),
+                "LC-11 cli: 'snapshot --max-nodes --app Notes' reports missing value for --max-nodes (was numeric error for '--app')",
+                e6 ?? "(null)");
+            var e7 = U(new[] { "click", "--name", "GoodBtn", "--role" });
+            Check(e7 != null && e7.Contains("--role") && e7.Contains("butuh nilai"),
+                "LC-11 cli: trailing '--role' without value is still a usage error",
+                e7 ?? "(null)");
+            var e8 = U(new[] { "snapshot", "--bogus", "10" });
+            Check(e8 != null && e8.Contains("--bogus"),
+                "LC-11 cli: unknown option followed by a bare token still reports the unknown option",
+                e8 ?? "(null)");
+
+            // Values that begin with '-' remain expressible via --option=value.
+            var inlineText = LinuxCli.Parse(new[] { "set-value", "--name", "Search", "--text=--role" }, out var inErr1, out _);
+            Check(inErr1 == null && inlineText.Command == "set_value" && inlineText.Name == "Search" && inlineText.Text == "--role",
+                "LC-11 cli: --text=--role passes a dash-leading value literally (inline form)",
+                $"err={inErr1} text={inlineText.Text}");
+            var inlineSnap = LinuxCli.Parse(new[] { "snapshot", "--app=Notes", "--max-nodes=12" }, out var inErr2, out _);
+            Check(inErr2 == null && inlineSnap.Command == "snapshot" && inlineSnap.App == "Notes" && inlineSnap.MaxNodes == 12,
+                "LC-11 cli: --app=Notes --max-nodes=12 inline values parse",
+                $"err={inErr2} app={inlineSnap.App} max={inlineSnap.MaxNodes}");
+            var inErr3 = U(new[] { "set-value", "--name=Search", "--text=-5" });
+            Check(inErr3 == null, "LC-11 cli: --text=-5 (negative literal text) is accepted via inline form", inErr3 ?? "(null)");
+            var e9 = U(new[] { "snapshot", "--max-nodes=-5" });
+            Check(e9 != null && e9.Contains("positif"),
+                "LC-11 cli: --max-nodes=-5 is still rejected as non-positive", e9 ?? "(null)");
+            var e10 = U(new[] { "click", "--name=GoodBtn", "--role=Button", "--bogus=x" });
+            Check(e10 != null && e10.Contains("--bogus"),
+                "LC-11 cli: unknown inline option --bogus=x is reported as unknown option", e10 ?? "(null)");
+        }
+
+        // ---------- Linux Coder regressions: signed 16-bit D-Bus 'n' decode ----------
+        // Hand-built little-endian wire bytes. D-Bus INT16 ('n') is 2 bytes,
+        // 2-byte aligned, two's complement; the old reader used ReadInt32
+        // (4-byte aligned, 4 bytes) and corrupted every following value.
+        {
+            DbusConnection.DbusValue[]? Try(string sig, byte[] body, out string err)
+            {
+                err = "";
+                try { return DbusConnection.DecodeBody(body, sig).ToArray(); }
+                catch (Exception ex) { err = ex.GetType().Name + ": " + ex.Message; return null; }
+            }
+
+            var pos = Try("n", new byte[] { 0xFF, 0x7F }, out var pe); // 32767
+            Check(pos != null && pos.Length == 1 && pos[0].Signature == "n"
+                  && pos[0].Value is short sh && sh == short.MaxValue,
+                "LC-10 dbus: int16 'n' positive extreme 32767 decodes as short from 2 wire bytes",
+                $"err={pe} val={pos?[0].Value ?? "(null)"} type={pos?[0].Value?.GetType().Name ?? "(null)"}");
+
+            var neg = Try("n", new byte[] { 0x00, 0x80 }, out var ne); // -32768
+            Check(neg != null && neg.Length == 1 && neg[0].Value is short sn && sn == short.MinValue,
+                "LC-10 dbus: int16 'n' negative extreme -32768 decodes as short -32768 (two's complement, not zero-extended)",
+                $"err={ne} val={neg?[0].Value ?? "(null)"}");
+
+            // "nq": n=-32768 at 0..2, q=65535 at 2..4 (both 2-aligned, no padding).
+            var nq = Try("nq", new byte[] { 0x00, 0x80, 0xFF, 0xFF }, out var nqe);
+            Check(nq != null && nq.Length == 2
+                  && nq[0].Value is short qn && qn == short.MinValue
+                  && nq[1].Signature == "q" && nq[1].Value is ushort qu && qu == ushort.MaxValue,
+                "LC-10 dbus: 'nq' reads int16 -32768 then uint16 65535 at offset 2 (no 4-byte alignment gap)",
+                $"err={nqe} n={nq?[0].Value ?? "(null)"} q={nq?[1].Value ?? "(null)"}");
+
+            // "yniq": y at 0, 1 pad byte, n=-2 at 2..4, i=-2147483648 at 4..8,
+            // q=0xBEEF at 8..10 -> proves alignment with byte before and 32-bit/16-bit neighbors after.
+            var mix = Try("yniq", new byte[] { 0xAB, 0x00, 0xFE, 0xFF, 0x00, 0x00, 0x00, 0x80, 0xEF, 0xBE }, out var mxe);
+            Check(mix != null && mix.Length == 4
+                  && mix[0].Value is byte my && my == 0xAB
+                  && mix[1].Value is short mn && mn == -2
+                  && mix[2].Value is int mi && mi == int.MinValue
+                  && mix[3].Value is ushort mq && mq == 0xBEEF,
+                "LC-10 dbus: 'yniq' int16 -2 sits at offset 2 after byte+pad, then int32 and uint16 neighbors decode aligned",
+                $"err={mxe} vals={(mix == null ? "(null)" : string.Join(",", mix.Select(v => v.Value)))}");
+
+            // "an": array length 4 at 0..4, elements at 4..8: [-32768, 32767].
+            var arr = Try("an", new byte[] { 0x04, 0x00, 0x00, 0x00, 0x00, 0x80, 0xFF, 0x7F }, out var ae);
+            var arrItems = arr != null && arr.Length == 1 ? arr[0].AsArray()?.ToArray() : null;
+            Check(arrItems != null && arrItems.Length == 2
+                  && arrItems[0].Value is short a0 && a0 == short.MinValue
+                  && arrItems[1].Value is short a1 && a1 == short.MaxValue,
+                "LC-10 dbus: array of int16 'an' decodes both elements [-32768, 32767] (old reader consumed 4 bytes each and returned 1)",
+                $"err={ae} count={arrItems?.Length} vals={(arrItems == null ? "(null)" : string.Join(",", arrItems.Select(v => v.Value)))}");
+
+            // "(yn)": struct aligned 8, y at 0, pad, n=-32768 at 2..4.
+            var st = Try("(yn)", new byte[] { 0x07, 0x00, 0x00, 0x80 }, out var se);
+            var stFields = st != null && st.Length == 1 ? st[0].AsStruct() : null;
+            Check(stFields != null && stFields.Count == 2
+                  && stFields[0].Value is byte sy && sy == 7
+                  && stFields[1].Value is short s16 && s16 == short.MinValue,
+                "LC-10 dbus: struct '(yn)' int16 field -32768 decodes 2-byte aligned inside the struct",
+                $"err={se} vals={(stFields == null ? "(null)" : string.Join(",", stFields.Select(v => v.Value)))}");
+
+            // "v" carrying variant signature 'n': sig at 0..3, pad byte at 3,
+            // contained int16 at 4..6 => 32767. (Body signature is just "v";
+            // the contained type comes from the variant signature on the wire.)
+            var vn = Try("v", new byte[] { 1, (byte)'n', 0, 0, 0xFF, 0x7F }, out var ve);
+            Check(vn != null && vn.Length == 1 && vn[0].AsInt16() == 32767,
+                "LC-10 dbus: variant carrying int16 (signature 'n') decodes to 32767",
+                $"err={ve} val={vn?[0].Value ?? "(null)"}");
+
+            // Encode side: BodyWriter must write int16/uint16 as 2-byte,
+            // 2-byte-aligned little-endian with the same sign handling.
+            byte[] enc = Array.Empty<byte>();
+            string encErr = "";
+            try { enc = DbusConnection.EncodeBody(DbusConnection.DbusValue.FromInt16(short.MinValue), DbusConnection.DbusValue.FromInt16(short.MaxValue), DbusConnection.DbusValue.FromUInt16(ushort.MaxValue)); }
+            catch (Exception ex) { encErr = ex.GetType().Name + ": " + ex.Message; }
+            Check(encErr == "" && enc.SequenceEqual(new byte[] { 0x00, 0x80, 0xFF, 0x7F, 0xFF, 0xFF }),
+                "LC-10 dbus: EncodeBody int16/uint16 writes LE 2-byte aligned bytes (min/max extremes)",
+                $"err={encErr} bytes={BitConverter.ToString(enc)}");
+
+            var encDec = Try("nnq", enc, out var nde);
+            Check(encDec != null && encDec.Length == 3
+                  && encDec[0].AsInt16() == short.MinValue && encDec[1].AsInt16() == short.MaxValue
+                  && encDec[2].AsUInt16() == ushort.MaxValue,
+                "LC-10 dbus: encoded int16/uint16 body round-trips through DecodeBody ('nnq')",
+                $"err={nde} vals={(encDec == null ? "(null)" : string.Join(",", encDec.Select(v => v.Value)))}");
+
+            // Neighboring alignment on the encode side: n=-2 at 0..2, pad 2..4, i=int.MinValue at 4..8.
+            byte[] encMix = Array.Empty<byte>();
+            string encMixErr = "";
+            try { encMix = DbusConnection.EncodeBody(DbusConnection.DbusValue.FromInt16(-2), DbusConnection.DbusValue.FromInt32(int.MinValue)); }
+            catch (Exception ex) { encMixErr = ex.GetType().Name + ": " + ex.Message; }
+            Check(encMixErr == "" && encMix.SequenceEqual(new byte[] { 0xFE, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80 }),
+                "LC-10 dbus: EncodeBody aligns int32 after a leading int16 (2 pad bytes inserted)",
+                $"err={encMixErr} bytes={BitConverter.ToString(encMix)}");
         }
 
         // ---------- Linux Coder regressions: D-Bus body codec alignment/bounds ----------
@@ -1074,7 +1250,8 @@ internal static class Program
         public const string App2Bus = ":1.99";
         public const string App2Path = "/org/a11y/atspi/accessible/app99";
         public const string OtherOkPath = "/org/a11y/atspi/accessible/app99/ok";
-        public bool SetTextResult { get; set; } = true;
+        public bool? SetTextResult { get; set; } = true;
+        public bool? DoActionResult { get; set; } = true;
         public int DoActionCount => Fake.Calls.Count(c => c.Member == "DoAction");
     }
 
@@ -1131,8 +1308,8 @@ internal static class Program
             "GetExtents" => new[] { Rect(10, 20, 80, 30) },
             "GetNActions" => new[] { DbusConnection.DbusValue.FromInt32(1) },
             "GetActionName" => new[] { S("click") },
-            "DoAction" => new[] { B(true) },
-            "SetTextContents" => new[] { B(d.SetTextResult) },
+            "DoAction" => d.DoActionResult is bool doOk ? new[] { B(doOk) } : Array.Empty<DbusConnection.DbusValue>(),
+            "SetTextContents" => d.SetTextResult is bool setOk ? new[] { B(setOk) } : Array.Empty<DbusConnection.DbusValue>(),
             _ => Array.Empty<DbusConnection.DbusValue>()
         };
         return d;
