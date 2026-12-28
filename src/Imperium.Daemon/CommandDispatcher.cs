@@ -18,6 +18,13 @@ internal sealed class CommandDispatcher
     private readonly SemaphoreSlim _actionLock = new(1, 1);
     private readonly PendingConfirmationStore _pending = new();
 
+    // Test seams: Loop/GateAttack tests redirect telemetry to a temp file and
+    // inject an in-memory local-model config, so test runs never touch the
+    // user's live files under %LOCALAPPDATA%/Imperium. Production leaves both
+    // null and uses the real defaults.
+    internal string? TelemetryPathOverride { get; set; }
+    internal LocalModelConfig? LocalModelConfigOverride { get; set; }
+
     // Commands that change UI/desktop state and must be blocked while stopped.
     private static readonly HashSet<string> StateChangingCommands = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -91,7 +98,7 @@ internal sealed class CommandDispatcher
             telem.Code = resp.Code;
             telem.Summary = TelemetryPolicy.SafeSummary(req, cmd);
             var finished = Finish(resp, sw, wakeOverlay);
-            TelemetryLog.Append(telem);
+            TelemetryLog.Append(telem, TelemetryPathOverride);
             // Dynamic Island: every finished action lands in the bounded ring
             // (≤50) with its gate verdict + duration. The description is the
             // content-free human form (never typed text / intents). Idle
@@ -339,18 +346,17 @@ internal sealed class CommandDispatcher
             long workingSet = 0;
             long peakWorkingSet = 0;
             string? memWarning = null;
+            string? peakMemWarning = null;
             try
             {
                 using var proc = Process.GetCurrentProcess();
                 workingSet = proc.WorkingSet64;
                 peakWorkingSet = proc.PeakWorkingSet64;
-                // QC finding: status only reported the CURRENT working set and
-                // missed the OS peak (observed 100.7 MiB > 100 budget). Report
-                // both and base over-limit/warning on the larger of the two.
-                memWarning = DaemonMemoryBudget.Warning(Math.Max(workingSet, peakWorkingSet));
+                if (peakWorkingSet < workingSet) peakWorkingSet = workingSet;
+                memWarning = DaemonMemoryBudget.Warning(workingSet);
+                peakMemWarning = DaemonMemoryBudget.Warning(peakWorkingSet);
             }
             catch { }
-            long memoryBasis = Math.Max(workingSet, peakWorkingSet);
             return Done(new ImperiumResponse
             {
                 Ok = true,
@@ -370,9 +376,10 @@ internal sealed class CommandDispatcher
                     ["peak_working_set_bytes"] = peakWorkingSet,
                     ["peak_working_set_mb"] = Math.Round(DaemonMemoryBudget.ToMb(peakWorkingSet), 1),
                     ["memory_limit_mb"] = DaemonMemoryBudget.LimitMb,
-                    ["memory_over_limit"] = DaemonMemoryBudget.OverLimit(memoryBasis),
-                    ["peak_over_limit"] = DaemonMemoryBudget.OverLimit(peakWorkingSet),
+                    ["memory_over_limit"] = DaemonMemoryBudget.OverLimit(workingSet),
+                    ["peak_memory_over_limit"] = DaemonMemoryBudget.OverLimit(peakWorkingSet),
                     ["memory_warning"] = memWarning,
+                    ["peak_memory_warning"] = peakMemWarning,
                     ["island_log_entries"] = _overlay.LogSnapshot().Count
                 }
             }, wakeOverlay: false);
@@ -2110,8 +2117,12 @@ internal sealed class CommandDispatcher
             return Error("missing_instruction", "Specify 'text' (the instruction, e.g. --instruction \"Save button\"). Nothing clicked.");
 
         LocalModelConfig config;
-        try { config = LocalModelConfig.Load(); }
-        catch { config = LocalModelConfig.Defaults(); }
+        if (LocalModelConfigOverride != null) config = LocalModelConfigOverride;
+        else
+        {
+            try { config = LocalModelConfig.Load(); }
+            catch { config = LocalModelConfig.Defaults(); }
+        }
         if (!config.Enabled)
             return Error("local_model_unavailable",
                 "Tier-1 local model is disabled (imperium local on to enable). Nothing clicked.");
@@ -2777,13 +2788,28 @@ internal sealed class CommandDispatcher
                     bool same = true;
                     for (int i = 0; i < a.Length; i++) if (a[i] != b[i]) { same = false; break; }
                     if (same) return true;
+                    // Runtime ids were comparable and differ: the focused
+                    // element is provably a DIFFERENT control (e.g. a twin
+                    // Edit with the same label). Only a parent ComboBox may
+                    // delegate focus to its inner Edit child (Chromium).
+                    var er = UiaEngine.RoleOf(expected);
+                    var fr = UiaEngine.RoleOf(focused);
+                    if (string.Equals(er, "ComboBox", StringComparison.OrdinalIgnoreCase)
+                        && string.Equals(fr, "Edit", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var en = UiaEngine.NameOf(expected); var fn = UiaEngine.NameOf(focused);
+                        var ea = UiaEngine.AutomationIdOf(expected); var fa = UiaEngine.AutomationIdOf(focused);
+                        return !string.IsNullOrEmpty(en) && en == fn && (string.IsNullOrEmpty(ea) || ea == fa);
+                    }
+                    return false;
                 }
             }
             catch { }
-            var en = UiaEngine.NameOf(expected); var fn = UiaEngine.NameOf(focused);
-            var ea = UiaEngine.AutomationIdOf(expected); var fa = UiaEngine.AutomationIdOf(focused);
-            var er = UiaEngine.RoleOf(expected); var fr = UiaEngine.RoleOf(focused);
-            return !string.IsNullOrEmpty(en) && en == fn && er == fr && ea == fa;
+            var expectedName = UiaEngine.NameOf(expected); var focusedName = UiaEngine.NameOf(focused);
+            var expectedAid = UiaEngine.AutomationIdOf(expected); var focusedAid = UiaEngine.AutomationIdOf(focused);
+            var expectedRole = UiaEngine.RoleOf(expected); var focusedRole = UiaEngine.RoleOf(focused);
+            return !string.IsNullOrEmpty(expectedName) && expectedName == focusedName && expectedRole == focusedRole
+                && expectedAid == focusedAid;
         }
         catch { return false; }
     }
@@ -2797,6 +2823,24 @@ internal sealed class CommandDispatcher
             Thread.Sleep(15);
         }
         return FocusMatchesElement(expected);
+    }
+
+    // Stronger check for the search composite before Enter: the CONCRETE
+    // bound search input must hold live keyboard focus. Runtime id decides
+    // when comparable (a twin Edit sharing the same label is NOT the bound
+    // input); identity fallback is used only when UIA provides no runtime id.
+    private static bool SearchInputIsFocused(UiNode input, System.Windows.Automation.AutomationElement boundElement) =>
+        FocusMatchesElement(boundElement);
+
+    private static bool WaitForSearchInputFocus(UiaEngine.CachedEntry entry, int timeoutMs = 300)
+    {
+        var sw = Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < timeoutMs)
+        {
+            if (SearchInputIsFocused(entry.Node, entry.Element)) return true;
+            Thread.Sleep(15);
+        }
+        return SearchInputIsFocused(entry.Node, entry.Element);
     }
 
     private ImperiumResponse? VerifyWaitedElementSafe(UiaEngine.CachedEntry waited, string action, long? topHwnd = null)
@@ -2983,6 +3027,15 @@ internal sealed class CommandDispatcher
             // Physically click the verified search box first so keyboard focus
             // is in it before Enter: ValuePattern.SetValue does not move focus,
             // and a blind Enter would go to whatever previously held focus.
+            // Refuse when the target window cannot be brought to the
+            // foreground: a coordinate click on an unfocused/covered window
+            // could land on a different window above it.
+            bool foreground = WindowManager.FocusWindow(win.Hwnd);
+            try { foreground = foreground && NativeMethods.GetForegroundWindow().ToInt64() == win.Hwnd; }
+            catch { foreground = false; }
+            if (!foreground)
+                return Error("target_not_focused",
+                    "Target window could not be brought to the foreground; no focus click or Enter was sent (nothing typed).");
             var focusStep = new ImperiumRequest
             {
                 Command = "click", Hwnd = win.Hwnd, Id = entry.Node.Id, FrameToken = cache.FrameToken,
@@ -3009,6 +3062,36 @@ internal sealed class CommandDispatcher
                 Ok = true, Window = win, FrameToken = newBoundFrame, NodeCount = cache.Nodes.Count,
                 Message = $"Filled search '{entry.Node.Name}' without submitting."
             };
+
+        // QC: a focus click + set_value do not prove which control receives
+        // Enter. Verify the bound search input itself holds LIVE keyboard
+        // focus immediately before sending Enter; if focus slipped, re-focus
+        // the same verified element once and re-check. Never send Enter blind
+        // — on failure the query stays filled but nothing is submitted.
+        if (!SearchInputIsFocused(entry.Node, entry.Element))
+        {
+            WindowManager.FocusWindow(win.Hwnd);
+            InputEngine.Click(entry.Node.Bounds.CenterX, entry.Node.Bounds.CenterY);
+            if (!WaitForSearchInputFocus(entry, 300))
+            {
+                string fdesc = "(none)";
+                try
+                {
+                    var ff = UiaEngine.FocusedElement();
+                    if (ff != null) fdesc = $"{UiaEngine.NameOf(ff)}|{UiaEngine.RoleOf(ff)}|{UiaEngine.AutomationIdOf(ff)}";
+                }
+                catch { }
+                return Error("target_not_focused",
+                    $"Search input '{entry.Node.Name}' does not hold keyboard focus (focused: '{fdesc}'); Enter was not sent (query filled, not submitted).");
+            }
+        }
+        try
+        {
+            if (NativeMethods.GetForegroundWindow().ToInt64() != win.Hwnd)
+                return Error("target_not_focused",
+                    "Target window is not foreground before Enter; Enter was not sent (query filled, not submitted).");
+        }
+        catch { }
 
         var keyStep = new ImperiumRequest
         {

@@ -108,23 +108,51 @@ internal static class Program
                 $"http_ms={(t != null ? t.WallMs.ToString("0") : "-")} " +
                 $"out_bytes={Encoding.UTF8.GetByteCount(json)} nodes={resp.NodeCount?.ToString() ?? "-"}");
         }
-        // `imperium status` also reports the daemon working set against the
-        // hard 100 MB budget (daemon+island, idle and executing).
+        // `imperium status` reports current working set AND the lifetime OS
+        // peak against the hard 100 MB budget; a transient gate-on spike can
+        // leave the final current value under budget, so the peak is printed
+        // and flagged on its own.
         if (req.Command is "status" or "health" or "ping" && resp.Data != null)
         {
-            if (resp.Data.TryGetValue("working_set_mb", out var mb) && mb != null)
+            long currentBytes = ReadLong(resp.Data, "working_set_bytes");
+            if (currentBytes <= 0)
+                currentBytes = (long)(ReadDouble(resp.Data, "working_set_mb") * 1048576);
+            if (currentBytes > 0)
             {
-                Console.WriteLine(DaemonMemoryBudget.Describe(
-                    resp.Data.TryGetValue("working_set_bytes", out var wb) && wb is System.Text.Json.JsonElement je && je.TryGetInt64(out var lwb)
-                        ? lwb
-                        : mb is System.Text.Json.JsonElement jmb && jmb.TryGetDouble(out var dmb)
-                            ? (long)(dmb * 1048576)
-                            : 0));
-                if (resp.Data.TryGetValue("memory_warning", out var warn) && warn is string ws)
-                    Console.WriteLine(ws);
+                bool hasPeak = resp.Data.ContainsKey("peak_working_set_bytes") || resp.Data.ContainsKey("peak_working_set_mb");
+                long peakBytes = ReadLong(resp.Data, "peak_working_set_bytes");
+                if (peakBytes <= 0)
+                    peakBytes = (long)(ReadDouble(resp.Data, "peak_working_set_mb") * 1048576);
+                foreach (var line in DaemonMemoryBudget.StatusLines(currentBytes, peakBytes, hasPeak))
+                    Console.WriteLine(line);
             }
         }
         return resp.Ok ? 0 : 1;
+    }
+
+    private static long ReadLong(IDictionary<string, object?> data, string key)
+    {
+        if (!data.TryGetValue(key, out var v) || v == null) return 0;
+        if (v is System.Text.Json.JsonElement je)
+        {
+            if (je.ValueKind != System.Text.Json.JsonValueKind.Number) return 0;
+            if (je.TryGetInt64(out var l)) return l;
+            return je.TryGetDouble(out var d) ? (long)d : 0;
+        }
+        try { return Convert.ToInt64(v); } catch { }
+        try { return (long)Convert.ToDouble(v); } catch { }
+        return 0;
+    }
+
+    private static double ReadDouble(IDictionary<string, object?> data, string key)
+    {
+        if (!data.TryGetValue(key, out var v) || v == null) return 0;
+        if (v is System.Text.Json.JsonElement je)
+        {
+            if (je.ValueKind != System.Text.Json.JsonValueKind.Number) return 0;
+            return je.TryGetDouble(out var d) ? d : 0;
+        }
+        try { return Convert.ToDouble(v); } catch { return 0; }
     }
 
     private static ImperiumRequest? ParseCliArgs(string[] args)

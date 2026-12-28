@@ -25,9 +25,10 @@ internal static class Program
     {
         _filter = args.Length > 0 ? args[0] : string.Empty;
 
-        // NOTE: PolicyGuard loads %LOCALAPPDATA%/Imperium/policy.json read-only
-        // here. Tests must never call UpdatePolicy/ApproveApp/RevokeApp.
-        _policy = new PolicyGuard();
+        // NOTE: this harness creates PolicyGuard with an explicit in-memory
+        // policy and a redirected telemetry path; it never reads or writes
+        // %LOCALAPPDATA%/Imperium/policy.json or telemetry.jsonl.
+        _policy = new PolicyGuard(new PolicyConfig(), persistPolicy: false);
         // Opt-in panel gate: these legacy scenarios exercise the panel-ON
         // path, so force it IN MEMORY ONLY (never persisted; the user's
         // policy.json stays byte-identical). The panel-OFF path has its own
@@ -43,8 +44,14 @@ internal static class Program
         var overlay = CreateFakeOverlay(_policy);
         _overlayForTestHide = overlay;
         _dispatcher = new CommandDispatcher(capture, uia, watch, overlay, _policy, null, () => { });
+        _dispatcher.TelemetryPathOverride = Path.Combine(Path.GetTempPath(), $"imperium-loop-tests-telemetry-{Environment.ProcessId}.jsonl");
+        _dispatcher.LocalModelConfigOverride = new LocalModelConfig
+        {
+            Enabled = true, BaseUrl = "http://127.0.0.1:9", Model = "loop-fake", TimeoutMs = 500
+        };
 
         _window = new TestWindow();
+        var policyFileBefore = PolicyFileStamp();
         try
         {
             RunKillSwitchTests();
@@ -61,13 +68,25 @@ internal static class Program
         }
         finally
         {
-            // In-memory seam only: policy.json was never written by this suite
-            // (SetPolicyInMemory), so restoring the in-memory snapshot is all
-            // that is needed.
+            // In-memory seam only: an isolated PolicyGuard(persistPolicy:false)
+            // is used for the whole run, so policy.json was never written.
             try { _policy.SetPolicyInMemory(originalPolicy); } catch { }
             try { _policy.Resume(); } catch { }
             _window.Dispose();
             capture.Dispose();
+            try { File.Delete(_dispatcher.TelemetryPathOverride!); } catch { }
+            try { if (File.Exists(_dispatcher.TelemetryPathOverride + ".1")) File.Delete(_dispatcher.TelemetryPathOverride + ".1"); } catch { }
+            var policyFileAfter = PolicyFileStamp();
+            if (policyFileBefore == policyFileAfter)
+            {
+                _passed++;
+                Console.WriteLine($"[PASS] policy isolation: live policy.json untouched by full Loop run :: stamp={policyFileAfter}");
+            }
+            else
+            {
+                _failed++;
+                Console.WriteLine($"[FAIL] policy isolation: live policy.json CHANGED during Loop run :: before={policyFileBefore} after={policyFileAfter}");
+            }
         }
 
         Console.WriteLine($"TESTS: {_passed} passed, {_failed} failed");
@@ -1426,25 +1445,71 @@ internal static class Program
             "search: non-search Edit ('Message') is refused, nothing written",
             $"ok={notSearchResp.Ok} code={notSearchResp.Code} err={notSearchResp.Error} text='{_window.ReadText(messageBox)}'");
 
-        // --- search: submit mode is Confirm (panel ON) before ANY input;
-        // approved execution fills the verified box, focuses it, presses Enter ---
-        _window.Invoke(() => searchBox.Text = "orig2");
+        // --- search submit + Enter destination proof (QC): use a dedicated
+        // window with a real search box, a SAME-NAMED decoy Edit, and a
+        // same-named decoy Button. KeyDown counters on each text box prove
+        // which control actually received Enter. ---
+        RunSearchSubmitAndEnterTests();
+        RunWindowsExecutorFixTestsRest(searchBox);
+    }
+
+    private static void RunSearchSubmitAndEnterTests()
+    {
+        using var sw = new TestWindow(760, 120);
+        long whwnd = sw.Hwnd;
+        var box1 = sw.AddTrackingTextBox("Search box");
+        var box2 = sw.AddTrackingTextBox("Decoy box");
+        var decoyButton = sw.AddCounterButton("DecoyBtn");
+        sw.Invoke(() => box1.Box.Text = "orig-a");
+        sw.Invoke(() => box2.Box.Text = "orig-b");
+        // Put keyboard focus on the DECOY box (same window, different control)
+        // before dispatch/approval so Enter would land there if the composite
+        // blindly trusted the initial focus instead of the bound search input.
+        sw.FocusControl(box2.Box);
+        WindowManager.FocusWindow(whwnd);
+        Thread.Sleep(200);
+        var focusedBefore = UiaEngine.FocusedElement();
+        bool precond = focusedBefore != null && UiaEngine.NameOf(focusedBefore) == "Decoy box";
+
+        // Raw classifier verdict for the exact submit request (policy independent)
+        var rawVerdict = RiskClassifier.Classify(new ImperiumRequest { Command = "search", Hwnd = whwnd, Text = "golden hour" });
+        Check(rawVerdict.Level == RiskLevel.Confirm,
+            "search QC: raw submit-mode search classifies Confirm (like key enter)",
+            $"level={rawVerdict.Level} summary={rawVerdict.Summary}");
+
+        // 1) Panel ON: pending before any input; nothing typed, no Enter anywhere.
+        int e1Before = box1.EnterCount, e2Before = box2.EnterCount, bBefore = decoyButton.Count;
         var submitResp = Send(new ImperiumRequest
         {
-            Command = "search", Hwnd = hwnd, Name = "Search box", Text = "golden hour"
+            Command = "search", Hwnd = whwnd, Name = "Search box", Text = "golden hour"
         });
+        bool zeroBefore = sw.ReadText(box1.Box) == "orig-a" && sw.ReadText(box2.Box) == "orig-b"
+            && box1.EnterCount == e1Before && box2.EnterCount == e2Before && decoyButton.Count == bBefore;
+        bool noDecoyClick = decoyButton.Count == bBefore;
         Check(!submitResp.Ok && submitResp.Code == "confirmation_required"
-              && !string.IsNullOrWhiteSpace(submitResp.PendingId) && _window.ReadText(searchBox) == "orig2",
-            "search: default submit mode returns confirmation_required with zero input (panel ON)",
-            $"ok={submitResp.Ok} code={submitResp.Code} pending={submitResp.PendingId} text='{_window.ReadText(searchBox)}'");
+              && !string.IsNullOrWhiteSpace(submitResp.PendingId) && zeroBefore && noDecoyClick,
+            "search QC: submit returns confirmation_required with ZERO input (no text, no Enter, no button click)",
+            $"ok={submitResp.Ok} code={submitResp.Code} pending={submitResp.PendingId} box1='{sw.ReadText(box1.Box)}' box2='{sw.ReadText(box2.Box)}' enter1={box1.EnterCount} enter2={box2.EnterCount} decoyClicks={decoyButton.Count} precond={precond}");
+
         if (!string.IsNullOrWhiteSpace(submitResp.PendingId))
         {
             Thread.Sleep(1100);
+            // Approval starts with keyboard focus still on the decoy box.
+            sw.FocusControl(box2.Box);
+            WindowManager.FocusWindow(whwnd);
+            Thread.Sleep(120);
             var execSubmit = _dispatcher.ApproveAndExecuteAsync(submitResp.PendingId!).GetAwaiter().GetResult();
-            bool submitOk = execSubmit != null && execSubmit.Ok && _window.ReadText(searchBox) == "golden hour";
+            Thread.Sleep(250);
+            var focusedAfter = UiaEngine.FocusedElement();
+            string who = focusedAfter == null ? "(none)" : $"{UiaEngine.NameOf(focusedAfter)}|{UiaEngine.RoleOf(focusedAfter)}";
+            string t1 = sw.ReadText(box1.Box), t2 = sw.ReadText(box2.Box);
+            bool submitOk = execSubmit != null && execSubmit.Ok
+                && t1 == "golden hour" && t2 == "orig-b"
+                && box1.EnterCount == e1Before + 1 && box2.EnterCount == e2Before
+                && decoyButton.Count == bBefore;
             Check(submitOk,
-                "search: approved submit executes end-to-end inside the pending (marker propagated, Enter sent)",
-                $"ok={execSubmit?.Ok} code={execSubmit?.Code} err={execSubmit?.Error} text='{_window.ReadText(searchBox)}'");
+                "search QC: approved submit types once into the verified search Edit and delivers ONE Enter to it, none to decoy",
+                $"ok={execSubmit?.Ok} code={execSubmit?.Code} err={execSubmit?.Error} box1='{t1}'(enter={box1.EnterCount}) box2='{t2}'(enter={box2.EnterCount}) decoyClicks={decoyButton.Count} focus={who} precond={precond}");
             if (!submitOk)
             {
                 _dispatcher.PendingStore.CancelActive(DateTimeOffset.UtcNow, "test_cleanup");
@@ -1452,39 +1517,137 @@ internal static class Program
             }
         }
 
-        // --- approved find-first batch with a submit-search step: the legacy
-        // approved-pending batch loop must run `search` (not unknown_command)
-        // and its inner set_value/key must not freeze on its own pending ---
-        _window.Invoke(() => searchBox.Text = "orig3");
-        var batchSearch = Send(new ImperiumRequest
+        // 2) Panel OFF (opt-out): submit executes immediately: query typed in
+        // exactly one search box, ONE Enter to that box, none elsewhere.
+        var savedPolicy = CloneTestPolicy(_policy.Policy);
+        try
         {
-            Command = "batch", Hwnd = hwnd,
-            Steps = new List<ImperiumRequest>
+            var off = CloneTestPolicy(savedPolicy);
+            off.RequireConfirmation = false;
+            _policy.SetPolicyInMemory(off);
+            sw.Invoke(() => box1.Box.Text = "off-a");
+            sw.Invoke(() => box2.Box.Text = "off-b");
+            sw.FocusControl(box2.Box);
+            WindowManager.FocusWindow(whwnd);
+            Thread.Sleep(150);
+            int o1 = box1.EnterCount, o2 = box2.EnterCount;
+            var offResp = Send(new ImperiumRequest
             {
-                new() { Command = "find", Hwnd = hwnd, Role = "Edit", Name = "Search box" },
-                new() { Command = "search", Hwnd = hwnd, Name = "Search box", Text = "batch query" }
-            }
-        });
-        bool batchPendingShape = !batchSearch.Ok && batchSearch.Code == "confirmation_required"
-            && !string.IsNullOrWhiteSpace(batchSearch.PendingId) && _window.ReadText(searchBox) == "orig3";
-        Check(batchPendingShape,
-            "search: batch with submit-search confirms first with zero input (panel ON)",
-            $"ok={batchSearch.Ok} code={batchSearch.Code} err={batchSearch.Error} text='{_window.ReadText(searchBox)}'");
-        if (batchPendingShape)
+                Command = "search", Hwnd = whwnd, Name = "Search box", Text = "off query"
+            });
+            Thread.Sleep(250);
+            string t1 = sw.ReadText(box1.Box), t2 = sw.ReadText(box2.Box);
+            bool oneFilled = t1 == "off query" && t2 == "off-b";
+            bool oneEnter = box1.EnterCount == o1 + 1 && box2.EnterCount == o2;
+            Check(offResp.Ok && string.IsNullOrWhiteSpace(offResp.PendingId) && oneFilled && oneEnter,
+                "search QC: panel OFF submit executes immediately with one Enter to the verified search input",
+                $"ok={offResp.Ok} code={offResp.Code} err={offResp.Error} pending={offResp.PendingId} box1='{t1}'(enter={box1.EnterCount}) box2='{t2}'(enter={box2.EnterCount})");
+        }
+        finally
         {
-            Thread.Sleep(1100);
-            var execBatch = _dispatcher.ApproveAndExecuteAsync(batchSearch.PendingId!).GetAwaiter().GetResult();
-            bool batchOk = execBatch != null && execBatch.Ok && execBatch.CompletedSteps == 2
-                && _window.ReadText(searchBox) == "batch query";
-            Check(batchOk,
-                "search: approved find-first batch executes find+search fully (no unknown_command, no self-freeze)",
-                $"ok={execBatch?.Ok} code={execBatch?.Code} err={execBatch?.Error} completed={execBatch?.CompletedSteps} text='{_window.ReadText(searchBox)}'");
-            if (!batchOk)
+            _policy.SetPolicyInMemory(savedPolicy);
+            _dispatcher.PendingStore.CancelActive(DateTimeOffset.UtcNow, "test_cleanup");
+            _overlayForTestHide?.HideConfirmation();
+        }
+
+        // 3) Find-first daemon batch path (panel OFF): find, submit-search;
+        // one input, ONE Enter to the filled box only.
+        var savedPolicy2 = CloneTestPolicy(_policy.Policy);
+        try
+        {
+            var off2 = CloneTestPolicy(savedPolicy2);
+            off2.RequireConfirmation = false;
+            _policy.SetPolicyInMemory(off2);
+            sw.Invoke(() => box1.Box.Text = "bf-a");
+            sw.Invoke(() => box2.Box.Text = "bf-b");
+            sw.FocusControl(box2.Box);
+            WindowManager.FocusWindow(whwnd);
+            Thread.Sleep(150);
+            int f1 = box1.EnterCount, f2 = box2.EnterCount;
+            var bfResp = Send(new ImperiumRequest
             {
-                _dispatcher.PendingStore.CancelActive(DateTimeOffset.UtcNow, "test_cleanup");
-                _overlayForTestHide?.HideConfirmation();
+                Command = "batch", Hwnd = whwnd,
+                Steps = new List<ImperiumRequest>
+                {
+                    new() { Command = "find", Hwnd = whwnd, Role = "Edit", Name = "Search box" },
+                    new() { Command = "search", Hwnd = whwnd, Name = "Search box", Text = "batch query" }
+                }
+            });
+            Thread.Sleep(250);
+            string t1 = sw.ReadText(box1.Box), t2 = sw.ReadText(box2.Box);
+            bool oneFilled = t1 == "batch query" && t2 == "bf-b";
+            bool oneEnter = box1.EnterCount == f1 + 1 && box2.EnterCount == f2;
+            Check(bfResp.Ok && bfResp.CompletedSteps == 2 && oneFilled && oneEnter,
+                "search QC: find-first daemon batch (panel OFF) fills one box and delivers ONE Enter to it",
+                $"ok={bfResp.Ok} code={bfResp.Code} err={bfResp.Error} completed={bfResp.CompletedSteps} box1='{t1}'(enter={box1.EnterCount}) box2='{t2}'(enter={box2.EnterCount})");
+        }
+        finally
+        {
+            _policy.SetPolicyInMemory(savedPolicy2);
+            _dispatcher.PendingStore.CancelActive(DateTimeOffset.UtcNow, "test_cleanup");
+            _overlayForTestHide?.HideConfirmation();
+        }
+
+        // 4) Panel ON find-first batch with a submit-search step: pending
+        // before any input; approved runs find+search with ONE Enter.
+        var savedPolicy3 = CloneTestPolicy(_policy.Policy);
+        try
+        {
+            var on3 = CloneTestPolicy(savedPolicy3);
+            on3.RequireConfirmation = true;
+            _policy.SetPolicyInMemory(on3);
+            sw.Invoke(() => box1.Box.Text = "bon-a");
+            sw.Invoke(() => box2.Box.Text = "bon-b");
+            int b1 = box1.EnterCount, b2 = box2.EnterCount;
+            var bonResp = Send(new ImperiumRequest
+            {
+                Command = "batch", Hwnd = whwnd,
+                Steps = new List<ImperiumRequest>
+                {
+                    new() { Command = "find", Hwnd = whwnd, Role = "Edit", Name = "Search box" },
+                    new() { Command = "search", Hwnd = whwnd, Name = "Search box", Text = "batch on" }
+                }
+            });
+            bool zeroInput = sw.ReadText(box1.Box) == "bon-a" && sw.ReadText(box2.Box) == "bon-b"
+                && box1.EnterCount == b1 && box2.EnterCount == b2;
+            Check(!bonResp.Ok && bonResp.Code == "confirmation_required"
+                  && !string.IsNullOrWhiteSpace(bonResp.PendingId) && zeroInput,
+                "search QC: find-first batch submit-search pending before any input (panel ON)",
+                $"ok={bonResp.Ok} code={bonResp.Code} err={bonResp.Error} box1='{sw.ReadText(box1.Box)}' box2='{sw.ReadText(box2.Box)}' enter1={box1.EnterCount} enter2={box2.EnterCount}");
+            if (!string.IsNullOrWhiteSpace(bonResp.PendingId))
+            {
+                Thread.Sleep(1100);
+                sw.FocusControl(box2.Box);
+                WindowManager.FocusWindow(whwnd);
+                Thread.Sleep(120);
+                var bonExec = _dispatcher.ApproveAndExecuteAsync(bonResp.PendingId!).GetAwaiter().GetResult();
+                Thread.Sleep(250);
+                string t1 = sw.ReadText(box1.Box), t2 = sw.ReadText(box2.Box);
+                bool oneFilled = t1 == "batch on" && t2 == "bon-b";
+                bool oneEnter = box1.EnterCount == b1 + 1 && box2.EnterCount == b2;
+                bool bonOk = bonExec != null && bonExec.Ok && bonExec.CompletedSteps == 2 && oneFilled && oneEnter;
+                Check(bonOk,
+                    "search QC: approved find-first batch submit-search fills one box and delivers ONE Enter to it",
+                    $"ok={bonExec?.Ok} code={bonExec?.Code} err={bonExec?.Error} completed={bonExec?.CompletedSteps} box1='{t1}'(enter={box1.EnterCount}) box2='{t2}'(enter={box2.EnterCount})");
+                if (!bonOk)
+                {
+                    _dispatcher.PendingStore.CancelActive(DateTimeOffset.UtcNow, "test_cleanup");
+                    _overlayForTestHide?.HideConfirmation();
+                }
             }
         }
+        finally
+        {
+            _policy.SetPolicyInMemory(savedPolicy3);
+            _dispatcher.PendingStore.CancelActive(DateTimeOffset.UtcNow, "test_cleanup");
+            _overlayForTestHide?.HideConfirmation();
+        }
+    }
+
+    private static void RunWindowsExecutorFixTestsRest(TextBox searchBox)
+    {
+        long hwnd = _window.Hwnd;
+        _window.Invoke(() => searchBox.Text = "orig");
 
         // --- approved batch: an untargeted type after clicking a benign input
         // follows that focus legitimately (identity-bound baseline allows it) ---
@@ -1524,76 +1687,92 @@ internal static class Program
             }
         }
 
-        // --- panel OFF: find-first batch with submit-search executes
-        // immediately through the RunDaemonBatch fast path (no pending) ---
-        {
-            var savedForOff = CloneTestPolicy(_policy.Policy);
-            var offPolicy = CloneTestPolicy(savedForOff);
-            offPolicy.RequireConfirmation = false;
-            _policy.SetPolicyInMemory(offPolicy);
-            try
-            {
-                _window.Invoke(() => searchBox.Text = "orig-off");
-                var offBatch = Send(new ImperiumRequest
-                {
-                    Command = "batch", Hwnd = hwnd,
-                    Steps = new List<ImperiumRequest>
-                    {
-                        new() { Command = "find", Hwnd = hwnd, Role = "Edit", Name = "Search box" },
-                        new() { Command = "search", Hwnd = hwnd, Name = "Search box", Text = "off query" }
-                    }
-                });
-                Check(offBatch.Ok && offBatch.CompletedSteps == 2 && _window.ReadText(searchBox) == "off query",
-                    "search: panel OFF find-first daemon batch runs find+submit-search immediately (RunDaemonBatch path)",
-                    $"ok={offBatch.Ok} code={offBatch.Code} err={offBatch.Error} completed={offBatch.CompletedSteps} text='{_window.ReadText(searchBox)}'");
-            }
-            finally
-            {
-                _policy.SetPolicyInMemory(savedForOff);
-                _dispatcher.PendingStore.CancelActive(DateTimeOffset.UtcNow, "test_cleanup");
-                _overlayForTestHide?.HideConfirmation();
-            }
-        }
+        // --- (panel OFF find-first batch submit-search is covered with Enter
+        // destination counters in RunSearchSubmitAndEnterTests, on a dedicated
+        // focusable window: the shared _window may be covered by another app,
+        // in which case the composite now correctly refuses before any click.) ---
 
-        // --- status reports the OS peak working set too, not only the current
-        // working set (QC: peak 100.x MiB was invisible to `imperium status`) ---
+        // --- status reports lifetime OS peak working set + separate peak
+        // flags/warnings (QC: peak 100.x MiB was invisible to `imperium status`) ---
         {
             var st = Send(new ImperiumRequest { Command = "status" });
-            bool ok = st.Ok && st.Data != null
+            bool hasPeak = st.Ok && st.Data != null
                 && st.Data.TryGetValue("peak_working_set_bytes", out var pObj) && pObj is long peak && peak > 0
                 && st.Data.TryGetValue("working_set_bytes", out var cObj) && cObj is long cur && peak >= cur
-                && st.Data.ContainsKey("peak_working_set_mb")
-                && st.Data.TryGetValue("peak_over_limit", out var poObj) && poObj is bool peakOver
+                && st.Data.TryGetValue("peak_working_set_mb", out var pmb) && pmb is double pmbD
+                && Math.Abs(pmbD - Math.Round(DaemonMemoryBudget.ToMb(peak), 1)) < 0.001
+                && st.Data.TryGetValue("peak_memory_over_limit", out var poObj) && poObj is bool peakOver
+                && peakOver == DaemonMemoryBudget.OverLimit(peak)
                 && st.Data.TryGetValue("memory_over_limit", out var moObj) && moObj is bool memOver
-                && memOver == (peakOver || cur > DaemonMemoryBudget.LimitBytes);
-            Check(ok,
-                "status: reports peak working set and bases memory_over_limit on max(current, peak)",
-                $"ok={st.Ok} peak={st.Data?.GetValueOrDefault("peak_working_set_mb")} cur={st.Data?.GetValueOrDefault("working_set_mb")} over={st.Data?.GetValueOrDefault("memory_over_limit")} peakOver={st.Data?.GetValueOrDefault("peak_over_limit")}");
+                && memOver == DaemonMemoryBudget.OverLimit(cur)
+                && st.Data.TryGetValue("peak_memory_warning", out var pwObj)
+                && (pwObj as string) == DaemonMemoryBudget.Warning(peak)
+                && st.Data.TryGetValue("memory_warning", out var mwObj)
+                && (mwObj as string) == DaemonMemoryBudget.Warning(cur);
+            Check(hasPeak,
+                "status: reports peak working set, peak_memory_over_limit and peak_memory_warning separately from current",
+                $"ok={st.Ok} peak={st.Data?.GetValueOrDefault("peak_working_set_mb")} cur={st.Data?.GetValueOrDefault("working_set_mb")} curOver={st.Data?.GetValueOrDefault("memory_over_limit")} peakOver={st.Data?.GetValueOrDefault("peak_memory_over_limit")} peakWarn={st.Data?.GetValueOrDefault("peak_memory_warning")}");
         }
 
-        // --- max_batch_steps cannot be bypassed through the find-first
-        // daemon batch fast path ---
+        // --- QC: PolicyGuard isolated constructor never reads the live policy
+        // file and never persists (even if UpdatePolicy/ApproveApp is called). ---
+        {
+            var isolatedGuard = new PolicyGuard(new PolicyConfig { BlockedApps = new() { "sentinel-from-test" } }, persistPolicy: false);
+            bool constructedFromArgument = isolatedGuard.Policy.BlockedApps.SequenceEqual(new[] { "sentinel-from-test" })
+                && !isolatedGuard.Policy.BlockedApps.Contains("blocked-live-app-must-not-load");
+            var before = PolicyFileStamp();
+            isolatedGuard.UpdatePolicy(new PolicyConfig { RequireConfirmation = true, BlockedApps = new() { "update-in-memory-only" } });
+            isolatedGuard.ApproveApp("some-app");
+            var after = PolicyFileStamp();
+            Check(constructedFromArgument && before == after && isolatedGuard.Policy.RequireConfirmation,
+                "policy isolation: isolated PolicyGuard uses in-memory policy only and never persists to live policy.json",
+                $"fromArg={constructedFromArgument} unchanged={before == after} first={before}");
+        }
+
+        // --- QC: max_batch_steps enforced by BOTH legacy and find-first
+        // daemon batch runners with ZERO input delivered (counter + text). ---
         {
             var savedPolicy = CloneTestPolicy(_policy.Policy);
             var tight = CloneTestPolicy(savedPolicy);
             tight.RequireConfirmation = false;
             tight.MaxBatchSteps = 2;
             _policy.SetPolicyInMemory(tight);
+            using var lw = new TestWindow(760, 120);
+            long lhwnd = lw.Hwnd;
+            var limitBtn = lw.AddCounterButton("LimitBtn");
+            var limitBox = lw.AddTextBox("LimitBox");
+            lw.Invoke(() => limitBox.Text = "untouched");
             try
             {
-                var overLimit = Send(new ImperiumRequest
+                var legacyOver = Send(new ImperiumRequest
                 {
-                    Command = "batch", Hwnd = hwnd,
+                    Command = "batch", Hwnd = lhwnd,
                     Steps = new List<ImperiumRequest>
                     {
-                        new() { Command = "find", Hwnd = hwnd, Role = "Edit", Name = "Search box" },
-                        new() { Command = "wait_for", Hwnd = hwnd, WaitFor = new ExpectSpec { Name = "Search box", TimeoutMs = 200 } },
-                        new() { Command = "wait_for", Hwnd = hwnd, WaitFor = new ExpectSpec { Name = "Search box", TimeoutMs = 200 } }
+                        new() { Command = "click", Hwnd = lhwnd, Name = "LimitBtn", Role = "Button", Semantic = true },
+                        new() { Command = "type", Hwnd = lhwnd, Name = "LimitBox", Role = "Edit", Text = "LEGACY-SHOULD-NOT-TYPE" },
+                        new() { Command = "click", Hwnd = lhwnd, Name = "LimitBtn", Role = "Button", Semantic = true }
                     }
                 });
-                Check(!overLimit.Ok && overLimit.Code == "batch_too_large",
-                    "batch: find-first fast path enforces max_batch_steps",
-                    $"ok={overLimit.Ok} code={overLimit.Code} err={overLimit.Error}");
+                Check(!legacyOver.Ok && legacyOver.Code == "batch_too_large"
+                      && limitBtn.Count == 0 && lw.ReadText(limitBox) == "untouched",
+                    "batch: legacy runner enforces max_batch_steps with ZERO input (no click, no type)",
+                    $"ok={legacyOver.Ok} code={legacyOver.Code} err={legacyOver.Error} clicks={limitBtn.Count} text='{lw.ReadText(limitBox)}'");
+
+                var findFirstOver = Send(new ImperiumRequest
+                {
+                    Command = "batch", Hwnd = lhwnd,
+                    Steps = new List<ImperiumRequest>
+                    {
+                        new() { Command = "find", Hwnd = lhwnd, Role = "Button", Name = "LimitBtn" },
+                        new() { Command = "click", Hwnd = lhwnd, Name = "LimitBtn", Role = "Button", Semantic = true },
+                        new() { Command = "type", Hwnd = lhwnd, Name = "LimitBox", Role = "Edit", Text = "FIND-FIRST-SHOULD-NOT-TYPE" }
+                    }
+                });
+                Check(!findFirstOver.Ok && findFirstOver.Code == "batch_too_large"
+                      && limitBtn.Count == 0 && lw.ReadText(limitBox) == "untouched",
+                    "batch: find-first daemon runner enforces max_batch_steps with ZERO input (no click, no type)",
+                    $"ok={findFirstOver.Ok} code={findFirstOver.Code} err={findFirstOver.Error} clicks={limitBtn.Count} text='{lw.ReadText(limitBox)}'");
             }
             finally
             {
@@ -1602,6 +1781,18 @@ internal static class Program
                 _overlayForTestHide?.HideConfirmation();
             }
         }
+    }
+
+    private static string PolicyFileStamp()
+    {
+        try
+        {
+            var path = ImperiumDefaults.PolicyFile;
+            if (!File.Exists(path)) return "missing";
+            var bytes = File.ReadAllBytes(path);
+            return $"{Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes))}|{File.GetLastWriteTimeUtc(path).Ticks}|{bytes.Length}";
+        }
+        catch { return "error"; }
     }
 
     // PolicyConfig.ClonePolicy is internal; JSON round-trip is the same
@@ -1677,11 +1868,15 @@ internal static class Program
         private readonly Thread _thread;
         private int _nextY = 10;
         private bool _secondColumn;
+        private readonly int _x;
+        private readonly int _y;
 
         public long Hwnd { get; private set; }
 
-        public TestWindow()
+        public TestWindow(int x = 120, int y = 120)
         {
+            _x = x;
+            _y = y;
             _thread = new Thread(RunMessageLoop) { IsBackground = true, Name = "TestWindowSTA" };
             _thread.SetApartmentState(ApartmentState.STA);
             _thread.Start();
@@ -1697,10 +1892,12 @@ internal static class Program
                 Application.SetCompatibleTextRenderingDefault(false);
                 _form = new Form
                 {
+                    Name = "ImperiumLoopTestsForm",
                     Text = "ImperiumLoopTests",
                     StartPosition = FormStartPosition.Manual,
-                    Location = new System.Drawing.Point(120, 120),
-                    Size = new System.Drawing.Size(640, 460)
+                    Location = new System.Drawing.Point(_x, _y),
+                    Size = new System.Drawing.Size(640, 460),
+                    KeyPreview = true
                 };
                 _form.Shown += (_, _) =>
                 {
@@ -1716,7 +1913,41 @@ internal static class Program
             }
         }
 
+        // A key-tracking box's KeyDown only fires when THAT control is focused,
+        // so EnterCount is per-control (decoy vs. actual search input).
+        public EnterTrackingBox AddTrackingTextBox(string accessibleName)
+        {
+            EnterTrackingBox box = null!;
+            Invoke(() =>
+            {
+                var tb = new TextBox
+                {
+                    AccessibleName = accessibleName,
+                    Width = 220,
+                    Location = NextLocation()
+                };
+                box = new EnterTrackingBox { Box = tb };
+                tb.KeyDown += (_, e) =>
+                {
+                    if (e.KeyCode == Keys.Enter && tb.Focused)
+                        box.IncrementEnter();
+                };
+                _form.Controls.Add(tb);
+            });
+            return box!;
+        }
+
+        internal sealed class EnterTrackingBox
+        {
+            public required TextBox Box { get; init; }
+            private int _enterCount;
+            public int EnterCount => Volatile.Read(ref _enterCount);
+            public void IncrementEnter() => Interlocked.Increment(ref _enterCount);
+        }
+
         public void Invoke(Action action) => _form.Invoke(action);
+
+        public void FocusControl(TextBox box) => Invoke(() => { box.Focus(); });
 
         public void BeginInvoke(Action action) => _form.BeginInvoke(action);
 

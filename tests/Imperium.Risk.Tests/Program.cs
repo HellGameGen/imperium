@@ -1471,6 +1471,21 @@ internal static class Program
             Check(DaemonMemoryBudget.Warning(50L * 1024 * 1024) == null
                   && (DaemonMemoryBudget.Warning(150L * 1024 * 1024) ?? "").Contains("100 MB"),
                 "ram: warning only when over budget", "");
+            Check(DaemonMemoryBudget.DescribePeak(100L * 1024 * 1024) == "daemon peak working set: 100.0 MB (limit 100 MB)"
+                  && DaemonMemoryBudget.DescribePeak((long)(100.82 * 1048576)) == "daemon peak working set: 100.8 MB (limit 100 MB)"
+                  && (DaemonMemoryBudget.Warning((long)(100.82 * 1048576)) ?? "").Contains("100.8 MB")
+                  && DaemonMemoryBudget.OverLimit((long)(100.82 * 1048576))
+                  && !DaemonMemoryBudget.OverLimit(100L * 1024 * 1024),
+                "ram: peak status helper formats lifetime peak and flags >100 MB budget (100.82 -> 100.8 MB)",
+                DaemonMemoryBudget.DescribePeak((long)(100.82 * 1048576)));
+            var peakLines = DaemonMemoryBudget.StatusLines(94L * 1048576, (long)(100.82 * 1048576), hasPeak: true);
+            var normalLines = DaemonMemoryBudget.StatusLines(94L * 1048576, 99L * 1048576, hasPeak: true);
+            Check(peakLines.Any(l => l.Contains("daemon working set: 94.0 MB")) && peakLines.Any(l => l.StartsWith("PEAK: WARNING:") && l.Contains("100.8 MB"))
+                  && !peakLines.Any(l => l.StartsWith("WARNING:"))
+                  && normalLines.Any(l => l.Contains("daemon peak working set: 99.0 MB")) && !normalLines.Any(l => l.StartsWith("PEAK:"))
+                  && !DaemonMemoryBudget.StatusLines(94L * 1048576, 0, hasPeak: false).Any(l => l.Contains("peak")),
+                "ram: status lines show current 94.0 MB under budget but PEAK-flag the 100.82 MB lifetime peak",
+                string.Join(" | ", peakLines));
             Check(AutostartPolicy.BuildValueData(@"C:\Imperium\Imperium.Daemon.exe") == "\"C:\\Imperium\\Imperium.Daemon.exe\"",
                 "autostart: value data is the quoted exe path", AutostartPolicy.BuildValueData(@"C:\Imperium\Imperium.Daemon.exe"));
             Check(AutostartPolicy.BuildValueData("") == "" && !AutostartPolicy.IsEnabled(null)

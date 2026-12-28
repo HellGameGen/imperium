@@ -458,6 +458,29 @@ public static class DaemonMemoryBudget
     public static string Describe(long workingSetBytes) =>
         string.Create(CultureInfo.InvariantCulture,
             $"daemon working set: {ToMb(workingSetBytes):F1} MB (limit {LimitMb} MB)");
+
+    /// <summary>Lifetime peak (OS PeakWorkingSet64) line for `imperium status`:
+    /// current working set can drop below the budget after a transient spike,
+    /// so the peak is reported and flagged separately.</summary>
+    public static string DescribePeak(long peakWorkingSetBytes) =>
+        string.Create(CultureInfo.InvariantCulture,
+            $"daemon peak working set: {ToMb(peakWorkingSetBytes):F1} MB (limit {LimitMb} MB)");
+
+    /// <summary>Pure lines printed by `imperium status`: current working set
+    /// plus the lifetime OS peak (and each one's own over-budget warning).
+    /// Current can sit under budget after a transient gate-on spike, so the
+    /// peak is always shown and flagged on its own.</summary>
+    public static List<string> StatusLines(long workingSetBytes, long peakWorkingSetBytes, bool hasPeak)
+    {
+        var lines = new List<string> { Describe(workingSetBytes) };
+        if (Warning(workingSetBytes) is string w) lines.Add(w);
+        if (hasPeak)
+        {
+            lines.Add(DescribePeak(peakWorkingSetBytes));
+            if (Warning(peakWorkingSetBytes) is string pw) lines.Add("PEAK: " + pw);
+        }
+        return lines;
+    }
 }
 
 /// <summary>Pure autostart decisions (HKCU Run registration): value name,

@@ -6,6 +6,7 @@ internal sealed class PolicyGuard
 {
     private readonly object _lock = new();
     private PolicyConfig _policy;
+    private readonly bool _persistPolicy;
     private volatile bool _stopped;
     private int _actingDepth;
     private CancellationTokenSource _actionCts = new();
@@ -14,6 +15,16 @@ internal sealed class PolicyGuard
     public PolicyGuard()
     {
         _policy = SessionStore.LoadPolicy();
+        _persistPolicy = true;
+    }
+
+    /// <summary>Test seam: start from an explicit in-memory policy and never
+    /// read or write %LOCALAPPDATA%/Imperium/policy.json. Production uses the
+    /// default constructor, which loads and persists through SessionStore.</summary>
+    internal PolicyGuard(PolicyConfig initialPolicy, bool persistPolicy = false)
+    {
+        _policy = initialPolicy;
+        _persistPolicy = persistPolicy;
     }
 
     public PolicyConfig Policy
@@ -31,13 +42,14 @@ internal sealed class PolicyGuard
         lock (_lock)
         {
             _policy = updated;
-            SessionStore.SavePolicy(_policy);
+            if (_persistPolicy) SessionStore.SavePolicy(_policy);
         }
     }
 
     /// <summary>Test seam: replace the in-memory policy WITHOUT writing
-    /// %LOCALAPPDATA%/Imperium/policy.json. Loop/GateAttack tests use this so
-    /// a test run never rewrites the user's live policy file (QC finding).</summary>
+    /// %LOCALAPPDATA%/Imperium/policy.json. Loop/GateAttack tests use an
+    /// isolated PolicyGuard(initialPolicy, persistPolicy:false) plus this
+    /// method so a test run never reads or rewrites the user's live policy.</summary>
     internal void SetPolicyInMemory(PolicyConfig updated)
     {
         lock (_lock) _policy = updated;
@@ -50,7 +62,7 @@ internal sealed class PolicyGuard
             if (!_policy.AllowedApps.Any(a => a.Equals(appName, StringComparison.OrdinalIgnoreCase)))
                 _policy.AllowedApps.Add(appName);
             _policy.BlockedApps.RemoveAll(a => a.Equals(appName, StringComparison.OrdinalIgnoreCase));
-            SessionStore.SavePolicy(_policy);
+            if (_persistPolicy) SessionStore.SavePolicy(_policy);
         }
     }
 
@@ -59,7 +71,7 @@ internal sealed class PolicyGuard
         lock (_lock)
         {
             _policy.AllowedApps.RemoveAll(a => a.Equals(appName, StringComparison.OrdinalIgnoreCase));
-            SessionStore.SavePolicy(_policy);
+            if (_persistPolicy) SessionStore.SavePolicy(_policy);
         }
     }
 

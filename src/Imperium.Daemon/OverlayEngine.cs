@@ -54,6 +54,13 @@ internal sealed class OverlayEngine : IDisposable
     private RectInfo? _confirmApproveRect;
     private RectInfo? _confirmRejectRect;
     private long _confirmTickMs;
+    // Last confirmation-panel render state: the panel only changes visually
+    // once per countdown second or when the Approve lockout flips, so
+    // TickAndRender can skip redundant 60 FPS bitmap allocations while the
+    // panel is shown (gate-on working-set trim).
+    private ConfirmPanel? _confirmRenderedPanel;
+    private long _confirmRenderedSec = long.MinValue;
+    private bool _confirmRenderedApproveReady;
 
     private Action? _onRequestExit;
     private NotifyIcon? _trayIcon;
@@ -603,6 +610,7 @@ internal sealed class OverlayEngine : IDisposable
                     _confirmApproveRect = null;
                     _confirmRejectRect = null;
                     confirm = null;
+                    _dirty = true; // ensure the expired panel is hidden on this tick
                 }
             }
             expanded = _islandExpanded;
@@ -644,23 +652,50 @@ internal sealed class OverlayEngine : IDisposable
             // Acting needs the live elapsed counter each tick.
         }
 
+        // Memory trim: while a confirmation panel is visible the 16 ms timer
+        // stays running to notice the next countdown second / expiry, but the
+        // panel bitmap only changes once per second (or when the Approve
+        // lockout flips). Skip re-rendering the island and confirm layered
+        // bitmaps on every tick when nothing visibly changed — previously
+        // each 16 ms tick allocated a fresh ConfirmForm bitmap + GDI objects
+        // and an island bitmap, inflating the gate-on working-set peak.
+        bool confirmNeedsRender = false;
+        long confirmSec = long.MinValue;
+        bool confirmApproveReady = false;
+        if (confirm != null)
+        {
+            confirmSec = ConfirmCountdown.RemainingSeconds(confirm.ExpiresAtMs, now);
+            confirmApproveReady = now >= confirm.ApproveAtMs;
+            confirmNeedsRender = _dirty
+                || !ReferenceEquals(confirm, _confirmRenderedPanel)
+                || confirmSec != _confirmRenderedSec
+                || confirmApproveReady != _confirmRenderedApproveReady;
+        }
+        bool islandNeedsRender = _dirty || animating || islandSnap.Mode == IslandMode.Acting;
+        bool confirmVisible = _confirmForm != null && !_confirmForm.IsDisposed && _confirmForm.Visible;
+        if (!islandNeedsRender && !confirmNeedsRender && !(confirm == null && confirmVisible))
+            return;
+
         _dirty = false;
 
         // Island frame.
-        try
+        if (islandNeedsRender)
         {
-            var screenRect = new RectInfo
+            try
             {
-                X = _form.Origin.X,
-                Y = _form.Origin.Y,
-                Width = _form.Width,
-                Height = _form.Height
-            };
-            using var bmp = _form.RenderIslandBitmap(screenRect, islandSnap, logSnap,
-                _policy.IsStopped, gateLine, now);
-            if (bmp != null) _form.PresentLayeredBitmap(bmp);
+                var screenRect = new RectInfo
+                {
+                    X = _form.Origin.X,
+                    Y = _form.Origin.Y,
+                    Width = _form.Width,
+                    Height = _form.Height
+                };
+                using var bmp = _form.RenderIslandBitmap(screenRect, islandSnap, logSnap,
+                    _policy.IsStopped, gateLine, now);
+                if (bmp != null) _form.PresentLayeredBitmap(bmp);
+            }
+            catch { }
         }
-        catch { }
 
         // Confirmation frame (separate window), with fresh button rects.
         // Show BEFORE PresentLayeredBitmap: UpdateLayeredWindow on a
@@ -668,13 +703,16 @@ internal sealed class OverlayEngine : IDisposable
         // the panel stayed invisible in screenshots even when rendered.
         // Bounds are pinned to the panel rect (bottom-center) here, on the
         // UI thread, so Show() lands at the right place on every frame.
-        if (confirm != null && _confirmForm != null && !_confirmForm.IsDisposed)
+        if (confirm != null && _confirmForm != null && !_confirmForm.IsDisposed && confirmNeedsRender)
         {
             try
             {
                 using var cbmp = _confirmForm.Render(confirm, now, out var approve, out var reject);
                 if (!_confirmForm.Visible) _confirmForm.Show();
                 _confirmForm.PresentLayeredBitmap(cbmp);
+                _confirmRenderedPanel = confirm;
+                _confirmRenderedSec = confirmSec;
+                _confirmRenderedApproveReady = confirmApproveReady;
                 lock (_stateLock)
                 {
                     if (ReferenceEquals(_confirmPanel, confirm))
@@ -686,9 +724,11 @@ internal sealed class OverlayEngine : IDisposable
             }
             catch { }
         }
-        else if (_confirmForm != null && !_confirmForm.IsDisposed && _confirmForm.Visible)
+        else if (confirm == null && _confirmForm != null && !_confirmForm.IsDisposed && _confirmForm.Visible)
         {
             try { _confirmForm.Hide(); } catch { }
+            _confirmRenderedPanel = null;
+            _confirmRenderedSec = long.MinValue;
         }
     }
 

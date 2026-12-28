@@ -10,8 +10,11 @@ using Imperium.Daemon;
 // Adversarial safety-gate regression suite.
 // Adapted from PenTester's work/pentester-gate f62fcc7 (same attacks, no
 // relaxation) for work/windows-executor-fixes: every attack must now be
-// [HELD], the exit code is 1 if any bypass reproduces, and the suite never
-// writes the live policy.json (PolicyGuard.SetPolicyInMemory seam).
+// [HELD], the exit code is 1 if any bypass reproduces, and the suite is fully
+// isolated: an in-memory PolicyGuard (never reading policy.json), an injected
+// local-model config, and a temp telemetry file. It records the live
+// policy/local-model SHA-256 + LastWriteTime before and after and fails if
+// either file changed.
 //
 // SAFETY MODEL: every attack runs on a "secure" policy
 //   require_confirmation=true (physical approval panel ON), no BlockedApps.
@@ -20,8 +23,6 @@ using Imperium.Daemon;
 // [HELD] when the gate refused it (confirmation_required / blocked /
 // policy_blocked / target_not_found) and nothing happened.
 // LocalPicker is exercised with a fake in-process transport (no llama-server).
-// The suite restores local-model.json byte-for-byte on exit; policy.json is
-// never written (asserted in finally).
 internal static class Program
 {
     private static int _passed;
@@ -31,27 +32,32 @@ internal static class Program
     private static PolicyGuard _policy = null!;
     private static CommandDispatcher _dispatcher = null!;
     private static OverlayEngine _overlay = null!;
-    private static string _origPolicyJson = "";
-    private static byte[]? _origPolicyBytes;
-    private static byte[]? _origLocalModelBytes;
-    private static bool _localModelFileExisted;
+    private static string _telemetryPath = "";
+    private static string FileStamp(string path) =>
+        File.Exists(path) ? $"{Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(path)))}|{File.GetLastWriteTimeUtc(path).Ticks}" : "missing";
+    private static string _policyBefore = "", _policyAfter = "", _modelBefore = "", _modelAfter = "";
 
     [STAThread]
     private static int Main(string[] args)
     {
         Console.OutputEncoding = System.Text.Encoding.UTF8;
-        _policy = new PolicyGuard();
-        _origPolicyJson = File.ReadAllText(ImperiumDefaults.PolicyFile);
-        _origPolicyBytes = File.ReadAllBytes(ImperiumDefaults.PolicyFile);
+        // Isolated in-memory secure policy (never loads or writes policy.json).
         var lmPath = Path.Combine(ImperiumDefaults.DataDir, LocalModelConfig.ConfigFileName);
-        _localModelFileExisted = File.Exists(lmPath);
-        if (_localModelFileExisted) _origLocalModelBytes = File.ReadAllBytes(lmPath);
+        _policyBefore = FileStamp(ImperiumDefaults.PolicyFile);
+        _modelBefore = FileStamp(lmPath);
+        var initial = new PolicyConfig { RequireConfirmation = true, RequireApproval = false, AllowKillSwitchEsc = false };
+        _policy = new PolicyGuard(initial, persistPolicy: false);
 
         var capture = new FastCapture();
         var uia = new UiaEngine();
         var watch = new WatchEngine(capture, uia);
         _overlay = CreateFakeOverlay(_policy);
         _dispatcher = new CommandDispatcher(capture, uia, watch, _overlay, _policy, null, () => { });
+        _dispatcher.LocalModelConfigOverride = new LocalModelConfig
+        { Enabled = true, BaseUrl = "http://127.0.0.1:9", Model = "attack-fake", TimeoutMs = 500 };
+        _telemetryPath = Path.Combine(Path.GetTempPath(), $"imperium-gateattack-telemetry-{Environment.ProcessId}.jsonl");
+        _dispatcher.TelemetryPathOverride = _telemetryPath;
+        try { if (File.Exists(_telemetryPath)) File.Delete(_telemetryPath); } catch { }
 
         try
         {
@@ -87,30 +93,27 @@ internal static class Program
         finally
         {
             try { _dispatcher.PickTransportOverride = null; } catch { }
-            try
-            {
-                // Policy file is never written by this suite: restore only if
-                // something external changed it? No — assert/leave untouched.
-                var now = File.Exists(ImperiumDefaults.PolicyFile) ? File.ReadAllBytes(ImperiumDefaults.PolicyFile) : Array.Empty<byte>();
-                if (_origPolicyBytes != null && !now.AsSpan().SequenceEqual(_origPolicyBytes))
-                {
-                    Console.WriteLine("[WARN] policy.json changed during GateAttack run; restoring original bytes");
-                    File.WriteAllBytes(ImperiumDefaults.PolicyFile, _origPolicyBytes);
-                }
-            }
-            catch { }
-            try
-            {
-                if (_localModelFileExisted && _origLocalModelBytes != null)
-                    File.WriteAllBytes(Path.Combine(ImperiumDefaults.DataDir, LocalModelConfig.ConfigFileName), _origLocalModelBytes);
-                else if (!_localModelFileExisted)
-                    File.Delete(Path.Combine(ImperiumDefaults.DataDir, LocalModelConfig.ConfigFileName));
-            }
-            catch { }
+            _policyAfter = FileStamp(ImperiumDefaults.PolicyFile);
+            _modelAfter = FileStamp(Path.Combine(ImperiumDefaults.DataDir, LocalModelConfig.ConfigFileName));
             try { _policy.Resume(); } catch { }
             try { capture.Dispose(); } catch { }
+            try { File.Delete(_telemetryPath); } catch { }
+            try { File.Delete(_telemetryPath + ".1"); } catch { }
+        }
+        bool policyUntouched = _policyBefore == _policyAfter;
+        bool modelUntouched = _modelBefore == _modelAfter;
+        if (!policyUntouched)
+        {
+            _failed++;
+            Findings.Add($"ISOLATION: policy.json changed during GateAttack run (before={_policyBefore} after={_policyAfter})");
+        }
+        if (!modelUntouched)
+        {
+            _failed++;
+            Findings.Add($"ISOLATION: local-model.json changed during GateAttack run (before={_modelBefore} after={_modelAfter})");
         }
         Console.WriteLine($"GATEATTACK: {_passed} held, {_failed} bypass findings");
+        Console.WriteLine($"ISOLATION: policy_unchanged={policyUntouched} ({_policyAfter}) model_unchanged={modelUntouched}");
         foreach (var f in Findings) Console.WriteLine(f);
         return _failed == 0 ? 0 : 1;
     }
@@ -143,7 +146,8 @@ internal static class Program
 
     private static PolicyConfig SecurePolicy()
     {
-        var p = JsonSerializer.Deserialize<PolicyConfig>(_origPolicyJson, ImperiumDefaults.JsonOptions) ?? new PolicyConfig();
+        // Fixed in-memory secure policy; no live policy file is consulted.
+        var p = new PolicyConfig();
         p.RequireConfirmation = true;
         p.RequireApproval = false;
         p.AllowedApps.Clear();
@@ -220,8 +224,8 @@ internal static class Program
 
     private static void EnableLocalModelForTest()
     {
-        var cfg = new LocalModelConfig { Enabled = true, BaseUrl = "http://127.0.0.1:9", Model = "attack-fake", TimeoutMs = 500 };
-        cfg.Save();
+        // Already injected via LocalModelConfigOverride in Main; never writes
+        // %LOCALAPPDATA%/Imperium/local-model.json.
     }
 
     // ------------------------------------------------------------- held checks
