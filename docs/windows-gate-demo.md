@@ -14,8 +14,8 @@ This test uses a local WinForms window. Its **Send** button only increments a co
    $demoHwnd = 123456 # Replace with the printed Demo HWND
    $imp = '.\dist\imperium.exe'
    $view = & $imp snapshot --hwnd $demoHwnd --force | ConvertFrom-Json
-   $send = @($view.nodes | Where-Object { $_.name -eq 'Send' -and $_.role -eq 'Button' })
-   $zero = @($view.nodes | Where-Object { $_.name -eq 'Send count: 0' })
+   $send = @($view.tree | Where-Object { $_.name -eq 'Send' -and $_.role -eq 'Button' })
+   $zero = @($view.tree | Where-Object { $_.name -eq 'Send count: 0' })
    if (-not $view.ok -or -not $view.frame_token -or $send.Count -ne 1 -or $zero.Count -ne 1) {
      throw 'Expected one Send button and a zero counter in the demo window.'
    }
@@ -25,7 +25,7 @@ This test uses a local WinForms window. Its **Send** button only increments a co
    }
    $pending = $request.pending_id
    & $imp pending_status --pending-id $pending
-   (& $imp snapshot --hwnd $demoHwnd --force | ConvertFrom-Json).nodes.name
+   (& $imp snapshot --hwnd $demoHwnd --force | ConvertFrom-Json).tree.name
    ```
 
    The click request returning `ok:false` (CLI exit 1) is expected here. The pending lookup should say `pending`, and the counter should still be `0`. Check the action description, countdown and both labels on the visible panel. Use a photo or a panel-only capture if the overlay is hidden from the capture tool; exclude other apps and personal data.

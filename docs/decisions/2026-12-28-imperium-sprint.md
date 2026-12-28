@@ -532,8 +532,10 @@ gate that actually holds.
    to a real recipient, picked the first title-matched "Attach" control, and
    the demo doc filtered `$view.nodes` while the JSON returns `tree`. README
    implied risky actions always pause (confirmation defaults off).
-   **Status: not yet fixed** — explicitly carried to Round 3/owner decisions;
-   the `nodes`→`tree` mismatch is still open in the demo doc.
+   **Status: doc fixes applied 2026-12-28 (background round)** — the demo doc
+   now reads `$view.tree` (3 places) and the README's opening sentence states
+   the panel is opt-in — pending QC re-review. The recipes remain carried to
+   Round 3/owner decisions.
 
 ### 10.5 What "finished" still requires
 
@@ -546,3 +548,63 @@ gate that actually holds.
   verdict — green tests (already true on branch snapshots), demo speed
   (mechanical round trips ∼150 ms; the real-app demo remains unmeasured),
   memory (currently failing).
+
+## 11. Round 3 work log — background session (appended 2026-12-28, UTC)
+
+Standing instruction for this session: file, terminal, and headless test work
+only — no computer use, no foreground, no on-screen clicking or typing, no
+merge, no push. Any live test or demo needing the screen or the owner's
+attention stops before it and is posted in the channel as "ready to test".
+
+### 11.1 Heads re-verified at session start (Documenter, file/terminal only)
+
+- Windows Coder: `work/windows-executor-fixes` at `55e6d9e` — Round 3 not
+  started on that branch yet.
+- Linux Coder: `work/linux-executor-fixes` at `9b346d1` (new: `fa630f8` plus
+  "Linux CLI: short help flag `-h` is not swallowed as an option value").
+  Awaiting QC; **live AT-SPI2 still unverified** (fixtures + loopback fake
+  D-Bus only). Documenter did not re-run its suites.
+- Tester: `work/tester-metrics` at `84584e6` ("Add Round 3 headless
+  verification note") on top of `92317e9`. Not re-run by the Documenter.
+- PenTester: `work/pentester-gate` at `809079d` ("Round 3 headless gate
+  checks: filler/tag label normalization, sign-out separators, launch prompt
+  truncation") on top of `eda309e`. That report claims headless checks only —
+  no live UI, no screen interaction. Not re-run by the Documenter; its
+  findings are QC's to verify, and its numbers are not restated here.
+- Documenter: `ad2d9e4`, worktree clean at session start.
+
+### 11.2 Documenter changes this session (pending QC re-review)
+
+- `docs/windows-gate-demo.md`: `$view.nodes` → `$view.tree` (3 places; the
+  Tester-flagged defect — snapshot JSON returns `tree`). The demo itself
+  (daemon, visible panel, physical mouse) was **not** run.
+- `README.md` line 3: now states the confirmation panel is opt-in
+  (`require_confirmation=true`, off by default) and that with it off, risky
+  actions execute immediately with the response saying so. Verified against
+  `src/Imperium.Core/Models.cs` ("opt-in, default OFF") before writing.
+- This section (11) and the Section 10.4 item-5 status line.
+
+### 11.3 Ready-to-test list (stopped before any live step; needs the owner)
+
+The following remain open and each needs screen/owner involvement. **The
+Documenter is ready to proceed with these only when the owner says so** (e.g.:
+"Ikael, I'm back — run the live tests"):
+
+1. **Windows Round 3 live verification** — memory re-measure (gate-on and
+   extended gate-off lifetime peaks vs. 100 MiB), focus/destination proof with
+   forced focus loss, approval panel countdown/Approve-unlock/expiry redraw.
+   Needs: the desktop free of other work, daemon runs against test windows.
+2. **Physical approval demo** (`docs/windows-gate-demo.md`): visible approval
+   panel, one physical Reject and one physical Approve with the mouse, counter
+   `0 → 1`. Needs the owner at the mouse; the Documenter does not script the
+   physical confirmation.
+3. **Real-app demo** (Brave/Wikipedia/GitHub/Spotify, real Gmail): never run;
+   needs the screen and real accounts. Out of scope until the owner agrees.
+4. **Live Linux AT-SPI2**: needs a Linux desktop; the current host is Windows.
+
+### 11.4 Still pending after this session
+
+- QC verdicts on: Linux `9b346d1`, PenTester `809079d`, Tester `84584e6`,
+  Windows Round 3 commits (when they exist), and the Documenter changes in
+  11.2. Integration remains on hold until QC passes every branch; no merge, no
+  push.

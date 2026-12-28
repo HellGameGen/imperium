@@ -1,6 +1,6 @@
 # Imperium
 
-**Semantic-first Windows desktop control for AI agents.** Inspect the UI Automation tree, act on the element you observed, and verify the outcome. Actions classified as risky pause for a physical mouse click on a local approval panel; images are optional, not a continuous stream. Imperium runs on .NET 10 and exposes MCP stdio, a CLI and loopback HTTP/WebSocket. The repository also contains a minimal Linux AT-SPI2 executor.
+**Semantic-first Windows desktop control for AI agents.** Inspect the UI Automation tree, act on the element you observed, and verify the outcome. When the physical-confirmation panel is enabled (`require_confirmation=true`; opt-in, off by default), actions classified as risky pause for a physical mouse click on a local approval panel — with the panel off they execute immediately, and the response says so; images are optional, not a continuous stream. Imperium runs on .NET 10 and exposes MCP stdio, a CLI and loopback HTTP/WebSocket. The repository also contains a minimal Linux AT-SPI2 executor.
 
 ## Status
 
