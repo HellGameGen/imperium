@@ -52,20 +52,33 @@ internal sealed partial class CommandDispatcher
         string inFlightState = "none";
         string? failCode = null, failError = null;
         var batchSw = Stopwatch.StartNew();
-        FastSequenceRunner.UiaWake? pendingWake = null;
-        long wakeHwnd = 0;
-
-        try
+        // ONE UIA wake subscription per window, kept in FastSequenceRunner's
+        // bounded process-wide wake cache across batches. Both Add and Remove
+        // of UIA event handlers on a Chromium window can block for seconds
+        // (Executor retest: ~4 s on two tab clicks; a later live run showed
+        // ~4 s again on handler removal at batch end). The wake exists before
+        // the first dispatch on a window; events only Set() its signal and
+        // predicates are always re-read fresh, so cached handlers are safe.
+        var wakes = new Dictionary<long, FastSequenceRunner.UiaWake>();
+        FastSequenceRunner.UiaWake GetWake(long h, ref double wakeMs)
         {
-            for (int i = 0; i < steps.Count; i++)
+            if (wakes.TryGetValue(h, out var existing)) return existing;
+            var (w, created, setupMs) = FastSequenceRunner.GetCachedWake(h);
+            w.ResetForBatch();
+            if (created) wakeMs = Math.Round(wakeMs + setupMs, 2);
+            wakes[h] = w;
+            return w;
+        }
+
+        for (int i = 0; i < steps.Count; i++)
+        {
+            if (_policy.IsStopped)
             {
-                if (_policy.IsStopped)
-                {
-                    failCode = "stopped";
-                    failError = "Imperium is stopped by the kill-switch; fast batch halted (nothing further dispatched).";
-                    break;
-                }
-                var raw = steps[i];
+                failCode = "stopped";
+                failError = "Imperium is stopped by the kill-switch; fast batch halted (nothing further dispatched).";
+                break;
+            }
+            var raw = steps[i];
                 var scmd = (raw.Command ?? string.Empty).Trim().ToLowerInvariant();
                 var step = CloneStepForBatch(raw, req);
                 // Approved-baseline identity is always the ORIGINAL step
@@ -77,7 +90,8 @@ internal sealed partial class CommandDispatcher
 
                 double stepStart = Math.Round(batchSw.Elapsed.TotalMilliseconds, 2);
                 var stepSw = Stopwatch.StartNew();
-                double resolveMs = 0, gateMs = 0, dispatchMs = 0, settleMs = 0;
+                double resolveMs = 0, gateMs = 0, dispatchMs = 0, settleMs = 0, wakeMs = 0;
+                string? stepToken = null;
                 int polls = 0, events = 0;
                 bool? scopedUsed = null, titleWait = null;
                 int? changedPixels = null;
@@ -107,10 +121,7 @@ internal sealed partial class CommandDispatcher
                     int tmo = scmd == "wait_for"
                         ? TargetWaiter.ClampWaitTargetMs(cond.TimeoutMs ?? req.TimeoutMs ?? 15000)
                         : TargetWaiter.ClampExpectTimeoutMs(cond.TimeoutMs);
-                    var wake = pendingWake != null && wakeHwnd == hwnd && hwnd != 0
-                        ? pendingWake
-                        : FastSequenceRunner.UiaWake.SubscribeWindow(hwnd);
-                    if (!ReferenceEquals(wake, pendingWake)) { pendingWake?.Dispose(); pendingWake = wake; wakeHwnd = hwnd; }
+                    var wake = GetWake(hwnd, ref wakeMs);
                     titleWait = FastWaitPolicy.HasTitleCriteria(cond) && !FastWaitPolicy.HasNodeCriteria(cond);
                     var w = runner.WaitForPredicate(hwnd, cond, wake, tmo,
                         FastSequenceRunner.DefaultPollMs, step.MaxNodes ?? 3000);
@@ -147,6 +158,7 @@ internal sealed partial class CommandDispatcher
                         new Dictionary<string, object?>
                         {
                             ["spawn_ms"] = 0, ["resolve_ms"] = 0, ["gate_ms"] = 0,
+                            ["wake_ms"] = wakeMs,
                             ["dispatch_ms"] = 0, ["settle_ms"] = settleMs, ["llm_ms"] = 0,
                             ["total_ms"] = Math.Round(stepSw.Elapsed.TotalMilliseconds, 2),
                             ["polls"] = polls, ["uia_events"] = events, ["title_wait"] = titleWait,
@@ -203,13 +215,9 @@ internal sealed partial class CommandDispatcher
                         failError = "Fast action step has no resolvable target window.";
                         break;
                     }
-                    // Wake subscription: keep the one subscribed BEFORE the
-                    // previous action for wait-until-target loops; otherwise
-                    // subscribe now (before scanning).
-                    var wake = pendingWake != null && wakeHwnd == hwnd
-                        ? pendingWake
-                        : FastSequenceRunner.UiaWake.SubscribeWindow(hwnd);
-                    if (!ReferenceEquals(wake, pendingWake)) { pendingWake?.Dispose(); pendingWake = wake; wakeHwnd = hwnd; }
+                    // Wake gate: reuse this batch window's single subscription
+                    // (created before the first dispatch on the window).
+                    var wake = GetWake(hwnd, ref wakeMs);
                     int waitBudget = TargetWaiter.ClampWaitTargetMs(step.WaitTargetMs ?? 0);
                     var resolveSw = Stopwatch.StartNew();
                     UiaEngine.CachedEntry? entry = null;
@@ -229,12 +237,14 @@ internal sealed partial class CommandDispatcher
                             entry = _uia.Resolve(hwnd, id: match.Node.Id, frameToken: token);
                             liveSw.Stop();
                             resolveMs += liveSw.Elapsed.TotalMilliseconds;
-                            if (entry != null) { resolvedToken = token; break; }
+                            if (entry != null) { resolvedToken = token; stepToken = token; break; }
+                            _uia.ReleaseToken(token);
                             rcode = "target_not_found";
                             rerr = $"Matched element '{match.Node.Name}' could not be re-resolved live; refusing.";
                         }
                         else
                         {
+                            _uia.ReleaseToken(token);
                             rcode = match.Code ?? "target_not_found";
                             rerr = match.Error;
                             if (rcode != "target_not_found") break;
@@ -255,6 +265,7 @@ internal sealed partial class CommandDispatcher
                             new Dictionary<string, object?>
                             {
                                 ["spawn_ms"] = 0, ["resolve_ms"] = resolveMs, ["gate_ms"] = 0,
+                                ["wake_ms"] = wakeMs,
                                 ["dispatch_ms"] = 0, ["settle_ms"] = 0, ["llm_ms"] = 0,
                                 ["total_ms"] = Math.Round(stepSw.Elapsed.TotalMilliseconds, 2),
                                 ["polls"] = polls, ["uia_events"] = events, ["scoped"] = resolvedScoped,
@@ -294,23 +305,20 @@ internal sealed partial class CommandDispatcher
                         new Dictionary<string, object?>
                         {
                             ["spawn_ms"] = 0, ["resolve_ms"] = resolveMs, ["gate_ms"] = gateMs,
+                            ["wake_ms"] = wakeMs,
                             ["dispatch_ms"] = 0, ["settle_ms"] = 0, ["llm_ms"] = 0,
                             ["total_ms"] = Math.Round(stepSw.Elapsed.TotalMilliseconds, 2),
                             ["polls"] = polls, ["uia_events"] = events, ["scoped"] = scopedUsed
                         }));
+                    _uia.ReleaseToken(stepToken);
                     failCode = sresp.Code;
                     failError = sresp.Error;
                     inFlightState = "none"; // gate refused before any dispatch
                     break;
                 }
 
-                // ---- Subscribe UIA wake BEFORE dispatch ----
-                if (hwnd != 0)
-                {
-                    pendingWake?.Dispose();
-                    pendingWake = FastSequenceRunner.UiaWake.SubscribeWindow(hwnd);
-                    wakeHwnd = hwnd;
-                }
+                // ---- Ensure the batch window's UIA wake exists BEFORE dispatch ----
+                if (hwnd != 0) GetWake(hwnd, ref wakeMs);
 
                 // ---- Dispatch ----
                 var dispatchSw = Stopwatch.StartNew();
@@ -369,16 +377,15 @@ internal sealed partial class CommandDispatcher
                 dispatchSw.Stop();
                 if (inFlightState != "unknown" && scmd != "drag")
                     dispatchMs = Math.Round(dispatchSw.Elapsed.TotalMilliseconds, 2);
+                // The fresh frame token was needed only for this one dispatch;
+                // drop it now (it is never reused by a later step).
+                _uia.ReleaseToken(stepToken);
 
                 // ---- Settle: postcondition verify (event-woken predicate) ----
                 bool postVerified = sresp.Ok;
-                bool wasDispatched = !string.Equals(inFlightState, "none", StringComparison.Ordinal)
-                    || (sresp.Code != "target_not_found" && sresp.Code != "invalid_fast_step")
-                    || sresp.Ok;
                 if (sresp.Ok && hasExpect)
                 {
-                    var predWake = pendingWake ?? (hwnd != 0 ? FastSequenceRunner.UiaWake.SubscribeWindow(hwnd) : null);
-                    if (predWake != null && !ReferenceEquals(predWake, pendingWake)) { pendingWake?.Dispose(); pendingWake = predWake; wakeHwnd = hwnd; }
+                    var predWake = hwnd != 0 ? GetWake(hwnd, ref wakeMs) : null;
                     var w = runner.WaitForPredicate(hwnd, expect!, predWake, expectTimeout,
                         FastSequenceRunner.DefaultPollMs, step.MaxNodes ?? 3000);
                     settleMs = Math.Round(settleMs + w.ElapsedMs, 2);
@@ -434,6 +441,7 @@ internal sealed partial class CommandDispatcher
                         new Dictionary<string, object?>
                         {
                             ["spawn_ms"] = 0, ["resolve_ms"] = resolveMs, ["gate_ms"] = gateMs,
+                            ["wake_ms"] = wakeMs,
                             ["dispatch_ms"] = dispatchMs, ["settle_ms"] = settleMs, ["llm_ms"] = 0,
                             ["total_ms"] = Math.Round(stepSw.Elapsed.TotalMilliseconds, 2),
                             ["polls"] = polls, ["uia_events"] = events, ["scoped"] = scopedUsed,
@@ -453,6 +461,7 @@ internal sealed partial class CommandDispatcher
                     new Dictionary<string, object?>
                     {
                         ["spawn_ms"] = 0, ["resolve_ms"] = resolveMs, ["gate_ms"] = gateMs,
+                        ["wake_ms"] = wakeMs,
                         ["dispatch_ms"] = dispatchMs, ["settle_ms"] = settleMs, ["llm_ms"] = 0,
                         ["total_ms"] = Math.Round(stepSw.Elapsed.TotalMilliseconds, 2),
                         ["polls"] = polls, ["uia_events"] = events, ["scoped"] = scopedUsed,
@@ -463,11 +472,9 @@ internal sealed partial class CommandDispatcher
                         ["guard_dpi"] = dragGuardDpi < 0 ? null : dragGuardDpi == 1
                     }));
             }
-        }
-        finally
-        {
-            pendingWake?.Dispose();
-        }
+        // Wakes stay in the bounded cache; no UIA handler removal on the batch
+        // critical path (eviction disposes an old wake off-thread).
+        FastSequenceRunner.TrimHeapIfOverBudget();
 
         bool allOk = failCode == null && completed == steps.Count;
         var resp = new ImperiumResponse

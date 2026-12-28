@@ -73,6 +73,9 @@ internal sealed partial class CommandDispatcher
     /// there; the hook itself needs a real Windows session).</summary>
     internal PendingConfirmationStore PendingStore => _pending;
 
+    /// <summary>Test seam: live UIA engine diagnostics (retained token count).</summary>
+    internal UiaEngine UiaForTests => _uia;
+
     public async Task<ImperiumResponse> DispatchAsync(ImperiumRequest req, bool acquireLock = true)
     {
         var telem = new TelemetryEntry

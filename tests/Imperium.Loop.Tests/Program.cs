@@ -1453,11 +1453,13 @@ internal static class Program
             var c2 = fw.AddCounterButton("FastBeta");
             var stepClick1 = new ImperiumRequest { Command = "click", Role = "Button", Name = "FastAlpha", Semantic = true };
             var stepClick2 = new ImperiumRequest { Command = "click", Role = "Button", Name = "FastBeta", Semantic = true };
+            int retainedTokensBefore = _dispatcher.UiaForTests.RetainedTokenCount;
             var fast1 = Send(new ImperiumRequest
             {
                 Command = "batch", Fast = true, Hwnd = fh,
                 Steps = new List<ImperiumRequest> { stepClick1, stepClick2 }
             });
+            int retainedTokensAfter = _dispatcher.UiaForTests.RetainedTokenCount;
             var fl1 = FastLedgerOf(fast1);
             var fs0 = fl1.Count >= 1 ? FastSpans(fl1[0]) : new Dictionary<string, object?>();
             var fs1 = fl1.Count >= 2 ? FastSpans(fl1[1]) : new Dictionary<string, object?>();
@@ -1471,6 +1473,15 @@ internal static class Program
                   && fast1.Data != null && fast1.Data.ContainsKey("plan_hash"),
                 "R4 fast batch: two unique selectors resolve fresh in one daemon call, ledger has full spans/resolve notes",
                 $"ok={fast1.Ok} code={fast1.Code} err={fast1.Error} completed={fast1.CompletedSteps} c1={c1.Count} c2={c2.Count} ledger={fl1.Count} spansKeys={string.Join(",", fs1.Keys)}");
+            Check(retainedTokensAfter <= retainedTokensBefore,
+                "R4 fast batch: each fresh frame token is released after its single dispatch (no cross-step token retention)",
+                $"before={retainedTokensBefore} after={retainedTokensAfter}");
+            var wakeProbe = FastSequenceRunner.UiaWake.SubscribeWindow(fh);
+            int wakeSubs = wakeProbe.SubscriptionCount;
+            wakeProbe.Dispose();
+            Check(wakeSubs is >= 2 and <= 3 && wakeProbe.SubscriptionCount == 0,
+                "R4 fast wake: one subscription registers only per-window state handlers (no global focus event) and Dispose removes them",
+                $"subs={wakeSubs} afterDispose={wakeProbe.SubscriptionCount}");
 
             // ---- Ambiguity: 2 same-named buttons refuse; step 1 already ran and
             // is reported as last_verified_step=1; zero input on the ambiguous step.
@@ -1712,27 +1723,30 @@ internal static class Program
                 $"ok={fastNotFg.Ok} code={fastNotFg.Code} err={fastNotFg.Error} state={fastNotFg.InFlightState} fg={nfSpans.GetValueOrDefault("guard_foreground")} strokes={canvas.Strokes} (before={strokesBeforeFocus})");
 
             // ---- Canvas checkpoint failure: foreground/guard pass, drag
-            // dispatched on a blank area changes zero pixels -> unknown outcome.
+            // dispatched as a zero-length press inside the canvas (no stroke,
+            // no pixel change) -> unknown outcome. Staying inside the canvas
+            // avoids depending on the blank form background / z-order.
             WindowManager.FocusWindow(ch);
             Thread.Sleep(80);
-            var bg1 = cw.ScreenPoint(cw.AssociatedForm, 500, 330);
-            var bg2 = cw.ScreenPoint(cw.AssociatedForm, 560, 380);
+            int strokesBeforeNoPix = canvas.Strokes;
+            var np = cw.ScreenPoint(canvas, 300, 150);
             var fastNoPix = Send(new ImperiumRequest
             {
                 Command = "batch", Fast = true, Hwnd = ch,
                 Steps = new List<ImperiumRequest>
                 {
-                    new() { Command = "drag", X = bg1.X, Y = bg1.Y, ToX = bg2.X, ToY = bg2.Y, IntervalMs = 0, TimeoutMs = 260 }
+                    new() { Command = "drag", X = np.X, Y = np.Y, ToX = np.X, ToY = np.Y, IntervalMs = 0, TimeoutMs = 260 }
                 }
             });
             var npLedger = FastLedgerOf(fastNoPix);
             var npSpans = npLedger.Count > 0 ? FastSpans(npLedger[0]) : new();
             Check(!fastNoPix.Ok && fastNoPix.Code == "canvas_checkpoint_failed" && fastNoPix.InFlightStep == 1
                   && fastNoPix.InFlightState == "unknown" && fastNoPix.ReobserveRequired == true
-                  && fastNoPix.LastVerifiedStep == 0 && Convert.ToInt32(npSpans.GetValueOrDefault("changed_pixels") ?? -1) == 0
+                  && fastNoPix.LastVerifiedStep == 0 && canvas.Strokes == strokesBeforeNoPix
+                  && Convert.ToInt32(npSpans.GetValueOrDefault("changed_pixels") ?? -1) == 0
                   && Equals(npSpans.GetValueOrDefault("guard_foreground"), true) && Equals(npSpans.GetValueOrDefault("in_flight_unknown"), true),
                 "R4 fast drag: zero-pixel checkpoint marks the dispatched drag UNKNOWN (reobserve, never replay)",
-                $"ok={fastNoPix.Ok} code={fastNoPix.Code} err={fastNoPix.Error} state={fastNoPix.InFlightState} last={fastNoPix.LastVerifiedStep} spans={string.Join(",", npSpans.Select(kv => kv.Key + "=" + kv.Value))}");
+                $"ok={fastNoPix.Ok} code={fastNoPix.Code} err={fastNoPix.Error} state={fastNoPix.InFlightState} last={fastNoPix.LastVerifiedStep} strokes={canvas.Strokes} spans={string.Join(",", npSpans.Select(kv => kv.Key + "=" + kv.Value))}");
 
             // ================= Gate ON (panel opt-in) fast-path checks =================
             var on = CloneTestPolicy(savedPolicy);

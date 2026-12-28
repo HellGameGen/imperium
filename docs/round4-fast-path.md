@@ -1,151 +1,198 @@
 # Round 4 — fast sequence path (`batch --fast`)
 
-Status: implemented, built Release (0 warnings / 0 errors), tested, live-measured with honest partial result for Brave.
+Status: implemented, built Release (0 warnings / 0 errors), tested, live-measured. Paint house meets <2 s.
+Brave is measured honestly as PARTIAL: steps 1–9 verified in ~2.0–3.0 s daemon / 3.0–4.0 s CLI wall; the
+Threads-search leg is blocked today by Threads' own "You've reached your daily limit" wall (external).
 
 ## What it does
 
-`batch`/`run` accepts `fast: true` (CLI `batch --fast`). The new `RunFastBatch`
-runner lives in `src/Imperium.Daemon/CommandDispatcher.FastSequence.cs` with helpers in
-`src/Imperium.Daemon/FastSequenceRunner.cs` and pure policy in
-`src/Imperium.Core/FastSequencePolicy.cs`. Legacy `batch` / find-first `RunDaemonBatch` is unchanged.
+`batch`/`run` accepts `fast: true` (CLI `batch --fast`). The runner is `RunFastBatch` in
+`src/Imperium.Daemon/CommandDispatcher.FastSequence.cs` with helpers in
+`src/Imperium.Daemon/FastSequenceRunner.cs` and pure policy in `src/Imperium.Core/FastSequencePolicy.cs`.
+Legacy `batch` / find-first `RunDaemonBatch` is unchanged.
 
-- **No pre-bound elements.** Selectors (window/hwnd/app, role, name, AutomationId, ancestor scope)
-  are compiled once per batch and resolved FRESH immediately before each dispatch against a
-  fresh scoped `CacheRequest` snapshot (`UiaEngine.SnapshotScoped`). Exactly one actionable match
-  is required; zero or >1 refuses fail-closed with zero input (`target_not_found` / `ambiguous_target`).
-  Pre-bound `id`/`frame_token` steps are refused (`invalid_fast_step`).
+- **No pre-bound elements.** Selectors (window/hwnd/app, role, name, AutomationId, ancestor scope) are
+  compiled once per batch and resolved FRESH immediately before each dispatch against a fresh scoped
+  `CacheRequest` snapshot (`UiaEngine.SnapshotScoped`). Exactly one actionable match is required; zero or
+  >1 refuses fail-closed with zero input (`target_not_found` / `ambiguous_target`). Pre-bound
+  `id`/`frame_token` steps are refused (`invalid_fast_step`).
 - **Same gates / destination proof.** Every action step goes through `GateStepAtExecution` and
-  `ExecuteCore` (policy on real target process, resolved-label classification, focus proofs,
-  approval baselines). Nothing in the classifier/gate was relaxed.
-- **Waits are state predicates.** `wait_for`/`expect` support `window_title_contains` (cheap
-  OS `GetWindowText` predicate, zero UIA scans) and node predicates (fresh scoped snapshot).
-  A UIA wake handler is subscribed BEFORE the triggering dispatch; events only wake the check
-  (`ManualResetEventSlim`), the predicate is re-read fresh with a 50 ms poll fallback and timeout.
-- **Canvas has no UIA signal.** Before each fast drag: foreground + exact window rect + DPI vs
-  the batch-bound canvas (`CanvasGuardPolicy.CheckDragTarget`) and plan-hash re-check. Pixels of
-  the drag bounding box are captured before/after (`FastCapture.CaptureRegion(..., computeDiff:false)`)
-  and a checkpoint must show >= 4 changed pixels (`CanvasPixelProof`); zero/unknown marks the drag
-  in-flight UNKNOWN. Zero-delay drag (`interval_ms: 0`); no fixed settle sleeps.
+  `ExecuteCore` (policy on real target process, resolved-label classification, focus proofs, approval
+  baselines). Nothing in the classifier/gate was relaxed.
+- **Waits are state predicates.** `wait_for`/`expect` support `window_title_contains` (cheap OS
+  `GetWindowText` predicate, zero UIA scans) and node predicates (fresh scoped snapshot). A UIA wake
+  handler is subscribed BEFORE the triggering dispatch; events only wake the check, the predicate is
+  re-read fresh with a 50 ms poll fallback and timeout.
+  - Wake subscriptions are created ONCE per window and kept in a bounded (8) process-wide cache
+    (`FastSequenceRunner.GetCachedWake`); eviction disposes an old wake on a background task. Only
+    per-window state events are registered (`StructureChangedEvent`, `InvokePattern.InvokedEvent`,
+    `SelectionItemPattern.ElementSelectedEvent`) — the global `AutomationFocusChangedEvent` is NOT
+    registered. Adding/removing UIA handlers on a Chromium window can block for seconds; the batch path
+    never waits for handler removal.
+  - `wake_ms` is recorded per step alongside `resolve_ms`, `gate_ms`, `dispatch_ms`, `settle_ms`.
+- **Canvas has no UIA signal.** Before each fast drag: foreground + exact window rect + DPI vs the
+  batch-bound canvas (`CanvasGuardPolicy.CheckDragTarget`) and plan-hash re-check. Pixels of the drag
+  bounding box are captured before/after (`FastCapture.CaptureRegion(..., computeDiff:false)`) and a
+  checkpoint must show >= 4 changed pixels (`CanvasPixelProof`); zero/unknown marks the drag in-flight
+  UNKNOWN. Zero-delay drag (`interval_ms: 0`); no fixed settle sleeps.
 - **One approval bound to the exact plan.** For fast batches the approval fingerprint includes
-  `FastPlanHash.Compute(req, win)` = SHA-256 of the exact ordered step list (commands, selectors,
-  scope, coords, points, text length+hash, keys, expect/wait blocks, nested steps) plus bound
-  window hwnd/process/rect/DPI. Re-verified at approval and again at approved fast execution;
-  any change voids approval with `target_changed` and zero input.
+  `FastPlanHash.Compute(req, win)` = SHA-256 of the exact ordered step list (commands, selectors, scope,
+  coords, points, text length+hash, keys, expect/wait blocks, nested steps) plus bound window
+  hwnd/process/rect/DPI. Re-verified at approval and again at approved fast execution; any change voids
+  approval with `target_changed` and zero input.
 - **Batch is NOT atomic.** Response has `fast`, `last_verified_step`, `in_flight_step`,
   `in_flight_state` (`none|unknown`), `reobserve_required`, `reobservation`; per-step ledger has
-  `spans: {spawn_ms, resolve_ms, gate_ms, dispatch_ms, settle_ms, llm_ms, total_ms, polls,
+  `spans: {spawn_ms, resolve_ms, gate_ms, wake_ms, dispatch_ms, settle_ms, llm_ms, total_ms, polls,
   uia_events, title_wait, scoped, resolve_note, changed_pixels, guard_foreground, guard_rect,
   guard_dpi}`. A dispatched step whose postcondition times out returns `expect_failed` (or
-  `unknown_outcome` / `canvas_checkpoint_failed`) with `in_flight_state: "unknown"`; later steps are
-  not dispatched and nothing is auto-replayed. `spawn_ms`/`llm_ms` are client-side (one CLI spawn per
-  whole batch, LLM planning is outside the daemon).
+  `unknown_outcome` / `canvas_checkpoint_failed`) with `in_flight_state: "unknown"`; later steps are not
+  dispatched and nothing is auto-replayed. `spawn_ms`/`llm_ms` are client-side (one CLI spawn per whole
+  batch, LLM planning is outside the daemon).
+- **Bounded memory per step.** The fresh frame token used by a step's dispatch is released right after
+  that dispatch (`UiaEngine.ReleaseToken`); wait-predicate snapshots use `retainToken:false` so poll
+  snapshots never evict or pin frame trees. After a fast batch, if the working set exceeds the daemon's
+  100 MiB budget, `FastSequenceRunner.TrimHeapIfOverBudget()` runs a compacting GC (under budget: a
+  cheap `Environment.WorkingSet` read only).
 
 ## Live measurements (Windows owner desktop 2560x1368 @144 DPI, live policy require_confirmation=false)
 
-Build measured: `dist/` rebuilt from the committed source; fresh daemon started from `dist/Imperium.Daemon.exe`.
+Dist built from the committed source; fresh daemon started from `dist/Imperium.Daemon.exe` (pid 28616
+for the post-fix numbers below unless noted).
 
 ### Paint house — single `batch --fast` call, 10 steps
 
 Command: `powershell -NoProfile -ExecutionPolicy Bypass -File recipes/fast-paint-house.ps1 -Live -Hwnd 12847524`
 (one `imperium.exe batch --fast --hwnd 12847524 --steps-file ... --timing` spawn; blank white canvas;
-canvas coordinates fixed for maximized Paint as in the recipe header).
+maximized Paint).
 
-- **CLI wall (process start→exit): 1,016 ms** — target < 2 s: **MET**
-- **Daemon elapsed_ms: 470.03 ms**
+- **CLI wall (process start→exit): 1,009 ms** — target < 2 s: **MET**
+- **Daemon elapsed_ms: 425.09 ms**
 - Result: `ok=true`, completed 10/10, `last_verified_step=10`, `in_flight_state=none`, `reobserve_required=false`
 - `plan_hash = 3fe205039016a13aaec5285bce8ff55f9c6056cf15dd147d6d9caf589a07140f`
-- Screenshot after batch visually confirmed: walls rectangle, triangle roof, door, window, Pencil
-  selected/deselected (`paint-fast-final.jpg`). Earlier identical run: CLI wall 1,012 ms, daemon 441.15 ms.
+- Screenshot (`paint-fast-v2.jpg`) confirmed: walls rectangle, triangle roof, door, window, Pencil selected.
+- Earlier measured runs: 1,012 ms / 441.15 ms (first), 1,016 ms / 470.03 ms (after tests); all 10/10.
+- Working set right after this run: 108.9 MB (peak 108.9 MB; fresh daemon 64.1 MB).
 
 | step | command | ok | ms | resolve | gate | dispatch | settle | pixels | fg/rect/dpi |
 |---|---|---|---|---|---|---|---|---|---|
-| 1 | focus | yes | 9.96 | 0 | 0.16 | 0.12 | 0 | - | - |
-| 2 | click Rectangle | yes | 52.02 | 33.17 | 10.23 | 3.36 | 0 | - | - |
-| 3 | drag walls 800,700→1800,1080 | yes | 68.38 | 0.44 | 0.01 | 11.01 | 37.68 | 7095 | true/true/true |
-| 4 | click Triangle | yes | 44.04 | 30.84 | 0.22 | 8.44 | 0 | - | - |
-| 5 | drag roof 700,430→1900,700 | yes | 58.87 | 0.14 | 0.01 | 7.54 | 34.51 | 8166 | true/true/true |
-| 6 | click Rectangle | yes | 42.50 | 30.54 | 0.18 | 7.11 | 0 | - | - |
-| 7 | drag door 1050,850→1250,1080 | yes | 52.62 | 0.15 | 0.01 | 8.66 | 29.69 | 1984 | true/true/true |
-| 8 | click Rectangle | yes | 43.42 | 31.55 | 0.25 | 7.00 | 0 | - | - |
-| 9 | drag window 1450,800→1700,1000 | yes | 44.21 | 0.12 | 0.01 | 9.10 | 22.41 | 2384 | true/true/true |
-| 10 | click Pencil | yes | 43.34 | 31.87 | 0.18 | 6.73 | 0 | - | - |
-
-Observation for QC/owner (not a Round 4 acceptance target): status right after the measured Paint run
-reported daemon working set 139.8 MB (peak 158.4 MB) on a fresh daemon that started at 64 MB; the
-prior Round 3 ~102 MiB gate-on measurement was not re-run on this branch and is still unverified.
+| 1 | focus | yes | 9.87 | 0 | 0.16 | 0.11 | 0 | - | - |
+| 2 | click Rectangle | yes | 46.81 | 32.75 | 10.34 | 3.36 | 0 | - | - |
+| 3 | drag walls 800,700→1800,1080 | yes | 59.56 | 0.42 | 0.01 | 6.22 | 40.17 | 7095 | true/true/true |
+| 4 | click Triangle | yes | 39.10 | 30.34 | 0.24 | 8.40 | 0 | - | - |
+| 5 | drag roof 700,430→1900,700 | yes | 24.23 | 0.87 | 0.01 | 7.40 | 8.32 | 9270 | true/true/true |
+| 6 | click Rectangle | yes | 38.59 | 31.28 | 0.23 | 6.98 | 0 | - | - |
+| 7 | drag door 1050,850→1250,1080 | yes | 47.95 | 0.44 | 0.01 | 8.76 | 34.46 | 1984 | true/true/true |
+| 8 | click Rectangle | yes | 38.31 | 30.64 | 0.27 | 7.29 | 0 | - | - |
+| 9 | drag window 1450,800→1700,1000 | yes | 54.27 | 0.13 | 0.01 | 9.55 | 37.16 | 2384 | true/true/true |
+| 10 | click Pencil | yes | 39.38 | 31.92 | 0.24 | 7.12 | 0 | - | - |
 
 ### Brave sequence — single `batch --fast` call, 11 planned steps (login/Play excluded)
 
 Command: `powershell -NoProfile -ExecutionPolicy Bypass -File recipes/fast-brave-sequence.ps1 -Live -Hwnd 393518`
-(one `imperium.exe batch --fast --hwnd 393518 --steps-file ... --timing` spawn; Brave maximized with
-tabs Spotify, Wikipedia (Mars article, empty search box), Threads, Instagram; active tab Wikipedia).
+(one `imperium.exe batch --fast --hwnd 393518 --steps-file ... --timing` spawn; Brave maximized with tabs
+Spotify, Wikipedia (Mars article, empty search box), Threads, Instagram; active tab reset to Wikipedia
+before each run).
 
-- **CLI wall: 3,030 ms; daemon elapsed_ms: 2,418.05 ms**
-- Result: `ok=false`, **completed 9/11, `last_verified_step=9`, `in_flight_step=null`, `in_flight_state="none"`,
-  `reobserve_required=false`, code `target_not_found`** at step 10 (Threads sidebar `Hyperlink "Search Search"`).
-- Earlier identical run of the same source: CLI wall 3,014 ms, daemon 2,012.63 ms, same 9/11 stop.
-- **Not fully verified end to end today:** the Threads tab renders Threads' own
-  "You've reached your daily limit / You've been on Threads for 1 hour today" wall (46 UIA nodes, no
-  sidebar/search hyperlink, refresh does not clear it). Step 10 refused before any input; the planned
-  step 11 (`search "nature"` on Threads) was never reached, so the Threads-search leg of the
-  acceptance has no passing live number from this run. The timeout/stop happened cleanly:
-  last verified step reported, zero input on the refused step, no replay.
+**Post-fix representative run (`brave-fast-v4a.json`): CLI wall 3,028 ms; daemon elapsed_ms 1,968.57 ms.**
+Result: `ok=false`, **completed 9/11, `last_verified_step=9`, `in_flight_step=null`,
+`in_flight_state="none"`, `reobserve_required=false`, code `target_not_found`** at step 10 (Threads sidebar
+`Hyperlink "Search Search"`). Post-fix repeat runs: daemon 2,082.94 ms / CLI 3,034 ms and daemon
+2,451.63 ms / CLI 3,024 ms; first post-fix run after a fresh daemon start: 3,011.04 ms / 4,041 ms.
+All four runs: 9/11, last_verified_step=9, step 10 `target_not_found`, zero input, not unknown.
 
-| step | command | ok | ms | resolve | dispatch | settle | notes |
-|---|---|---|---|---|---|---|---|
-| 1 | focus | yes | 4.76 | 0 | 0.08 | 0 | |
-| 2 | click TabItem Spotify + expect title Spotify | yes | 453.88 | 441.09 | 7.55 | 0.16 | fresh unique match, title wait poll 2 |
-| 3 | click TabItem Wikipedia + expect title Wikipedia | yes | 58.24 | 38.53 | 7.26 | 0.02 | |
-| 4 | type Edit "Search Wikipedia" = "Mars" | yes | 519.07 | 486.26 | 27.05 | 0 | fresh unique match; first click focus retry path |
-| 5 | key enter | yes | 11.14 | 0 | 0.82 | 0 | |
-| 6 | wait_for fresh Edit "Search Wikipedia" (post-reload) | yes | 972.06 | 0 | 0 | 971.97 | 4 polls, 1 UIA event; page reloaded after search submit |
-| 7 | click TabItem Threads + expect title Threads | yes | 283.47 | 270.74 | 7.15 | 0.02 | Threads daily-limit page (no sidebar Search link) |
-| 8 | click TabItem Instagram + expect title Instagram | yes | 32.23 | 17.75 | 6.47 | 0.01 | |
-| 9 | click TabItem Threads + expect title Threads | yes | 59.13 | 45.01 | 6.87 | 0.01 | |
-| 10 | click Hyperlink "Search Search" | **no** | 19.07 | 18.63 | 0 | 0 | `target_not_found` (not on page), zero input, not unknown |
-| 11 | search "nature" (planned) | not run | - | - | - | - | blocked by step 10 |
+**Not fully verified end to end today:** the Threads tab renders Threads' own "You've reached your daily
+limit / You've been on Threads for 1 hour today" wall (46 UIA nodes, no sidebar/search hyperlink; reload
+and direct `https://www.threads.com/search` navigation both still show the wall — tab title becomes
+"(5) Search • Threads - Brave" but the page has no search controls). Step 10 refuses before any input;
+planned step 11 (`search "nature"` on Threads) is never reached. The Threads-search leg of the acceptance
+has no passing live number from this run; it is blocked externally, not skipped as passed.
 
-Notes:
-- The browser "search Mars" leg is done by fresh-selector `type` into "Search Wikipedia" + `key enter`;
-  Wikipedia's exact-title "Go" lands back on the Mars article, so the observable proof is the typed
-  value (probe: `ComboBox Search Wikipedia = Mars`) and the post-reload empty Edit predicate (step 6).
-- The daemon `search` composite submitted an empty query on the Wikipedia article page in a probe
-  (`Special:Search?search=&title=...`), which is why the recipe uses type+Enter there instead. The
-  Threads-search step would use `search` as in the baseline; that leg remains unverified today.
-- Tab clicks dominate resolve time on web-content tabs (full fresh snapshot of the active page:
-  ~440–490 ms on Wikipedia, ~20–45 ms on the lightweight pages), then ~7 ms dispatch; tab
-  activation proofs settle in ~0–100 ms (title predicate) or via node predicate (step 6).
+| step | command | ok | ms | resolve | gate | dispatch | settle | notes |
+|---|---|---|---|---|---|---|---|---|
+| 1 | focus | yes | 8.46 | 0 | 0.15 | 0.14 | 0 | wake cache subscription 7.05 ms (once per window) |
+| 2 | click TabItem Spotify + expect title Spotify | yes | 471.88 | 462.10 | 0.22 | 7.94 | 0.34 | fresh unique match; Wikipedia page active at start |
+| 3 | click TabItem Wikipedia + expect title Wikipedia | yes | 56.17 | 46.52 | 0.43 | 8.82 | 0.01 | wake 0 ms (cached) |
+| 4 | type Edit "Search Wikipedia" = "Mars" | yes | 493.87 | 464.52 | 0.25 | 28.98 | 0 | fresh unique match; first click focus retry path |
+| 5 | key enter | yes | 0.94 | 0 | 0.02 | 0.57 | 0 | |
+| 6 | wait_for fresh Edit "Search Wikipedia" (post-reload) | yes | 699.62 | 0 | 0 | 0 | 699.43 | 2 polls, 3 UIA events; wait snapshots not retained |
+| 7 | click TabItem Threads + expect title Threads | yes | 113.53 | 105.73 | 1.01 | 6.65 | 0.01 | Threads daily-limit page (no sidebar Search link) |
+| 8 | click TabItem Instagram + expect title Instagram | yes | 27.70 | 19.57 | 0.49 | 7.40 | 0.01 | |
+| 9 | click TabItem Threads + expect title Threads | yes | 46.51 | 39.19 | 0.22 | 6.98 | 0.01 | |
+| 10 | click Hyperlink "Search Search" | **no** | 20.18 | 19.90 | 0 | 0 | 0 | `target_not_found` (not on page), zero input, not unknown |
+| 11 | search "nature" (planned) | not run | - | - | - | - | - | blocked by step 10 |
+
+Step-elapsed sum = 1,938.86 ms vs batch daemon 1,968.57 ms; the 29.7 ms difference is the conditional
+compact-GC trim (working set was over 100 MiB) plus loop overhead. Every span is accounted for.
+
+#### Executor retest (commit 34f8b6f, before the wake fix below) and what changed
+
+- Paint house: **PASS** — outer wall 1,255 ms, recipe cli_wall_ms=1,020, daemon_ms=404.95, 10/10, screenshot
+  confirmed house.
+- Brave: completed 9/11, last_verified_step=9, same `target_not_found` at step 10 (Threads daily-limit
+  wall), but slow: outer wall 12,373 ms, cli_wall_ms=12,093, daemon_ms=11,527.82. Steps 3 (Wikipedia tab)
+  and 8 (Instagram tab) were 4,086 ms / 4,056 ms with resolve 52/20 ms, dispatch ~8 ms, settle 0.01 ms —
+  ~4 s per step was UNACCOUNTED (no span) and later traced to `UiaWake` handler churn: the runner
+  disposed and re-added 4 UIA handlers (including the global `AutomationFocusChangedEvent`) before every
+  step, and `RemoveAutomationEventHandler` on a Chromium window sometimes blocks ~4 s (reproduced live
+  again as a ~4 s gap at batch-end handler disposal before the wake cache was added).
+- Fix (post-34f8b6f): one wake subscription per window in a bounded process-wide cache (no per-step
+  Add/Remove; no global focus-changed handler; evictions disposed off-thread), `wake_ms` span added so
+  nothing is unaccounted, per-step frame token released after dispatch, wait snapshots not retained,
+  conditional compact GC when WS > 100 MiB. Post-fix live runs are the four above (1.97–3.01 s daemon,
+  3.02–4.04 s CLI wall for steps 1–10 including the refused step 10).
+- Memory observation: working set after fast batches is still over the daemon's 100 MiB budget
+  (108.9 MB after Paint; 122.5–172 MB / peaks 131.6–180.6 MB across Brave runs on a 64 MB fresh daemon),
+  lower than the pre-fix Executor retest reading (159.5 MB / peak 176.1 MB) but not solved. Round 4
+  acceptance does not include memory; the Round 3 official memory measurement is unverified on this
+  branch and memory needs a follow-up.
 
 ## Tests run (this branch)
 
-- `tests/Imperium.Risk.Tests` Release: **832 passed, 0 failed** (includes 66 new Round 4 pure checks:
-  selector compile/uniqueness/ambiguity/actionability/scope/descendant; plan hash invariance and
-  changes for action list/coords/text/keys/points/scope/expect/window rect/DPI/hwnd/process; canvas
-  guard foreground/minimized/rect/DPI/hwnd/process; pixel proof box/tolerance/origin/threshold; title
-  predicate and expect DTO round-trip; internal hash/marker `[JsonIgnore]`).
+- `tests/Imperium.Risk.Tests` Release: **832 passed, 0 failed** (66 new Round 4 pure checks: selector
+  compile/uniqueness/ambiguity/actionability/scope/descendant; plan hash invariance and changes for action
+  list/coords/text/keys/points/scope/expect/window rect/DPI/hwnd/process; canvas guard foreground/
+  minimized/rect/DPI/hwnd/process; pixel proof box/tolerance/origin/threshold; title predicate and expect
+  DTO round-trip; internal hash/marker `[JsonIgnore]`).
 - `tests/Imperium.Linux.Tests` Release: **69 passed, 0 failed**.
 - `tests/Imperium.GateAttack.Tests -- --pure` Release: **9 held, 0 bypass, exit 0**.
 - `tests/Imperium.Uia.Tests` Release (rebuilt): **38 checks passed, exit 0**.
-- `tests/Imperium.Loop.Tests` Release: **145 passed, 1 failed**. The 18 new Round 4 desktop checks all
-  pass: fresh unique selector clicks (gate off), ambiguity refusal with zero input and
-  `last_verified_step=1`, missing selector, pre-bound id/frame_token refusal, ancestor-scoped selector
-  (left/right same-name panels; unscoped ambiguous), title-only wait with zero UIA scans (1 poll),
-  event-woken label expect, title wait after retitle action, postcondition timeout -> in-flight step
-  UNKNOWN / last verified step 1 / later step not run, kill-switch refusal, canvas drag guard + pixel
-  checkpoint on real WinForms drawing surface, not-foreground refusal (target_not_focused, zero
-  strokes), zero-pixel checkpoint -> UNKNOWN, gate-ON safe immediate run, gate-ON Confirm held pending
-  with `fastplan=` fingerprint + stamped hash, approval void on action-list change (`target_changed`,
-  zero clicks), approval void on window rect change (`target_changed`, zero clicks), approved fast
-  batch executes once through the fast runner with ledger.
+- `tests/Imperium.Loop.Tests` Release: **147 passed, 1 failed**. 20 new Round 4 desktop checks pass:
+  fresh unique selector clicks (gate off), ambiguity refusal with zero input and `last_verified_step=1`,
+  missing selector, pre-bound id/frame_token refusal, ancestor-scoped selector (left/right same-name
+  panels; unscoped ambiguous), title-only wait with zero UIA scans (1 poll), event-woken label expect,
+  title wait after retitle action, postcondition timeout -> in-flight step UNKNOWN / last verified step 1
+  / later step not run, kill-switch refusal, canvas drag guard + pixel checkpoint on real WinForms
+  drawing surface, not-foreground refusal (target_not_focused, zero strokes), zero-pixel checkpoint ->
+  UNKNOWN (zero-length drag inside canvas), gate-ON safe immediate run, gate-ON Confirm held pending with
+  `fastplan=` fingerprint + stamped hash, approval void on action-list change (`target_changed`, zero
+  clicks), approval void on window rect change (`target_changed`, zero clicks), approved fast batch
+  executes once through the fast runner with ledger, fresh frame token released after its single
+  dispatch (no cross-step token retention), wake subscription count check (2–3 per-window handlers
+  registered on the test window, 0 after Dispose).
   - The 1 Loop failure is **pre-existing on `fd6ab90`** (verified from a clean `git archive fd6ab90`
-    build: it fails there identically; with the pre-existing UX-panel canvas-reuse crash patched in
-    the harness that baseline gives 127 passed / 1 failed): `search QC: panel OFF submit executes
-    immediately with one Enter to the verified search input` → `target_not_focused`. Not caused by
-    Round 4; left untouched so the diff does not mask/alter that existing check. The Loop harness
-    also had a pre-existing use-after-dispose crash (`RunUxGateFixTests` used the first
-    `ConfirmForm.Render` bitmap after the reused canvas was disposed by the second render); fixed in
-    the test by copying the first bitmap (`new Bitmap(firstSmall)`), assertions unchanged.
+    build: fails identically there; with the pre-existing UX-panel canvas-reuse crash patched in the
+    harness the baseline is 127 passed / 1 failed): `search QC: panel OFF submit executes immediately
+    with one Enter to the verified search input` -> `target_not_focused`. Not caused by Round 4; left
+    untouched so the diff does not mask/alter that existing check. The Loop harness also had a
+    pre-existing use-after-dispose crash (`RunUxGateFixTests` used the first `ConfirmForm.Render` bitmap
+    after the reused canvas was disposed by the second render); fixed in the test by copying the first
+    bitmap (`new Bitmap(firstSmall)`), assertions unchanged.
+  - Also fixed for determinism in the new zero-pixel drag test: the no-op drag stays inside the canvas
+    (a zero-length press) instead of relying on blank form background z-order.
 - Not run: full desktop GateAttack (non-pure) and the Round 3 official memory measurement on this branch.
+
+## Handoff state
+
+- Branch `work/windows-executor-fixes`: e51c7e0 (fast runner), 34f8b6f (tests/recipes/docs + type focus
+  retry), plus the follow-up wake/memory instrumentation commit. No merge, no push.
+- Executor retest at 34f8b6f returned: Paint PASS, Brave slow 9/11 (same Threads daily-limit block);
+  root cause fixed after that retest (see above), post-fix numbers were measured by Windows Coder.
+- Quality Checker review at e4f0305b returned `Billing or credits exhausted: HTTP 402 ... included
+  Hermes usage for today is used up` — no QC review was produced; QC remains pending/blocked on billing.
+- Live desktop state after the last Brave run: Brave maximized, active tab Threads showing the daily-limit
+  wall; tabs Spotify, Wikipedia (Mars article, empty Search Wikipedia box), Threads, Instagram.
+  Paint maximized on the house drawing from the last measured run (clear with Ctrl+N + Don't save before
+  a new Paint run).
 
 ## Files
 
@@ -155,11 +202,10 @@ Notes:
 - `src/Imperium.Daemon/CommandDispatcher.FastSequence.cs`, `FastSequenceRunner.cs`,
   `CommandDispatcher.cs` (dispatch intercept, approved re-entry, approval fingerprint/hash stamping,
   type focus retry, scoped snapshot helper and 25 ms search polls), `TargetWaiter.cs` (title predicate
-  support), `UiaEngine.cs` (`SnapshotScoped`), `WindowManager.cs` (`GetWindowTitle`).
+  support), `UiaEngine.cs` (`SnapshotScoped`, `ReleaseToken`, `RetainedTokenCount`),
+  `WindowManager.cs` (`GetWindowTitle`).
 - `src/Imperium.Cli/Program.cs` (`batch --fast`).
 - `recipes/fast-paint-house.ps1`, `recipes/fast-brave-sequence.ps1` (safe-by-default dry run; `-Live`
   sends the ONE batch), `docs/round4-fast-path.md`.
 - `tests/Imperium.Risk.Tests` pure checks; `tests/Imperium.Loop.Tests` desktop checks + harness fix;
   csproj links updated in Risk/Loop/GateAttack tests.
-
-No merge, no push.

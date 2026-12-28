@@ -71,6 +71,21 @@ internal sealed class UiaEngine
         return frame.Nodes;
     }
 
+    /// <summary>Drops a scoped frame token once its single dispatch is done.
+    /// Fast-sequence steps never reuse a token across steps; releasing it here
+    /// keeps at most the in-flight step's frame pinned (bounded memory) while
+    /// Resolve(id, token) stays valid for the whole dispatch. Stale queue
+    /// entries are ignored by the next TrimTokenCacheLocked.</summary>
+    public void ReleaseToken(string? token)
+    {
+        if (string.IsNullOrEmpty(token)) return;
+        try { _tokenCaches.TryRemove(token, out _); } catch { }
+    }
+
+    /// <summary>Test seam: live frame tokens currently addressable via
+    /// Resolve(id, frameToken). Bounded by FrameCachePolicy + ReleaseToken.</summary>
+    internal int RetainedTokenCount => _tokenCaches.Count;
+
     public UiaEngine()
     {
         _cacheRequest = CreateCacheRequest(TreeScope.Element);
@@ -162,7 +177,8 @@ internal sealed class UiaEngine
         string? scopeAutomationId,
         int maxNodes = 3000,
         int maxDepth = 24,
-        int timeoutMs = 2500)
+        int timeoutMs = 2500,
+        bool retainToken = true)
     {
         var winBounds = WindowManager.GetWindowBounds(new nint(hwndLong));
         AutomationElement? root = AutomationElement.FromHandle(new nint(hwndLong));
@@ -254,12 +270,19 @@ internal sealed class UiaEngine
             Complete = complete
         };
         // Scoped frames are token-addressable only; they do not overwrite the
-        // window-level name cache `_caches`.
-        lock (_tokenLock)
+        // window-level name cache `_caches`. Pure predicate checks (waits)
+        // pass retainToken:false so they never evict or pin frame snapshots:
+        // each wait poll can retain hundreds of nodes, and keeping only the
+        // newest poll's frame would let a wait evict the frame of the element
+        // it is about to dispatch on (or pin the last wait's tree for 45 s).
+        if (retainToken)
         {
-            _tokenCaches[token] = cache;
-            _tokenOrder.Enqueue(token);
-            TrimTokenCacheLocked(DateTime.UtcNow);
+            lock (_tokenLock)
+            {
+                _tokenCaches[token] = cache;
+                _tokenOrder.Enqueue(token);
+                TrimTokenCacheLocked(DateTime.UtcNow);
+            }
         }
         return (cache, scoped);
     }
