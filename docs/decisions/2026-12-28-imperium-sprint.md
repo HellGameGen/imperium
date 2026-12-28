@@ -10,14 +10,19 @@ are left as clearly labeled pending sections — never filled with invented numb
 
 Verified by direct inspection of `.`:
 
-- Local `main` = `e349ca5`; GitHub/origin `main` = `ae8b4d3`; local is **6 commits
-  ahead**: `46979af`, `bf2b133`, `387c38c`, `e1377e8`, `be62c3d`, `e349ca5`.
+- Local `main` = `e349ca5`; local `origin/main` ref = `ae8b4d3` (as last fetched;
+  GitHub's current tip was **not** re-verified during this sprint, so "6 ahead"
+  is measured against the local `origin/main` ref): `46979af`, `bf2b133`,
+  `387c38c`, `e1377e8`, `be62c3d`, `e349ca5`.
 - **4 tracked dirty files** (+289/−51): `src/Imperium.Core/RiskClassifier.cs`,
   `src/Imperium.Daemon/CommandDispatcher.cs`, `src/Imperium.Daemon/WindowManager.cs`,
   `tests/Imperium.Risk.Tests/Program.cs`.
-- **17 untracked files**: recipe scripts, snapshot images, and demo images
-  (e.g. `recipes/gmail-attachment*.ps1`, `recipes/next-task-batch.md`,
-  `recipes/snap-*`, repo-root demo images).
+- **17 untracked files** in the shared tree (re-verified 2026-12-28): recipe
+  scripts (`recipes/next-task-batch.md`, `recipes/seven-step-tour.ps1`), snapshot
+  JSON (`snap4.json`…`snap10.json`, `snap-gmail-*.json`), demo images
+  (`t1.jpg`, `verify-filled.jpg`, `verify-sent*.jpg`, `gmail-restored.jpg`), and
+  `e2e-assets/`. (The `recipes/gmail-attachment*.ps1` scripts named in earlier
+  drafts are tracked, in commits `e1377e8`/`be62c3d`/`e349ca5`.)
 - Known defect in the dirty tree: `CommandDispatcher.cs` contains widespread
   UTF-8 mojibake in comments and string literals.
 
@@ -44,7 +49,8 @@ or lost.
 
 - Green test suites (all run, zero failures).
 - A fast end-to-end demo.
-- Daemon working set **under 100 MB**.
+- Daemon working set **under 100 MiB** (MiB = mebibytes, 1024² bytes; the
+  Tester's OS measurements are in MiB).
 
 ## 4. Team assignments and worktrees
 
@@ -67,7 +73,9 @@ keeps the safety/test verdicts independent of the people whose code is reviewed.
 
 - `docs/windows-gate-demo.md` — Windows gate demo walkthrough.
 - `recipes/next-task-batch.md` — next-task batch recipe; states an
-  **under-3-second batch target**.
+  **under-3-second batch target**. Note: this file is **untracked** in the
+  shared tree (one of the 17), so it exists only locally until someone commits
+  it.
 
 These are background context for the target in Section 3. They are not results.
 No latency or memory figure from these files is claimed as measured here.
@@ -377,6 +385,9 @@ and its numbers under one accountable commit, which is what QC reviews.
 
 ## 8. To be updated after Round 2 (still pending — do not treat as decided)
 
+*Update (2026-12-28, UTC): Round 2 code and measurements are complete; see
+Section 10 for outcomes and which items below remain open.*
+
 - Windows Coder Round 2: which of B1/B3/B4/B5/B6/B7 and the four named QC items
   are fixed, with commit hashes, regression-test counts, policy-hash evidence,
   and peak-reporting/trim details; anything left unfixed, stated as such.
@@ -400,3 +411,138 @@ and its numbers under one accountable commit, which is what QC reviews.
 - Append facts and the *why* behind each decision; do not rewrite history here.
 - Dates in UTC. Numbers only from executed commands, with the command named.
 - Corrections are appended as dated entries, not silent edits.
+
+## 10. Whole-sprint status summary (appended 2026-12-28, UTC; branch heads re-verified by the Documenter today)
+
+Question this section answers: what is finished, what is still on the way,
+what downside is being fixed, and is it finished? Short answer: **no — not
+finished.** All code and measurements for Rounds 1–2 are done and committed on
+their own branches, but integration is still on hold: the Quality Checker's
+latest verdicts are **Revise** on the Windows branch and on this document, and
+the daemon memory target still fails in official measurements. Nothing has
+been merged or pushed; shared `main` (`e349ca5`, 4 dirty files + 17 untracked)
+is unchanged.
+
+### 10.1 What the project is (one paragraph)
+
+Imperium is a semantic-first computer-use executor for AI agents: instead of
+blind mouse coordinates, agent commands target named UI elements ("click the
+Delete button", "type into Search") on Windows (UIA) and Linux (AT-SPI2), via a
+long-running daemon exposed over MCP, with a safety gate that asks a human to
+approve risky actions (the confirmation panel), plus a Dynamic Island
+surface and a local Tier-1 model. The sprint's job was to make it measurable
+and trustworthy: green tests, a fast demo, daemon memory under 100 MiB, and a
+gate that actually holds.
+
+### 10.2 Finished (committed on branches, each with its owner's real numbers)
+
+- **Windows executor fixes** (`5990393` → `aa68ca7` → `55e6d9e`): gated
+  `search` composite ported as UTF-8, `attach_file` approved-path case,
+  batch-size caps, launch hand-off evidence, B1 (deep nesting blocked at
+  ≥4), B3 (invisible-Unicode label normalization), B4 (safe-close reject
+  list), B5 (approval fingerprint now includes focused identity), B6
+  (policy checks in `close`/`launch`/`do`), B7 (focus wait/re-gate; reported
+  0/5 leaks), search-submit Confirm with zero pre-approval input, Loop policy
+  isolation seam, peak-memory fields in `status` plus a repaint throttle.
+  Owner's final counts on `55e6d9e`: Risk 747/0, Loop 122/0, Uia 38,
+  Linux sanity 69/0, GateAttack 25 held/0 bypass. (The command names were
+  the owner's run commands; the Documenter did not re-run them.)
+- **Linux executor fixes** (`c916ce7` → `6f3de48` → `fa630f8`): fail-closed
+  targeting, real D-Bus codec, CLI validation, strengthened gate assertions
+  (with a disclosed repair of an accidentally dropped check), and the three
+  production gaps QC found (signed int16 decode, empty-reply handling, CLI
+  option-as-value swallowing) — each regression test failed before its fix.
+  Owner's final counts on `fa630f8`: Linux 135/0, Risk 635/0; new tests
+  against pre-fix code: 21 failed, as expected.
+- **PenTester revised suite** (`f62fcc7` → `eda309e`): outcomes now separated
+  (held / bypass / guard-pass / assertion-fail / harness-error / unsupported);
+  regression mode exits nonzero only on a real bypass. On the `55e6d9e`
+  snapshot: 21 held, **0 bypass**, 4 guard-pass, exit 0 — versus 7–13 bypasses
+  on the base and dirty WIP snapshots. No production code touched.
+- **Tester final measurement** (`87d5c99` baseline → `92317e9` final, artifact
+  `docs/metrics/2026-12-28-final.md` + 14 raw evidence files): all five suites
+  green on a `55e6d9e` snapshot (976 assertions + 25 held scenarios); live
+  config files hash-unchanged after test runs; demo round trips ∼143–150 ms
+  median (gate-off and gate-on), well under the 3-second context target;
+  `status` now truthfully reports the lifetime peak (102.5 MB flagged after
+  the fact while current fell back to ∼90 MB).
+- **This decision record** (`bf50ed5` → `2a51eaf`, plus the correction commit
+  carrying this section): Sections 1–9 historical, Section 10 current.
+
+### 10.3 On the way (assigned, not yet done)
+
+- **Round 3 — Windows Coder** (assigned 2026-12-28, branch still at `55e6d9e`):
+  top priority is the memory fix (profile the per-cycle growth, bound it, keep
+  gate-on and extended gate-off peaks under 100 MiB lifetime); then focus/
+  destination proof hardening, panel-on batch-cap contract tests, literal
+  no-read test isolation, GateAttack suite consolidation (one maintained
+  suite; `B2` must assert the exact `batch_too_large` response), and the QC
+  carryover list (launch hand-off evidence, attach-picker owner binding,
+  timing contract, TargetWaiter completeness, CompactView duplicates, CLI
+  zero-result format, recipe safe-by-default).
+- **Quality Checker re-review** of the new commits (`fa630f8`, `eda309e`,
+  `92317e9`, Round 3 Windows commits) — not yet reported.
+- **Documenter corrections to this file** flagged by QC (local-`origin/main`
+  wording, untracked examples, MiB, untracked batch pointer) — applied in the
+  commit carrying this section; QC's remaining note (attribute historical
+  security results and distinguish *unsupported* from *held*) is addressed in
+  Section 10.4's wording and stays open for re-review.
+- **Integration** — merge order and timing remain undecided, by rule: only
+  after QC passes.
+
+### 10.4 The downsides being fixed — and whether each is actually fixed
+
+1. **Safety gate bypasses (the main downside).** Real, verified defects let
+   dangerous actions through unconfirmed: submitting `search` as "safe",
+   `search` typing into arbitrary fields and clicking destructive openers,
+   batches racing focus into password fields, deeply nested batches hiding
+   steps from the approval prompt, invisible-Unicode trick labels, destructive
+   "… & close" buttons classified safe, and policy lists ignored by
+   `close`/`launch`/`do`. **Status: mostly fixed.** The PenTester's revised
+   suite shows 0 bypasses on `55e6d9e`, and QC passes the core fixes (search
+   approval, batch caps under panel-off, policy isolation, peak reporting).
+   But QC's latest verdict on the Windows branch is still **Revise**:
+   destination proof can still accept a label-matched field without proven
+   identity, a generic key path can refocus after verification, focus-settle
+   timeouts proceed instead of failing closed, and B6's launch binding is
+   unresolved. So: the demonstrated bypasses are closed; the proof is not yet
+   airtight. (Also for accuracy: counts like "21 held" in the PenTester suite
+   mix plain held outcomes with guard-pass/unsupported outcomes in earlier
+   runs — the revised suite separates them; treat cross-run totals as
+   directional, not one ledger.)
+2. **Daemon memory over 100 MiB.** **Status: not fixed.** Gate-off peaks at
+   97.80 MiB (20 cycles) but 105.80 MiB extended (40 cycles); gate-on peaks at
+   102.48–102.66 MiB in two official runs — over budget every time, growing
+   steadily per cycle, on clean `e349ca5` too, so it is pre-existing, not
+   sprint-caused. What *is* fixed: `status` now reports the lifetime peak
+   truthfully instead of hiding it (QC Pass on reporting). The memory itself
+   is Round 3's top priority.
+3. **Tests that touched live user config.** Loop/GateAttack runs rewrote the
+   real `policy.json` and telemetry. **Status: writes fixed, reads not yet.**
+   The suites no longer write live files (external hash stamps in the final
+   measurement prove it), but QC notes they still *read* live bytes and two
+   error stamps could compare equal — Round 3 item C.
+4. **Weak or gameable tests.** Assertions that only checked "didn't pend",
+   a Linux check accidentally dropped in Round 1, harness errors counted as
+   bypasses. **Status: being fixed, not finished.** Linux assertions are now
+   strict (with a mutation check: deliberately breaking the gate fails 13
+   checks one way, 10 the other); the Windows GateAttack copy still conflates
+   harness failure with bypass until Round 3 consolidates the suites.
+5. **Unsafe-by-default recipes and misleading docs.** Gmail recipes defaulted
+   to a real recipient, picked the first title-matched "Attach" control, and
+   the demo doc filtered `$view.nodes` while the JSON returns `tree`. README
+   implied risky actions always pause (confirmation defaults off).
+   **Status: not yet fixed** — explicitly carried to Round 3/owner decisions;
+   the `nodes`→`tree` mismatch is still open in the demo doc.
+
+### 10.5 What "finished" still requires
+
+- Round 3 Windows fixes committed with real numbers, then QC **Pass** on every
+  branch (Windows cumulative, Linux cumulative, Tester, PenTester, and this
+  document).
+- Tester officially re-measuring the memory fix: gate-on and extended gate-off
+  lifetime peaks under 100 MiB.
+- An integration decision (this record, Section 8) and the final target
+  verdict — green tests (already true on branch snapshots), demo speed
+  (mechanical round trips ∼150 ms; the real-app demo remains unmeasured),
+  memory (currently failing).
