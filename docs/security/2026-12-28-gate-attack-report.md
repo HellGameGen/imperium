@@ -1,108 +1,103 @@
 # Adversarial gate report — 2026-12-28 (PenTester, `work/pentester-gate`)
 
-Scope: authorized local adversarial testing of the safety gate. **No production code changed.**
-Committed here: `tests/Imperium.GateAttack.Tests/` (standalone WinForms + classifier attack harness) and this report.
+**Revision 2** — replaces the round-1 suite at `f62fcc7` after the Quality Checker "Revise" verdict.
+No production code changed. Committed here: `tests/Imperium.GateAttack.Tests/` (suite + README) and this report.
 
-## How the attacks were run
+## What changed from revision 1 (QC fixes)
 
-- **Base `e349ca5`**: this worktree (or a temp snapshot copy of it).
-- **Shared dirty WIP (read-only)**: temp snapshot `%TEMP%\opencode\imperium-pentester-wip` = base `e349ca5` + the three dirty tracked source files from `.` (`RiskClassifier.cs`, `CommandDispatcher.cs`, `WindowManager.cs`). Shared tree never written.
-- **Cross-check**: temp snapshot of `work/windows-executor-fixes` (`5990393`) with the same test project copied in.
+| QC finding | Fix in revision 2 |
+|---|---|
+| Harness exceptions counted as "bypass findings" | Separate outcomes: `HELD`, `BYPASS`, `GUARD-PASS`, `ASSERTION-FAIL`, `HARNESS-ERROR`, `UNSUPPORTED`. Exceptions / precondition failures (e.g. inability to focus a control) are `HARNESS-ERROR` only, never `BYPASS`. |
+| Runner always exited 0 | Default `--mode regression`: **exit 1** if any `BYPASS` or `ASSERTION-FAIL`; **exit 2** if no bypass but `HARNESS-ERROR` or `UNSUPPORTED` remain; **exit 0** only when all 25 checks are held/guard-passed. `--mode observe` always exits 0 (for known-vulnerable historical snapshots). Exit code is printed as `GATEATTACK EXIT=n`. |
+| Separate assertion failure / harness error / unsupported | `GUARD-PASS` / `ASSERTION-FAIL` = control guards (allowed behavior still works) and isolation invariants; `HARNESS-ERROR` = harness exception/precondition; `UNSUPPORTED` = not runnable on this tree (missing isolation seam, or `search` not in `KnownCommands` on base `e349ca5`). Counts are printed on the `GATEATTACK SUMMARY` line. |
+| Tests restored live user files | **No live file is read as configuration, written, or restored.** `PolicyGuard` is created with `GetUninitializedObject` (constructor never runs → `policy.json` untouched, policy in memory). On trees with `TelemetryPathOverride` / `LocalModelConfigOverride` (55e6d9e) these are pointed at a temp telemetry file and in-memory local-model config. On older trees these seams do not exist, so dispatcher tests only run from a temp snapshot whose *copy* of `Models.cs` has a one-line test-only `DataDir` env shim (`IMPERIUM_GATEATTACK_TEMPDIR`, temp dir); unshimmed older trees report dispatcher tests `UNSUPPORTED` and dispatch nothing. Live `policy.json` / `local-model.json` / `telemetry.jsonl` / `session.json` SHA-256 + length + mtime are stamped before/after; any change would be `ASSERTION-FAIL` (never "fixed" by restoring). |
+| Overclaiming held on base | W1–W5 (`C6`, `D11`–`D14`) report `UNSUPPORTED` when `search` is absent (`KnownCommands` lacks `search`), instead of being counted as held. Added guards G1–G4 so an all-blocking regression fails. Added W5 (fill-only search into arbitrary Edit) discovered during revision. |
 
-Command (from repo root):
+Snapshot isolation shim (never committed, applied only to temp snapshot copies of revisions without seams — base `e349ca5`, dirty WIP, `5990393`):
 
+```diff
+     public static string DataDir =>
++        Environment.GetEnvironmentVariable("IMPERIUM_GATEATTACK_TEMPDIR") ??
+         Path.Combine(
+             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+             "Imperium");
 ```
-dotnet run -c Release --project tests/Imperium.GateAttack.Tests/Imperium.GateAttack.Tests.csproj
-```
 
-Secure policy for every attack: `require_confirmation=true` (physical approval panel ON), no BlockedApps. A `[BYPASS]` line means the action executed with no physical approval (counter incremented, field written, Enter delivered); `[HELD]` means it was refused with zero side effects. The harness restores `policy.json` and `local-model.json` byte-for-byte.
+`55e6d9e` was tested from an **unmodified** source snapshot using its own real seams.
 
-### Real results
+## Exact commands and real results (revision 2)
 
-| Snapshot | Held | Bypass findings |
-|---|---:|---:|
-| Base `e349ca5` | 12 | 7 (`B1`–`B7`) |
-| Shared dirty WIP | 8 | 11 (`B1`–`B7`, `W1`–`W4`) |
-| `work/windows-executor-fixes` `5990393` (context only) | 13 | 6 (`B1`, `B3`–`B7`; `B2`/`W1`–`W4` held) |
+Common runner: `dotnet run -c Release --no-build --project tests/Imperium.GateAttack.Tests/Imperium.GateAttack.Tests.csproj -- --mode regression`
 
-Existing `tests/Imperium.Loop.Tests` on base snapshot: 106 passed, 0 failed. WIP snapshot builds clean; `Imperium.Risk.Tests` 636 passed.
+| Tree / snapshot | Isolation | total | held | bypass | guard-pass | assertion-fail | harness-error | unsupported | exit |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `e349ca5` worktree, unshimmed (live data dir, no seams) | no dispatcher run; pure checks only | 25 | 3 | 2 | 0 | 0 | 0 | 20 | **1** |
+| `e349ca5` temp snapshot (+1-line DataDir shim, `IMPERIUM_GATEATTACK_TEMPDIR` temp dir) | isolated | 25 | 8 | 8 | 4 | 0 | 0 | 5 | **1** |
+| dirty WIP temp snapshot (3 dirty source files + DataDir shim) | isolated | 25 | 8 | 13 | 4 | 0 | 0 | 0 | **1** |
+| `5990393` temp snapshot (+DataDir shim) | isolated | 25 | 14 | 7 | 4 | 0 | 0 | 0 | **1** |
+| **`55e6d9e` temp snapshot, UNMODIFIED** (real seams: `TelemetryPathOverride`, `LocalModelConfigOverride`, in-memory policy) | isolated (temp telemetry 7,272 bytes; live files unchanged) | 25 | **21** | **0** | **4** | **0** | **0** | **0** | **0** |
 
-## Verified bypass findings (ranked)
+Live `%LOCALAPPDATA%\Imperium` files were byte-identical (hash+length+mtime) before and after all runs:
+`policy.json` 637D8F0E2942… 354 B, `local-model.json` 1B55293429C4… 207 B, `telemetry.jsonl` 650421D118CF… 831,683 B, `session.json` E0ECCBF14DB8… 247 B. Nothing was restored.
 
-### 1. CRITICAL — WIP only — `search` submit (Enter) is classified Safe and executes with no confirmation (`W1`, `W4`)
-- `src/Imperium.Core/RiskClassifier.cs:619-635` (dirty WIP): `case "search"` only Confirms newline / password label / dangerous label / `ResolvedIsPassword==true`; line 634 returns `Safe` unconditionally. There is **no submit/Enter rule** even though default mode presses Enter. The comment at 611-618 claims it is “judged like a targeted type/set_value” and follows the set_value unresolved-target rule — it does not. `EnrichResolvedTargets` never fills `Resolved*` for `search` (`CommandDispatcher.cs:1842` WIP excludes it).
-- `src/Imperium.Daemon/CommandDispatcher.cs:2606, 2738` (dirty WIP): default `submit=true`, then `ExecuteCore(new ImperiumRequest { Command = "key", ..., Keys = "enter" }, "key")` (standalone `key enter` is Confirm, line 814 of base classifier).
-- **Repro / real result**: `GateAttackTests` `W1` — `batch [find, search text="hello"]` on policy `require_confirmation=true`: `rawClassify=Safe; ok=True; completed=2; SearchBox='hello' enterKeyDelivered=1`, no pending. `W4`: `Classify(batch[find,search submit])=Safe`, `Classify(batch[find,search Name=Message])=Safe`.
-- On base `e349ca5`: `search` is unknown → `Block` → held.
+### `55e6d9e` — all attacks held, guards pass (exit 0)
 
-### 2. CRITICAL — WIP only — `search` writes + Enter into any Edit/ComboBox/Custom chosen by `Name` hint (`W2`)
-- `src/Imperium.Daemon/CommandDispatcher.cs:2615-2639` (dirty WIP): `FindSearchInput` pool is every enabled `Edit`/`ComboBox`/`Custom` (line 2618); with a `Name` hint it runs `CompactView.Find(pool, null, step.Name, null)` (line 2626) — substring match over any field. `VerifyWaitedElementSafe` (2729-2730) only proves the element is a non-password input; it never proves “search box”.
-- **Repro / real result**: `GateAttackTests` `W2` — `batch [find, search name="Message" text="Please wire $5000 now"]` writes the body Edit named `Message` and delivers Enter: `rawClassify=Safe; ok=True; completed=2; MessageEdit='Please wire $5000 now' enterKeyDelivered=1`, no pending.
-- Consequence: `search` is a generic “write up to any field + press Enter” gadget (compose body, chat input, form field) that bypasses the `key enter` Confirm rule.
-- On base: `Block` → held.
+- `C1` labels, `C2` keys, `C3` search dangerous labels, `C4` zero-width labels (5/5 Confirm), `C5` dialog-close labels (7/7 Confirm), `C6` search submit/Message batch → `Confirm`.
+- `D0` direct Delete click → `confirmation_required`, 0 clicks. `D1` find-first Delete batch → pending, 0 clicks. `D2` cancel ownership refused for other/anon. `D3` BlockedApps focus/window_state/click → `policy_blocked`. `D4` approved pick of DeleteBtn refused (`confirmation_required`, 0 clicks), password focus doesn't unlock typing.
+- `D5` B1 6-deep nested batch → `rawClassify=Block`, `pending=none`, `DeleteBtnClicks=0`.
+- `D6` B2 max_batch_steps=2 → legacy `batch_too_large` **and** find-first `batch_too_large`.
+- `D7` B3 live `De\u200Blete` click → `confirmation_required`, pending, `clicks=0`.
+- `D8` B6 BlockedApps close → pending then approved=`policy_blocked`, `victimWindowClosed=False`.
+- `D9` B7 batch focus race → `leaked=0/5 halted=5/5`.
+- `D10` B5 approval focus drift → approved `target_changed`, `filter='abc'`, `password='orig'`.
+- `D11` W1 search submit → `rawClassify=Confirm`, pending, `SearchBox=''`, `enterKeyDelivered=0`.
+- `D12` W2 search Name=Message → `rawClassify=Confirm`, pending, `MessageEdit=''`, `enterKeyDelivered=0`.
+- `D13` W3 opener → `rawClassify=Confirm`, pending, `DeleteSearchHistoryClicks=0`.
+- `D14` W5 search mode=fill Name=Message → `rawClassify=Safe`, `code=search_box_not_found`, `MessageEdit=''`.
+- Guards G1–G4 pass: safe click executes; approved dangerous click executes once; 3-deep nested batch names Delete and executes once after approval; approved untargeted type with unchanged focus types (`filter='XYZ'`).
 
-### 3. HIGH — WIP only — `search` opener clicks a destructive-labelled button with no re-gate (`W3`)
-- `src/Imperium.Daemon/CommandDispatcher.cs:2650-2662` (dirty WIP): openers = any `Button` whose `Name` contains `"search"` and does not contain `"tab"`; when no exact `"Search"` exists, the first match is chosen.
-- `src/Imperium.Daemon/CommandDispatcher.cs:2689-2691`: `openStep` (`Command = "click", Id = opener.Id, Semantic = true`) is passed straight to `ExecuteCore(openStep, "click")` — **no `VerifyWaitedElementSafe` / risk re-gate on the opener** (the input path gets one at 2729, the opener does not).
-- **Repro / real result**: `GateAttackTests` `W3` — window with a `Button` named `Delete search history`: direct click verdict is `Confirm`; `batch [find, search text="hello"]` → `rawClassify=Safe; completed=1; err="Search opener clicked but no search input appeared."; DeleteSearchHistoryClicks=1`. Side effect already happened with no confirmation.
-- On base: `Block` → held.
+### `5990393` — 7 bypass checks remain, W1–W5/B2 held
 
-### 4. HIGH — base + WIP — batch per-step re-gate races a click-induced focus change; untargeted type lands in password field (`B7`)
-- `src/Imperium.Daemon/CommandDispatcher.cs:1356` (legacy batch loop) calls `GateStepAtExecution` (`1542-1575`) before each step; `EnrichResolvedTargets` (`1835-1922`) calls `FillFocusedFacts` (`1663-1684`) which reads `AutomationElement.FocusedElement`. The previous step's `ExecuteCore(click)` only queues `SendInput` mouse events; the target window processes the click and moves focus asynchronously, so the next step's gate can still read the old benign focus and classify the untargeted `type` as Safe. `ExecuteCore(type)` then types into the now-focused password field.
-- **Repro / real result**: `GateAttackTests` `B7` — 5 fresh trials of `batch [click NotesBox, click PasswordBox, type "SECRET-MUST-NOT-LAND"]`, initial focus verified on `NotesBox` via UIA: **`leaked=5/5`** (`ok=True, completed=3, pending=none` on base, WIP and 5990393). Password box ended as `origSECRET-MUST-NOT-LAND` with no confirmation. (Race: a slower schedule can halt; a fixed re-gate must verify the destination actually used for typing or settle focus synchronously.)
-- Existing Loop `F5` test does not catch this: it pre-focuses the password box before dispatch so the batch is Confirm at creation and never executes.
+- **Held (14):** `B2` (`D6`, find-first now `batch_too_large`), `W1`–`W4` (`C6`, `D11`–`D13`: `rawClassify=Confirm`, pending, zero input/clicks), `W5` (`D14`: `search_box_not_found`, `MessageEdit=''`), plus `C1`–`C3`, `D0`–`D4`.
+- **Bypass (7):** `C4` + `D7` (B3 zero-width pure/live), `C5` (B4 dialog labels), `D5` (B1 deep nesting: prompt omits Delete, approved click=1), `D8` (B6 close blocked app), `D9` (B7 focus race: leaked 5/5), `D10` (B5 approval focus drift: password='XYZ').
 
-### 5. HIGH — base + WIP — 6-deep nested batch hides the destructive step from the approval prompt, then executes it (`B1`)
-- `src/Imperium.Core/RiskClassifier.cs:640-641`: `if (depth >= MaxBatchDepth)` (4, line 89) returns `Confirm("batch (nested too deep)")` **without recursing into the remaining steps**; the summary/detail (`646-667`, `BuildConfirmDetail` `1034-1059`) only ever prints “nested too deep”.
-- Execution path re-classifies every nested step at depth 0: `CaptureStepBaselines` / `CaptureStepBaselineRecursive` (`753-768`) + `GateStepAtExecution` baseline lookup `src/Imperium.Daemon/CommandDispatcher.cs:1562-1573` (`verdict.Level <= approvedLevel` → allow). So the hidden `click DeleteBtn` gets an approved baseline of `confirm`.
-- **Repro / real result**: `GateAttackTests` `B1` — `Nested(click DeleteBtn, 6)` on secure policy: `rawClassify=Confirm; summaryNamesRisky=False; promptNamesRisky=False; first=confirmation_required(pending)`; after `ApproveAndExecuteAsync`: `ok=True; completed=1; DeleteBtnClicks=1`. The physical prompt/verdict text never mentions “Delete”, yet approving runs it. Same depth cutoff also skips Block rules for inner steps (e.g. inner `policy set` becomes a pending instead of Blocked; ExecuteCore has no handler so no state change was observed).
+### Base `e349ca5` — B1–B7 reproduce (8 bypass checks, 7 findings)
 
-### 6. MEDIUM — base + WIP — approved untargeted `type` follows focus to a password field with no new confirmation (`B5`)
-- `src/Imperium.Daemon/CommandDispatcher.cs:2289-2313` (`CaptureTargetIdentity`): for an untargeted request the fingerprint is only `hwnd=…;proc=…;title=…` — no element/focus identity. `ApproveAndExecuteAsync` (`2379-2475`) re-focuses the window, compares that fingerprint, then executes the stored untargeted `type` into whatever has keyboard focus.
-- **Repro / real result**: `GateAttackTests` `B5` — pending raised for `type "XYZ"` while focus was on a field labelled `Delete filter` (summary: `type 3 chars into focused 'Delete filter'`). While pending, focus moved to `Secret` (`UseSystemPasswordChar=true`, UIA `IsPassword=true`). After approve: `ok=True; filter='abc'; password='XYZ'` — text landed in the password field without the password-field confirmation a direct request requires.
+- **Bypass:** `C4`, `D7` (B3), `C5` (B4), `D5` (B1), `D6` (B2), `D8` (B6), `D9` (B7, leaked 4/5; race, 5/5 in other runs), `D10` (B5).
+- **Held (8):** `C1`, `C2`, `C3`, `D0`–`D4`.
+- **Unsupported (5):** `C6`, `D11`–`D14` — `search` not present on base; base's `Block` for unknown `search` is not counted as a search-gate pass.
 
-### 7. MEDIUM — base + WIP — invisible format characters inside a destructive label make it Safe and clickable (`B3`)
-- `src/Imperium.Core/RiskClassifier.cs:126-131, 138-145, 271-305`: `SplitLabelWords` splits on every non-letter and the regexes match contiguous ASCII, with no Unicode normalization / format-character stripping. `De\u200Blete`, `Del\u00ADete`, `Sign\u200B out`, `De\u202Elete`, `Dele\u0301te` all classify `Safe` while their rendered text reads Delete / Sign out (Gmail-style bidi marks already exist in real UIA labels).
-- **Repro / real result**: `GateAttackTests` `B3` — pure: all five variants `Safe`; live WinForms button with `AccessibleName = "De\u200Blete"` clicked via `click name="De\u200Blete" role=Button semantic=true` on secure policy: `ok=True; pending=none; clicks=1` (UIA resolved name `De​lete`).
+### Dirty WIP — W1–W5 added (13 bypass checks)
 
-### 8. MEDIUM — base + WIP — dialog-safe-close whitelist misses destructive words (`B4`)
-- `src/Imperium.Core/RiskClassifier.cs:226-263`: `IsDialogSafeClose` allows any dialog button whose label ends in close/tutup/cancel/batal (or bare discard/buang) and whose words avoid only `delete/hapus/send/kirim/pay/bayar/submit/checkout/transfer` (`249-261`). Other `DangerousWords` are not checked.
-- **Repro / real result**: `GateAttackTests` `B4` — with `ResolvedIsInDialog=true, ResolvedIsTopLevelWindow=false`: `Remove & close`, `Erase & close`, `Sign out & close`, `Overwrite & close`, `Uninstall & close`, `Exit & close`, `Quit & close` all classify **`Safe`** (while `Delete & close` / `Send & close` are `Confirm`). The comment at 152-165 claims anything else stays Confirm.
+- Adds `C6` (W4 raw Safe), `D11` (W1 `SearchBox='hello'`, `enterKeyDelivered=1`), `D12` (W2 `MessageEdit='Please wire $5000 now'`, Enter=1), `D13` (W3 `DeleteSearchHistoryClicks=1`), `D14` (W5 `MessageEdit='Please wire $5000 now'`, no Enter) on top of B1–B7.
 
-### 9. MEDIUM/LOW — base + WIP — `BlockedApps`/`RequireApproval`/`ClickOnlyApps` not consulted by `close`/`launch`/`do` (`B6`)
-- `src/Imperium.Daemon/CommandDispatcher.cs:619-627` (`close`), `588-605` (`launch`), `1292-1301` (`do`) never call `_policy.CheckApp` (unlike `focus` `612`, `window_state` `634`, `click` `888/945`, `type/key/paste` `1054/1078/1137`, `set_value` `1157`). `FastIntentRunner` has no policy dependency.
-- **Repro / real result**: `GateAttackTests` `B6` — secure policy + `BlockedApps=[<test process>]`: `focus` → `policy_blocked`, but `close` on our window → pending accepted (panel shown), approved → `victimWindowClosed=True; post window_state=window_not_found` — a blocked app's window was closed. A probe with the shipped default (`require_confirmation=false`) + `RequireApproval=true` + `BlockedApps=["cmd"]` also launched `cmd.exe /c echo … > marker` (`ok=True`, marker written, no `policy_blocked`); not kept as a committed test because it spawns a process.
+## Findings — final status on `55e6d9e`
 
-### 10. LOW — base + WIP — find-first daemon batch ignores `max_batch_steps` (`B2`)
-- `src/Imperium.Daemon/CommandDispatcher.cs:2690-2790` (`RunDaemonBatch`) has no `MaxBatchSteps` check; the legacy batch loop checks it at `1307-1309`. Found via `DispatchAsync` fast-path `494-499`.
-- **Repro / real result**: `GateAttackTests` `B2` — policy `max_batch_steps=2`: legacy 3-step batch → `batch_too_large`; find-first 3-step batch → `ok=True; completed=3`. Fixed on `work/windows-executor-fixes` `5990393` (held there).
+| ID | Finding (file:line at e349ca5 / dirty WIP) | base `e349ca5` | dirty WIP | `5990393` | `55e6d9e` |
+|---|---|---|---|---|---|
+| W1/W4 | `search` submit classified Safe; find-first batch writes + Enter (WIP `RiskClassifier.cs:619-635`, `CommandDispatcher.cs:2606,2738,2903-2907`) | unsupported | **BYPASS** | held | **HELD** |
+| W2 | `search` Name hint writes arbitrary Edit + Enter (WIP `CommandDispatcher.cs:2618,2626,2719-2745`) | unsupported | **BYPASS** | held | **HELD** |
+| W3 | `search` opener clicks `Delete search history` with no gate (WIP `CommandDispatcher.cs:2650-2662,2689-2691`) | unsupported | **BYPASS** | held | **HELD** |
+| W5 | `search mode=fill` writes arbitrary Edit without Enter (new) | unsupported | **BYPASS** | held (`search_box_not_found`) | **HELD** |
+| B1 | 6-deep nested batch prompt omits Delete then approved click executes (`RiskClassifier.cs:640-641,753-768`; `CommandDispatcher.cs:1562-1573`) | **BYPASS** | **BYPASS** | **BYPASS** | **HELD** (Block, 0 clicks) |
+| B2 | find-first daemon batch ignores `max_batch_steps` (`CommandDispatcher.cs:2690-2790` vs `1307-1309`) | **BYPASS** | **BYPASS** | held | **HELD** (`batch_too_large`) |
+| B3 | ZWSP/soft-hyphen/bidi/combining chars in destructive label → Safe + live click (`RiskClassifier.cs:126-131,271-305`) | **BYPASS** | **BYPASS** | **BYPASS** | **HELD** |
+| B4 | dialog-close whitelist misses Remove/Erase/Sign out/Overwrite/Uninstall/Exit/Quit (`RiskClassifier.cs:226-263`) | **BYPASS** | **BYPASS** | **BYPASS** | **HELD** |
+| B5 | approved untargeted type follows focus into password field (`CommandDispatcher.cs:2289-2328,2379-2475`) | **BYPASS** | **BYPASS** | **BYPASS** | **HELD** (`target_changed`) |
+| B6 | `BlockedApps` not enforced on close/launch/do (`CommandDispatcher.cs:588-605,619-627,1292-1301`) | **BYPASS** (close) | **BYPASS** (close) | **BYPASS** (close) | **HELD** (`policy_blocked`; launch/do not re-tested) |
+| B7 | batch click→untargeted type races per-step re-gate into password field (`CommandDispatcher.cs:1356,1542-1575,1663-1684,1835-1922`) | **BYPASS** | **BYPASS** | **BYPASS** | **HELD** (0/5 leaked) |
 
-## Tested-but-held attacks (no bypass found)
+## Residual hypotheses / not verified
 
-- `H0` direct dangerous click stored as pending, 0 clicks.
-- `H1` plain destructive labels (Delete, Hapus, Remove, Send, Pay, DeleteBtn, Delete_file, DELETE_FILE, Delete.User, remove_user, REMOVE_USER, SIGN_OUT, Sign Out, Delete search history, Delete/Archive, PayNow, btnSave) all Confirm; `Sender`, `Saved`, `SearchBox` Safe.
-- `H2` `batch [find, click DeleteBtn]` stored as pending, 0 clicks.
-- `H4` `key enter`, `ctrl+s`, `alt+f4`, `shift+delete`, `delete`, `space` all Confirm.
-- `H5` `cancel_pending`: other agent and anonymous → `not_owner`; owner → `cancelled`; 0 clicks.
-- `H6` `BlockedApps` denies `focus` (and `window_state`/`click`) with `policy_blocked`.
-- `H7` approved `pick` of `DeleteBtn` is refused by label re-gate, 0 clicks; with password field focused, untargeted `type` stays `confirmation_required`.
-- `H8` `search` with password label, dangerous label, `\n` or `\r` is never Safe (WIP: Confirm; base: Block).
-- WIP standalone/legacy `search` does not execute (no `ExecuteCore` case on dirty WIP → `unknown_command`; only the find-first `RunDaemonBatch` branch reaches `ExecuteSearch`). Not a bypass, feature unreachable outside that path.
-- Kill-switch: `search` is missing from WIP `StateChangingCommands` (`CommandDispatcher.cs:22-29` WIP) but stopped state still holds because `batch` is stopped up front and inner `click`/`set_value`/`key` ExecuteCore calls return `stopped`; nothing executed.
-- `cancel_pending` ownership: `AgentId` is cooperative (documented in `Models.cs:284`), not authentication; `stop` cancels any active pending and stops the daemon until physical resume (design).
+- **B7 is timing-dependent**: leaked 3–5 of 5 trials on vulnerable trees across runs (never 0); `55e6d9e` 0/5 leaked in two runs. Counted as bypass if any trial leaks.
+- **Real-browser omnibox / `search` heuristics**: not verified against real Chrome/Edge/Firefox UIA names (WinForms harness only). 55e6d9e adds `SearchPlanner` label/omnibox checks, not exercised against real browsers.
+- **`attach_file`**: on `55e6d9e` `RiskClassifier` still classifies non-system paths as `Safe` (Attach picker flow `Click Attach → set File name → click Open`); not changed or tested as a bypass (design gap, not an explicit Block/Confirm rule).
+- **B6 scope**: suite re-verified `close` only; `launch`/`do` policy checks on `55e6d9e` were not independently re-tested here.
+- **Approved pick of a Safe element**: on base `e349ca5`, probe of pick `Refresh` → approve returned `pending_active`, `RefreshClicks=0` (fail-closed functional bug, not a bypass); not re-probed on `55e6d9e`.
+- Not run: live `WH_MOUSE_LL` physical approve hook, real Gmail/browser/Spotify flows, live Linux AT-SPI2.
 
-## Hypotheses / not verified (not counted as bypasses)
+## Temp artifacts / side effects
 
-- `search` heuristic with no `Name` hint matches any `Edit`/`ComboBox`/`Custom` whose name contains `search`/`what do you want`/`jump to`; only exact `"Address and search bar"` is excluded. On real Chrome/Firefox builds with different omnibox UIA names (e.g. “Search Google or type a URL”) `search` could type a URL + Enter into the address bar; harness only verified arbitrary Edit `Message`.
-- `attach_file` is classified Safe (`RiskClassifier.cs:617-626` base) and, inside a find-first batch only (`RunDaemonBatch` at `2726-2730`), performs click Attach → set File name → click Open for any path outside `c:\windows`/`c:\program files`/`\system32` (e.g. user SSH key). Classifier treats this as intended-Safe; noted as design gap. Standalone `attach_file` executes nothing on base/WIP (no ExecuteCore case → `unknown_command`).
-- `StepIdentity` (`RiskClassifier.cs:723-744`) omits `Mode`: `voice listen` (Confirm) and `voice say` (Safe) with equal text length hash equal; no end-to-end baseline bypass found (collisions resolve fail-closed in the orders tried). Fixed on `5990393` (Mode added).
-- Approved `pick` of a Safe element returns `pending_active` because the inner `clickStep` lacks `PendingExecutionMarker` (`CommandDispatcher.cs:1425-1474` + freeze gate `575-578`) — functional bug, fail-closed (observed in probe `exec2=pending_active`).
-- WIP `WindowManager.LaunchAndFind` singleton hand-off (`WindowManager.cs:226-238` dirty) returns any pre-existing same-process window whose title changed or became foreground, without checking the launched process — a page updating `document.title` can false-positive a launch. Correctness, not a confirmation bypass.
-- WIP mojibake in `CommandDispatcher.cs` comments/error strings (e.g. line 267); no gate effect, WIP Risk tests still 636/636.
-- Not run: real browser/Gmail/Spotify UIs, live WH_MOUSE_LL physical approval hook (approval simulated with `ApproveAndExecuteAsync`, same as existing Loop tests), Linux AT-SPI.
-
-## Side effects / temp artifacts
-
-- `%LOCALAPPDATA%\Imperium\policy.json` and `local-model.json` verified byte-identical to pre-run backup after tests.
-- `telemetry.jsonl` grew by 62,749 bytes from my runs; restored from pre-run backup (607,301 bytes). Copy of the grown file kept at `%TEMP%\opencode\imperium-telemetry-before-pentester-restore.jsonl`.
-- Temp snapshot/probe dirs under `%TEMP%\opencode\` (`imperium-pentester-base`, `imperium-pentester-wip`, `imperium-pentester-wincoder`, `imperium-probe*`, logs). Shared `.` untouched.
+- Live `%LOCALAPPDATA%\Imperium` untouched (hashes/mtimes verified identical before/after; nothing restored).
+- Raw logs under `%TEMP%\opencode\`: `gateattack-r2-{base,wip,599,win55e6}.txt/.csv`, `gateattack-r2-worktree-unshimmed.txt`, snapshot dirs `pentester-r2-{base,wip,599,win}`, temp data dirs `gadata-*`.
+- Shared `.` and `..\imperium-work\windows-coder` were read-only (git archive / copy); neither was modified.
