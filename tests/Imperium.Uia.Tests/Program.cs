@@ -350,8 +350,99 @@ internal static class Program
             }
         }
 
-        // --- 9. Benchmark: median/max of 15 runs per path ---
+        // --- 9. WindowManager.LaunchAndFind single-instance hand-off ---
+        RunLaunchAndFindTests();
+
+        // --- 10. Benchmark: median/max of 15 runs per path ---
         RunBenchmark(hwnd);
+    }
+
+    private static void RunLaunchAndFindTests()
+    {
+        WindowInfo W(long hwnd, string proc, string title, bool fg, int w = 800, int h = 600) => new()
+        {
+            Hwnd = hwnd, Process = proc, Title = title, IsForeground = fg,
+            Bounds = new RectInfo { Width = w, Height = h }
+        };
+        Process QuickExit()
+        {
+            var p = Process.Start(new ProcessStartInfo("cmd.exe", "/c exit 0")
+            { UseShellExecute = false, CreateNoWindow = true })!;
+            p.WaitForExit(5000);
+            return p;
+        }
+        Process SlowExit() =>
+            Process.Start(new ProcessStartInfo("cmd.exe", "/c ping -n 30 127.0.0.1 >nul")
+            { UseShellExecute = false, CreateNoWindow = true })!;
+
+        var before = new List<WindowInfo>
+        {
+            W(10, "brave", "Old - Brave", false),
+            W(20, "brave", "Other - Brave", false),
+            W(30, "notepad", "notes - Notepad", true)
+        };
+        var afterHandoff = new List<WindowInfo>
+        {
+            W(10, "brave", "Example - Brave", true),
+            W(20, "brave", "Other - Brave", false),
+            W(30, "notepad", "notes - Notepad", false)
+        };
+
+        // 1) Hand-off: launcher exits, an existing same-process window became
+        // foreground + changed title, no new hwnd ever appears -> that window
+        // is returned instead of burning the full timeout.
+        int calls = 0;
+        var handoff = WindowManager.LaunchAndFind(@"C:\Program Files\Brave\brave.exe", "https://example.com", 1500,
+            _ => QuickExit(),
+            _ => ++calls == 1 ? before : afterHandoff,
+            _ => Thread.Sleep(5));
+        Check(handoff?.Hwnd == 10, $"LaunchAndFind: exited launcher + foreground changed-title existing window = hand-off (hwnd={handoff?.Hwnd})");
+
+        // 2) A brand-new main window is returned by the normal path and wins
+        // over an existing-window hand-off candidate.
+        calls = 0;
+        var newWin = WindowManager.LaunchAndFind("brave.exe", "https://example.com", 1500,
+            _ => QuickExit(),
+            _ => ++calls == 1 ? before : new List<WindowInfo>
+            {
+                W(10, "brave", "Example - Brave", true),
+                W(40, "brave", "New window - Brave", false)
+            },
+            _ => Thread.Sleep(5));
+        Check(newWin?.Hwnd == 40, $"LaunchAndFind: new hwnd wins over existing-window hand-off (hwnd={newWin?.Hwnd})");
+
+        // 3) Background title churn is not a hand-off: launcher exits, only a
+        // background same-process window's title changed, foreground stays on
+        // another app -> no hand-off (times out null).
+        calls = 0;
+        var bg = WindowManager.LaunchAndFind("brave.exe", "https://example.com", 120,
+            _ => QuickExit(),
+            _ => ++calls == 1 ? before : new List<WindowInfo>
+            {
+                W(10, "brave", "Old - Brave", false),
+                W(20, "brave", "Other title - Brave", false),
+                W(30, "notepad", "notes - Notepad", true)
+            },
+            _ => Thread.Sleep(5));
+        Check(bg == null, $"LaunchAndFind: background title change is not returned as hand-off (hwnd={bg?.Hwnd})");
+
+        // 4) Launcher still running: an existing same-process window becoming
+        // foreground with a new title is ignored (a real second instance is
+        // opening its own window; its new hwnd is what the normal path waits for).
+        using var slow = SlowExit();
+        try
+        {
+            calls = 0;
+            var stillRunning = WindowManager.LaunchAndFind("brave.exe", "https://example.com", 120,
+                _ => slow,
+                _ => ++calls == 1 ? before : afterHandoff,
+                _ => Thread.Sleep(5));
+            Check(stillRunning == null, $"LaunchAndFind: existing-window change ignored while launcher still runs (hwnd={stillRunning?.Hwnd})");
+        }
+        finally
+        {
+            try { if (!slow.HasExited) slow.Kill(true); } catch { }
+        }
     }
 
     private static void RunBenchmark(long hwnd)

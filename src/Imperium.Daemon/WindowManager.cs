@@ -183,17 +183,36 @@ internal static class WindowManager
         return NativeMethods.PostMessage(hwnd, NativeMethods.WM_CLOSE, nint.Zero, nint.Zero);
     }
 
-    public static WindowInfo? LaunchAndFind(string app, string? args, int timeoutMs = 8000)
+    public static WindowInfo? LaunchAndFind(string app, string? args, int timeoutMs = 8000) =>
+        LaunchAndFind(app, args, timeoutMs,
+            startProcess: psi => Process.Start(psi),
+            listWindows: ListWindows,
+            sleep: ms => Thread.Sleep(ms));
+
+    // Test seam: same poll loop with injectable process start / window list /
+    // sleep so the single-instance hand-off ordering is testable without
+    // launching real apps. Production always calls the overload above.
+    internal static WindowInfo? LaunchAndFind(string app, string? args, int timeoutMs,
+        Func<ProcessStartInfo, Process?> startProcess,
+        Func<bool, List<WindowInfo>> listWindows,
+        Action<int> sleep)
     {
-        var before = ListWindows(false).Select(w => w.Hwnd).ToHashSet();
+        var beforeWindows = listWindows(false);
+        var before = beforeWindows.Select(w => w.Hwnd).ToHashSet();
+        // Process-image key for single-instance hand-off detection: a clean
+        // exe path/name maps to the same file-name-without-extension that
+        // WindowInfo.Process carries; shell verbs/URIs/arg strings map to
+        // null and simply keep the normal new-window path.
+        var appKey = LaunchHandoff.ProcessKey(app);
         var psi = new ProcessStartInfo
         {
             FileName = app,
             Arguments = args ?? string.Empty,
             UseShellExecute = true
         };
-        var proc = Process.Start(psi);
-        int? targetPid = proc?.Id;
+        Process? proc = startProcess(psi);
+        int? targetPid = null;
+        try { targetPid = proc?.Id; } catch { }
 
         var sw = Stopwatch.StartNew();
         WindowInfo? bestSmall = null;
@@ -201,23 +220,35 @@ internal static class WindowManager
 
         while (sw.ElapsedMilliseconds < timeoutMs)
         {
-            Thread.Sleep(50);
-            var windows = ListWindows(false);
+            sleep(50);
+            var windows = listWindows(false);
             var candidates = windows.Where(w =>
                 !before.Contains(w.Hwnd) || (targetPid.HasValue && w.Pid == targetPid.Value && !before.Contains(w.Hwnd)))
                 .ToList();
 
             // Prefer real application windows over tiny popups/bubbles like Chrome's "Terjemahkan halaman ini?"
-            var mainCandidates = candidates.Where(w =>
-            {
-                if (w.Bounds.Width < 360 || w.Bounds.Height < 240) return false;
-                var exStyle = NativeMethods.GetWindowLongPtr(new nint(w.Hwnd), unchecked((int)NativeMethods.GWL_EXSTYLE)).ToInt64();
-                bool isTool = (exStyle & NativeMethods.WS_EX_TOOLWINDOW) != 0;
-                return !isTool;
-            }).OrderByDescending(w => (long)w.Bounds.Width * w.Bounds.Height).ToList();
+            var mainCandidates = candidates.Where(IsMainWindowCandidate)
+                .OrderByDescending(w => (long)w.Bounds.Width * w.Bounds.Height).ToList();
 
             if (mainCandidates.Count > 0)
                 return mainCandidates[0];
+
+            // Single-instance hand-off (Chrome/Brave/Spotify/…): launching a
+            // second instance hands its arguments to the RUNNING process
+            // (which opens a tab or foregrounds an existing window) and the
+            // launched stub exits — no new hwnd ever appears. Trust an
+            // existing same-process window only after the launcher exited,
+            // only when it is the FOREGROUND window now, and only when it
+            // changed (became foreground / gained a title/tab) relative to
+            // the pre-launch snapshot. Background title churn and a still-
+            // running second instance never count. The unchanged-but-already-
+            // foreground re-launch case is accepted after a short grace once
+            // the launcher exited and no new window appeared.
+            bool launcherExited = LauncherHasExited(proc);
+            var handedOff = LaunchHandoff.Find(beforeWindows, windows, appKey, launcherExited,
+                acceptUnchangedForeground: sw.ElapsedMilliseconds >= HandoffGraceMs);
+            if (handedOff != null)
+                return handedOff;
 
             // Fallback to a small window only if no main window appears within 600ms
             if (candidates.Count > 0)
@@ -229,6 +260,22 @@ internal static class WindowManager
             }
         }
         return bestSmall;
+    }
+
+    private const long HandoffGraceMs = 1500;
+
+    private static bool LauncherHasExited(Process? proc)
+    {
+        if (proc == null) return false; // unknown launcher state: never claim a hand-off
+        try { return proc.HasExited; }
+        catch { return false; }
+    }
+
+    private static bool IsMainWindowCandidate(WindowInfo w)
+    {
+        if (w.Bounds.Width < 360 || w.Bounds.Height < 240) return false;
+        var exStyle = NativeMethods.GetWindowLongPtr(new nint(w.Hwnd), unchecked((int)NativeMethods.GWL_EXSTYLE)).ToInt64();
+        return (exStyle & NativeMethods.WS_EX_TOOLWINDOW) == 0;
     }
 
     public static string GetProcessName(uint pid)

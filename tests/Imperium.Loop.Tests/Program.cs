@@ -56,6 +56,7 @@ internal static class Program
             RunIslandTests();
             RunUxGateFixTests();
             RunConfirmationOptOutTests();
+            RunWindowsExecutorFixTests();
         }
         finally
         {
@@ -1376,6 +1377,175 @@ internal static class Program
             _policy.UpdatePolicy(saved);
             try { _dispatcher.PendingStore.CancelActive(DateTimeOffset.UtcNow, "test_cleanup"); } catch { }
             _overlayForTestHide?.HideConfirmation();
+        }
+    }
+
+    private static void RunWindowsExecutorFixTests()
+    {
+        _policy.Resume();
+        _dispatcher.PendingStore.CancelActive(DateTimeOffset.UtcNow, "test_cleanup");
+        _overlayForTestHide?.HideConfirmation();
+        long hwnd = _window.Hwnd;
+
+        // --- ShowTiming view flag survives per-step cloning (raw or parent) ---
+        var rawTimingClone = CommandDispatcher.CloneStepForBatch(
+            new ImperiumRequest { Command = "find", ShowTiming = true },
+            new ImperiumRequest { Command = "batch" });
+        var parentTimingClone = CommandDispatcher.CloneStepForBatch(
+            new ImperiumRequest { Command = "find" },
+            new ImperiumRequest { Command = "batch", ShowTiming = true });
+        var inheritPrecedence = CommandDispatcher.CloneStepForBatch(
+            new ImperiumRequest { Command = "find", ShowTiming = false },
+            new ImperiumRequest { Command = "batch", ShowTiming = true });
+        Check(rawTimingClone.ShowTiming == true && parentTimingClone.ShowTiming == true && inheritPrecedence.ShowTiming == false,
+            "WIP: CloneStepForBatch propagates ShowTiming (raw value, else parent)",
+            $"raw={rawTimingClone.ShowTiming} parent={parentTimingClone.ShowTiming} explicitFalse={inheritPrecedence.ShowTiming}");
+
+        // --- search: fill-only writes the query into a verified search-named
+        // Edit without Enter and without creating a pending ---
+        var searchBox = _window.AddTextBox("Search box");
+        _window.Invoke(() => searchBox.Text = "orig");
+        var fillResp = Send(new ImperiumRequest
+        {
+            Command = "search", Hwnd = hwnd, Name = "Search box", Text = "planet mars", Mode = "fill"
+        });
+        Check(fillResp.Ok && _window.ReadText(searchBox) == "planet mars" && string.IsNullOrWhiteSpace(fillResp.PendingId),
+            "search: Mode=fill writes the query into a resolved search-named Edit (no Enter, no pending)",
+            $"ok={fillResp.Ok} code={fillResp.Code} err={fillResp.Error} text='{_window.ReadText(searchBox)}' pending={fillResp.PendingId}");
+
+        // --- search: an explicit name hint can never turn an arbitrary Edit
+        // ("Message") into a type+Enter target ---
+        var messageBox = _window.AddTextBox("Message");
+        _window.Invoke(() => messageBox.Text = "keep-me");
+        var notSearchResp = Send(new ImperiumRequest
+        {
+            Command = "search", Hwnd = hwnd, Name = "Message", Text = "SHOULD-NOT-WRITE", Mode = "fill"
+        });
+        Check(!notSearchResp.Ok && notSearchResp.Code == "search_box_not_found" && _window.ReadText(messageBox) == "keep-me",
+            "search: non-search Edit ('Message') is refused, nothing written",
+            $"ok={notSearchResp.Ok} code={notSearchResp.Code} err={notSearchResp.Error} text='{_window.ReadText(messageBox)}'");
+
+        // --- search: submit mode is Confirm (panel ON) before ANY input;
+        // approved execution fills the verified box, focuses it, presses Enter ---
+        _window.Invoke(() => searchBox.Text = "orig2");
+        var submitResp = Send(new ImperiumRequest
+        {
+            Command = "search", Hwnd = hwnd, Name = "Search box", Text = "golden hour"
+        });
+        Check(!submitResp.Ok && submitResp.Code == "confirmation_required"
+              && !string.IsNullOrWhiteSpace(submitResp.PendingId) && _window.ReadText(searchBox) == "orig2",
+            "search: default submit mode returns confirmation_required with zero input (panel ON)",
+            $"ok={submitResp.Ok} code={submitResp.Code} pending={submitResp.PendingId} text='{_window.ReadText(searchBox)}'");
+        if (!string.IsNullOrWhiteSpace(submitResp.PendingId))
+        {
+            Thread.Sleep(1100);
+            var execSubmit = _dispatcher.ApproveAndExecuteAsync(submitResp.PendingId!).GetAwaiter().GetResult();
+            bool submitOk = execSubmit != null && execSubmit.Ok && _window.ReadText(searchBox) == "golden hour";
+            Check(submitOk,
+                "search: approved submit executes end-to-end inside the pending (marker propagated, Enter sent)",
+                $"ok={execSubmit?.Ok} code={execSubmit?.Code} err={execSubmit?.Error} text='{_window.ReadText(searchBox)}'");
+            if (!submitOk)
+            {
+                _dispatcher.PendingStore.CancelActive(DateTimeOffset.UtcNow, "test_cleanup");
+                _overlayForTestHide?.HideConfirmation();
+            }
+        }
+
+        // --- approved find-first batch with a submit-search step: the legacy
+        // approved-pending batch loop must run `search` (not unknown_command)
+        // and its inner set_value/key must not freeze on its own pending ---
+        _window.Invoke(() => searchBox.Text = "orig3");
+        var batchSearch = Send(new ImperiumRequest
+        {
+            Command = "batch", Hwnd = hwnd,
+            Steps = new List<ImperiumRequest>
+            {
+                new() { Command = "find", Hwnd = hwnd, Role = "Edit", Name = "Search box" },
+                new() { Command = "search", Hwnd = hwnd, Name = "Search box", Text = "batch query" }
+            }
+        });
+        bool batchPendingShape = !batchSearch.Ok && batchSearch.Code == "confirmation_required"
+            && !string.IsNullOrWhiteSpace(batchSearch.PendingId) && _window.ReadText(searchBox) == "orig3";
+        Check(batchPendingShape,
+            "search: batch with submit-search confirms first with zero input (panel ON)",
+            $"ok={batchSearch.Ok} code={batchSearch.Code} err={batchSearch.Error} text='{_window.ReadText(searchBox)}'");
+        if (batchPendingShape)
+        {
+            Thread.Sleep(1100);
+            var execBatch = _dispatcher.ApproveAndExecuteAsync(batchSearch.PendingId!).GetAwaiter().GetResult();
+            bool batchOk = execBatch != null && execBatch.Ok && execBatch.CompletedSteps == 2
+                && _window.ReadText(searchBox) == "batch query";
+            Check(batchOk,
+                "search: approved find-first batch executes find+search fully (no unknown_command, no self-freeze)",
+                $"ok={execBatch?.Ok} code={execBatch?.Code} err={execBatch?.Error} completed={execBatch?.CompletedSteps} text='{_window.ReadText(searchBox)}'");
+            if (!batchOk)
+            {
+                _dispatcher.PendingStore.CancelActive(DateTimeOffset.UtcNow, "test_cleanup");
+                _overlayForTestHide?.HideConfirmation();
+            }
+        }
+
+        // --- panel OFF: find-first batch with submit-search executes
+        // immediately through the RunDaemonBatch fast path (no pending) ---
+        {
+            var savedForOff = CloneTestPolicy(_policy.Policy);
+            var offPolicy = CloneTestPolicy(savedForOff);
+            offPolicy.RequireConfirmation = false;
+            _policy.UpdatePolicy(offPolicy);
+            try
+            {
+                _window.Invoke(() => searchBox.Text = "orig-off");
+                var offBatch = Send(new ImperiumRequest
+                {
+                    Command = "batch", Hwnd = hwnd,
+                    Steps = new List<ImperiumRequest>
+                    {
+                        new() { Command = "find", Hwnd = hwnd, Role = "Edit", Name = "Search box" },
+                        new() { Command = "search", Hwnd = hwnd, Name = "Search box", Text = "off query" }
+                    }
+                });
+                Check(offBatch.Ok && offBatch.CompletedSteps == 2 && _window.ReadText(searchBox) == "off query",
+                    "search: panel OFF find-first daemon batch runs find+submit-search immediately (RunDaemonBatch path)",
+                    $"ok={offBatch.Ok} code={offBatch.Code} err={offBatch.Error} completed={offBatch.CompletedSteps} text='{_window.ReadText(searchBox)}'");
+            }
+            finally
+            {
+                _policy.UpdatePolicy(savedForOff);
+                _dispatcher.PendingStore.CancelActive(DateTimeOffset.UtcNow, "test_cleanup");
+                _overlayForTestHide?.HideConfirmation();
+            }
+        }
+
+        // --- max_batch_steps cannot be bypassed through the find-first
+        // daemon batch fast path ---
+        {
+            var savedPolicy = CloneTestPolicy(_policy.Policy);
+            var tight = CloneTestPolicy(savedPolicy);
+            tight.RequireConfirmation = false;
+            tight.MaxBatchSteps = 2;
+            _policy.UpdatePolicy(tight);
+            try
+            {
+                var overLimit = Send(new ImperiumRequest
+                {
+                    Command = "batch", Hwnd = hwnd,
+                    Steps = new List<ImperiumRequest>
+                    {
+                        new() { Command = "find", Hwnd = hwnd, Role = "Edit", Name = "Search box" },
+                        new() { Command = "wait_for", Hwnd = hwnd, WaitFor = new ExpectSpec { Name = "Search box", TimeoutMs = 200 } },
+                        new() { Command = "wait_for", Hwnd = hwnd, WaitFor = new ExpectSpec { Name = "Search box", TimeoutMs = 200 } }
+                    }
+                });
+                Check(!overLimit.Ok && overLimit.Code == "batch_too_large",
+                    "batch: find-first fast path enforces max_batch_steps",
+                    $"ok={overLimit.Ok} code={overLimit.Code} err={overLimit.Error}");
+            }
+            finally
+            {
+                _policy.UpdatePolicy(savedPolicy);
+                _dispatcher.PendingStore.CancelActive(DateTimeOffset.UtcNow, "test_cleanup");
+                _overlayForTestHide?.HideConfirmation();
+            }
         }
     }
 

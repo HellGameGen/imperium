@@ -24,8 +24,7 @@ internal sealed class CommandDispatcher
         "launch", "focus", "close", "close_window", "window_state", "resize", "resize_window",
         "click", "double_click", "right_click", "move", "drag", "scroll",
         "key", "keys", "hotkey", "type", "paste", "set_value", "do", "batch", "run", "pick",
-        "find", "wait_for", "expect"
-        , "attach_file"
+        "find", "wait_for", "expect", "attach_file", "search"
     };
 
     public CommandDispatcher(
@@ -134,7 +133,7 @@ internal sealed class CommandDispatcher
         // Reject malformed postconditions before asking to approve an action
         // that ExecuteCore could never run. This performs no input or UIA polling.
         if (req.Expect != null && cmd is "click" or "double_click" or "right_click"
-            or "key" or "keys" or "hotkey" or "type" or "paste" or "set_value")
+            or "key" or "keys" or "hotkey" or "type" or "paste" or "set_value" or "search")
         {
             var invalid = ValidateExpect(req.Expect, ResolveWindow(req.Hwnd, req.App));
             if (invalid != null) return Done(invalid);
@@ -1479,6 +1478,18 @@ internal sealed class CommandDispatcher
                 return clickResp;
             }
 
+            case "search":
+            {
+                // Standalone, approved-pending re-entry, and legacy batch step
+                // all reach the same composite the daemon batch runner uses.
+                return ExecuteSearch(req, req.FrameToken, out _, out _);
+            }
+
+            case "attach_file":
+            {
+                return ExecuteAttachFile(req, req.FrameToken, out _, out _);
+            }
+
             case "voice":
             {
                 var mode = (req.Mode ?? "say").ToLowerInvariant();
@@ -1838,7 +1849,7 @@ internal sealed class CommandDispatcher
         long? hwnd = req.Hwnd ?? inheritedHwnd;
         string? frameToken = req.FrameToken ?? inheritedFrameToken;
 
-        if (cmd is "click" or "double_click" or "right_click" or "type" or "paste" or "set_value")
+        if (cmd is "click" or "double_click" or "right_click" or "type" or "paste" or "set_value" or "search")
         {
             bool targeted = req.Id.HasValue || TargetedByNameRoleAutomationId(req);
             req.ResolvedTargetFound = req.ResolvedIsPassword = req.ResolvedIsInput = null;
@@ -2574,6 +2585,199 @@ internal sealed class CommandDispatcher
         !string.IsNullOrEmpty(req.Name) || !string.IsNullOrEmpty(req.Role) || !string.IsNullOrEmpty(req.AutomationId);
 
     /// <summary>
+    /// search composite (standalone command, daemon batch step, legacy or
+    /// approved-pending batch step): fill the page's own search box with
+    /// step.Text and, unless Mode="fill", submit it. Resolution runs entirely
+    /// in-daemon on a fresh wide snapshot (3000 nodes, depth 24):
+    ///   1. a unique actionable input (Edit/ComboBox/SearchBox) whose OWN UIA
+    ///      name/automation-id proves search semantics, not password-labelled,
+    ///      not browser omnibox/tab-search chrome; explicit automation_id/name
+    ///      selectors narrow the search-semantics pool only (an arbitrary
+    ///      "Message"/"Notes" Edit can never match);
+    ///   2. else click a unique page search-opener button (browser tab-search
+    ///      chrome, "Clear search", "Search history" etc. excluded) and poll
+    ///      bounded for the input it opens; ambiguity refuses, a missing box
+    ///      refuses honestly (search_box_not_found) instead of typing blind.
+    /// The chosen element is re-resolved live and re-gated on its own facts
+    /// (VerifyWaitedElementSafe) before any input. Submit mode (default) is
+    /// classified Confirm because it presses Enter: it physically focuses the
+    /// verified box, writes the query through ExecuteCore set_value, then
+    /// presses Enter through ExecuteCore key (policy, kill-switch and expect
+    /// machinery unchanged); Mode="fill" writes only. Internal requests carry
+    /// the approved-pending marker so an approved batch never freezes itself.
+    /// </summary>
+    private ImperiumResponse ExecuteSearch(ImperiumRequest step, string? boundFrame,
+        out string? newBoundFrame, out string? note)
+    {
+        newBoundFrame = null;
+        note = null;
+        _ = boundFrame; // search always re-snapshots the live page itself
+        var textError = SearchPlanner.QueryTextError(step.Text);
+        if (textError == "missing_text")
+            return Error("missing_text", "search needs a non-empty query in 'text'.");
+        if (textError != null)
+            return Error(textError, "search query must be a single line (no CR/LF); nothing typed or submitted.");
+        var query = step.Text!;
+        bool fillOnly = SearchPlanner.IsFillOnlyMode(step.Mode);
+        if (!step.Hwnd.HasValue && string.IsNullOrWhiteSpace(step.App))
+            return Error("window_not_found", "search requires an explicit hwnd or app; nothing typed or submitted.");
+        var win = ResolveWindow(step.Hwnd, step.App);
+        if (win == null) return Error("window_not_found", "Window not found.");
+        if (_policy.IsStopped)
+            return Error("stopped", "Imperium is stopped by the kill-switch; search not started.");
+        var marker = step.PendingExecutionMarker;
+
+        // Policy for the real window process before any snapshot-driven
+        // action: a ClickOnly app can open a search box but may not receive
+        // text, so refuse the whole composite up front instead of clicking an
+        // opener and failing afterwards.
+        var policyCheck = _policy.CheckApp(win.Process, isTextOrKeyInput: true);
+        if (!policyCheck.Allowed) return Error("policy_blocked", policyCheck.Reason!);
+
+        if (win.IsMinimized)
+        {
+            var restoreResp = ExecuteCore(new ImperiumRequest
+            {
+                Command = "window_state", Hwnd = win.Hwnd, State = "restore", PendingExecutionMarker = marker
+            }, "window_state");
+            if (!restoreResp.Ok) return restoreResp;
+            Thread.Sleep(250);
+            win = ResolveWindow(step.Hwnd, step.App) ?? win;
+        }
+
+        UiaEngine.WindowCache Snap(long hwnd)
+        {
+            var (c, _, _) = _uia.Snapshot(hwnd, maxNodes: 3000, maxDepth: 24, timeoutMs: 2500, forceRefresh: true);
+            return c;
+        }
+
+        var resolveSw = Stopwatch.StartNew();
+        UiaEngine.WindowCache? cache = null;
+        UiNode? input = null;
+        bool openerClicked = false;
+        while (true)
+        {
+            if (_policy.IsStopped)
+                return Error("stopped", "Imperium is stopped by the kill-switch; search halted.");
+            cache = Snap(win.Hwnd);
+            newBoundFrame = cache.FrameToken;
+            input = SearchPlanner.FindInput(cache.Nodes, step.AutomationId, step.Name, out bool ambInput);
+            if (ambInput)
+                return Error("ambiguous_target", "Several search boxes match; specify name/automation_id to disambiguate.");
+            if (input != null) break;
+
+            var opener = SearchPlanner.FindOpener(cache.Nodes, out bool ambOpener);
+            if (ambOpener)
+                return Error("ambiguous_target", "Several search opener buttons match; open the search box and target it by name/automation_id.");
+            if (opener != null && !openerClicked)
+            {
+                var openerEntry = _uia.Resolve(win.Hwnd, id: opener.Id, frameToken: cache.FrameToken);
+                if (openerEntry == null)
+                    return Error("target_not_found", $"Search opener '{opener.Name}' could not be re-resolved live; refusing.");
+                if (!RiskClassifier.IsSearchBoxLabel(openerEntry.Node.Name, openerEntry.Node.AutomationId)
+                    || SearchPlanner.IsBrowserChromeLabel(openerEntry.Node.Name))
+                    return Error("target_not_found", $"Element '{openerEntry.Node.Name}' is not a verified search opener; refusing.");
+                var openerRefused = VerifyWaitedElementSafe(openerEntry, "click", win.Hwnd);
+                if (openerRefused != null) return openerRefused;
+                var openStep = new ImperiumRequest
+                {
+                    Command = "click", Hwnd = win.Hwnd, Id = opener.Id, FrameToken = cache.FrameToken,
+                    Semantic = true, PendingExecutionMarker = marker, Reason = "search: open search box"
+                };
+                var openResp = ExecuteCore(openStep, "click");
+                if (!openResp.Ok) return openResp;
+                note = $"opened_via:{opener.Name}";
+                openerClicked = true;
+                // Dialogs render asynchronously (GitHub quick search needs
+                // ~1-2 s): poll fresh snapshots within a bounded budget
+                // instead of one instant look; never type blind.
+                var pollSw = Stopwatch.StartNew();
+                while (pollSw.ElapsedMilliseconds < 2500)
+                {
+                    Thread.Sleep(150);
+                    if (_policy.IsStopped)
+                        return Error("stopped", "Imperium is stopped by the kill-switch; search halted.");
+                    cache = Snap(win.Hwnd);
+                    newBoundFrame = cache.FrameToken;
+                    input = SearchPlanner.FindInput(cache.Nodes, step.AutomationId, step.Name, out bool ambAfter);
+                    if (ambAfter)
+                        return Error("ambiguous_target", "Several search boxes appeared; specify name/automation_id to disambiguate.");
+                    if (input != null) break;
+                }
+                if (input == null)
+                    return Error("search_box_not_found", "Search opener clicked but no search input appeared within 2500 ms.");
+                break;
+            }
+            // Page may still be rendering (launch/find just returned): poll
+            // briefly for either the input or an opener to appear.
+            if (resolveSw.ElapsedMilliseconds >= 1200) break;
+            Thread.Sleep(150);
+        }
+        if (input == null)
+            return Error("search_box_not_found", "No search input and no search opener button on this page.");
+
+        // Re-resolve the chosen node LIVE from its bound frame and re-gate on
+        // the element's own fresh UIA facts before any input is delivered.
+        var entry = _uia.Resolve(win.Hwnd, id: input.Id, frameToken: cache!.FrameToken);
+        if (entry == null)
+            return Error("target_not_found", $"Search input '{input.Name}' could not be re-resolved live; refusing.");
+        if (!RiskClassifier.IsSearchBoxLabel(entry.Node.Name, entry.Node.AutomationId)
+            || RiskClassifier.IsBrowserOmniboxLabel(entry.Node.Name, entry.Node.AutomationId)
+            || !SearchPlanner.IsInputRole(entry.Node.Role)
+            || SearchPlanner.IsBrowserChromeLabel(entry.Node.Name))
+            return Error("target_not_found", $"Element '{entry.Node.Name}' is not a verified search input; refusing.");
+        var refused = VerifyWaitedElementSafe(entry, "set_value", win.Hwnd);
+        if (refused != null) return refused;
+
+        if (!fillOnly)
+        {
+            // Physically click the verified search box first so keyboard focus
+            // is in it before Enter: ValuePattern.SetValue does not move focus,
+            // and a blind Enter would go to whatever previously held focus.
+            var focusStep = new ImperiumRequest
+            {
+                Command = "click", Hwnd = win.Hwnd, Id = entry.Node.Id, FrameToken = cache.FrameToken,
+                PendingExecutionMarker = marker, Reason = "search: focus input"
+            };
+            var focusResp = ExecuteCore(focusStep, "click");
+            if (!focusResp.Ok) return focusResp;
+        }
+
+        var setStep = new ImperiumRequest
+        {
+            Command = "set_value", Hwnd = win.Hwnd, Id = entry.Node.Id, FrameToken = cache.FrameToken,
+            Name = entry.Node.Name, Role = entry.Node.Role, AutomationId = entry.Node.AutomationId,
+            Text = query, Expect = fillOnly ? step.Expect : null,
+            PendingExecutionMarker = marker, Reason = "search: fill query"
+        };
+        var setResp = ExecuteCore(setStep, "set_value");
+        if (!setResp.Ok) return setResp;
+        if (!string.IsNullOrEmpty(setResp.FrameToken)) newBoundFrame = setResp.FrameToken;
+
+        if (fillOnly)
+            return new ImperiumResponse
+            {
+                Ok = true, Window = win, FrameToken = newBoundFrame, NodeCount = cache.Nodes.Count,
+                Message = $"Filled search '{entry.Node.Name}' without submitting."
+            };
+
+        var keyStep = new ImperiumRequest
+        {
+            Command = "key", Hwnd = win.Hwnd, Keys = "enter", Expect = step.Expect,
+            PendingExecutionMarker = marker, Reason = "search: submit query"
+        };
+        var keyResp = ExecuteCore(keyStep, "key");
+        if (!keyResp.Ok) return keyResp;
+        if (!string.IsNullOrEmpty(keyResp.FrameToken)) newBoundFrame = keyResp.FrameToken;
+        return new ImperiumResponse
+        {
+            Ok = true, Window = win, FrameToken = newBoundFrame, NodeCount = cache.Nodes.Count,
+            Message = $"Searched via '{entry.Node.Name}'."
+        };
+    }
+
+
+    /// <summary>
     /// attach_file composite (batch step, in-daemon picker drive):
     /// click Attach files in the compose window, wait IN-DAEMON for the
     /// Windows file picker to appear, focus it, set the File name: field to
@@ -2603,7 +2807,8 @@ internal sealed class CommandDispatcher
         var attachStep = new ImperiumRequest
         {
             Command = "click", Hwnd = win.Hwnd, Role = "Button", Name = "Attach files",
-            Semantic = true, PickLast = step.PickLast ?? true
+            Semantic = true, PickLast = step.PickLast ?? true,
+            PendingExecutionMarker = step.PendingExecutionMarker
         };
         var refusal = ResolveNamedStepTarget(attachStep, boundFrame, out var f1, out var n1);
         if (!string.IsNullOrEmpty(f1)) newBoundFrame = f1;
@@ -2633,6 +2838,7 @@ internal sealed class CommandDispatcher
         {
             Command = "set_value", Hwnd = pickerHwnd, Role = "Edit", Name = "File name:",
             Text = path,
+            PendingExecutionMarker = step.PendingExecutionMarker,
             Expect = new ExpectSpec { Name = "File name:", Role = "Edit", ValueContains = leaf, TimeoutMs = 4000 }
         };
         var setRefusal = ResolveNamedStepTarget(setStep, null, out var f2, out _);
@@ -2644,7 +2850,8 @@ internal sealed class CommandDispatcher
         // 4) Click Open (named, re-gated).
         var openStep = new ImperiumRequest
         {
-            Command = "click", Hwnd = pickerHwnd, Role = "Button", Name = "Open", Semantic = true
+            Command = "click", Hwnd = pickerHwnd, Role = "Button", Name = "Open", Semantic = true,
+            PendingExecutionMarker = step.PendingExecutionMarker
         };
         var openRefusal = ResolveNamedStepTarget(openStep, newBoundFrame, out var f3, out _);
         if (openRefusal != null) return openRefusal;
@@ -2691,6 +2898,11 @@ internal sealed class CommandDispatcher
     {
         var batchSw = Stopwatch.StartNew();
         var steps = req.Steps!;
+        // Same policy cap as the legacy ExecuteCore batch loop: the find-first
+        // fast path must not become a way around max_batch_steps.
+        int batchLimit = _policy.Policy.MaxBatchSteps;
+        if (steps.Count > batchLimit)
+            return Error("batch_too_large", $"Batch exceeds max_batch_steps ({batchLimit}).");
         var results = new List<ImperiumResponse>(steps.Count);
         var ledger = new List<Dictionary<string, object?>>();
         string? boundFrame = null;
@@ -2727,6 +2939,11 @@ internal sealed class CommandDispatcher
             {
                 sresp = ExecuteAttachFile(step, boundFrame, out var af, out resolveNote);
                 if (!string.IsNullOrEmpty(af)) boundFrame = af;
+            }
+            else if (scmd == "search" && stepVerdict == null)
+            {
+                sresp = ExecuteSearch(step, boundFrame, out var sf, out resolveNote);
+                if (!string.IsNullOrEmpty(sf)) boundFrame = sf;
             }
             else if (scmd is "click" or "double_click" or "right_click" or "set_value" or "type" or "paste"
                 && TargetedByNameRoleAutomationId(step) && !step.Id.HasValue)
@@ -2791,7 +3008,7 @@ internal sealed class CommandDispatcher
 
     /// <summary>Clone one batch step with batch-level hwnd/app inherited, so
     /// per-step binding never mutates the caller's objects.</summary>
-    private static ImperiumRequest CloneStepForBatch(ImperiumRequest raw, ImperiumRequest parent) => new()
+    internal static ImperiumRequest CloneStepForBatch(ImperiumRequest raw, ImperiumRequest parent) => new()
     {
         Command = raw.Command, Hwnd = raw.Hwnd ?? parent.Hwnd, App = raw.App ?? parent.App,
         Id = raw.Id, FrameToken = raw.FrameToken, Name = raw.Name, Role = raw.Role,
@@ -2805,6 +3022,7 @@ internal sealed class CommandDispatcher
         Compact = raw.Compact, DiffAfter = raw.DiffAfter, Expect = raw.Expect, WaitFor = raw.WaitFor,
         ValueContains = raw.ValueContains,
         PickLast = raw.PickLast,
+        ShowTiming = raw.ShowTiming ?? parent.ShowTiming,
         WaitTargetMs = raw.WaitTargetMs, Steps = raw.Steps, StopOnError = raw.StopOnError,
         Reason = raw.Reason, Mode = raw.Mode, Enabled = raw.Enabled, Animate = raw.Animate,
         State = raw.State, Width = raw.Width, Height = raw.Height, Region = raw.Region,

@@ -104,7 +104,7 @@ public static class RiskClassifier
         "capture", "diff", "ocr", "click", "double_click", "right_click", "move",
         "drag", "scroll", "key", "keys", "hotkey", "type", "paste", "set_value",
         "wait_change", "wait_stable", "wait_pixel", "wait_text", "burst", "do",
-        "batch", "run", "voice", "pick", "find", "wait_for", "expect", "attach_file"
+        "batch", "run", "voice", "pick", "find", "wait_for", "expect", "attach_file", "search"
     };
 
     // Element labels whose activation is destructive or commits something.
@@ -308,6 +308,36 @@ public static class RiskClassifier
         !string.IsNullOrEmpty(label)
         && (SplitLabelWords(label).Any(w => PasswordWords.Contains(w))
             || LabelRegexDangerous(label, password: true));
+
+    // Search composites only act on elements whose OWN UIA label (or
+    // automation-id) identifies search semantics; browser omnibox labels are
+    // explicitly excluded — navigating the address bar is `launch`, not
+    // `search`. The leading boundary keeps "Research notes" from matching
+    // "search"; camelCase ids like "searchInput" still match at the start.
+    private static readonly Regex SearchSemanticsLabel = new(
+        @"(?<![A-Za-z])(?:search|find|query|what\s+do\s+you\s+want|jump\s+to|cari|telusuri)",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex BrowserOmniboxSemantics = new(
+        @"address and search|search or (?:type|enter) (?:a )?(?:url|web address|address)|type a web address|omnibox",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    /// <summary>True when a label belongs to a browser address/search bar
+    /// (omnibox), which the search composite must never drive.</summary>
+    public static bool IsBrowserOmniboxLabel(string? name, string? automationId = null) =>
+        (!string.IsNullOrWhiteSpace(name) && BrowserOmniboxSemantics.IsMatch(name))
+        || (!string.IsNullOrWhiteSpace(automationId) && BrowserOmniboxSemantics.IsMatch(automationId));
+
+    /// <summary>True when the element's own UIA name or automation-id marks it
+    /// as a search input/opener. The search composite refuses arbitrary Edit
+    /// fields ("Message", "Notes", …) so `search` can never become a generic
+    /// write + Enter gadget over a non-search control.</summary>
+    public static bool IsSearchBoxLabel(string? name, string? automationId = null)
+    {
+        if (IsBrowserOmniboxLabel(name, automationId)) return false;
+        return (!string.IsNullOrWhiteSpace(name) && SearchSemanticsLabel.IsMatch(name))
+            || (!string.IsNullOrWhiteSpace(automationId) && SearchSemanticsLabel.IsMatch(automationId));
+    }
 
     // Roles that accept typed/set text (UIA ControlType). Set/full entry:
     // UIA role names as produced by UiaEngine (ProgrammaticName minus the
@@ -608,6 +638,56 @@ public static class RiskClassifier
             case "find" or "wait_for" or "expect":
                 return Safe("Observasi/pengamatan baca-saja di dalam daemon.", cmd);
 
+            // search: fill a search-like input (proven search semantics by the
+            // dispatcher at execution time) and — unless Mode="fill" — submit
+            // it with Enter. Submitting presses a keystroke the standalone
+            // gate classifies Confirm ("Enter can submit/commit"), so the
+            // composite can never be weaker than type/set_value + key enter:
+            // submit mode is Confirm. Mode="fill" (write the query only, no
+            // keystroke) follows the set_value write rules; the dispatcher
+            // re-gates the actual resolved search element before writing.
+            // The query text is never echoed into the summary, only its length.
+            case "search":
+            {
+                int chars = req.Text?.Length ?? 0;
+                if (string.IsNullOrWhiteSpace(req.Text))
+                    return Safe("Search tanpa query ditolak validasi downstream.", "search (empty text)");
+                bool fillOnly = string.Equals((req.Mode ?? string.Empty).Trim(), "fill", StringComparison.OrdinalIgnoreCase);
+                string label = string.Join(" ", new[] { req.ResolvedName, req.ResolvedAutomationId, req.Name, req.AutomationId }
+                    .Where(s => !string.IsNullOrWhiteSpace(s)));
+                if (req.Text.Contains('\n') || req.Text.Contains('\r'))
+                    return Confirm("Query search berisi newline/CR yang berfungsi sebagai Enter di tengah penulisan.",
+                        $"search {chars} chars (contains newline)");
+                if (IsPasswordLabel(label))
+                    return Confirm("Search menulis ke field password/PIN.", $"search {chars} chars into '{Trim(label)}'");
+                if (IsDangerousLabel(label))
+                    return Confirm($"Search menulis ke elemen '{Trim(label)}' yang bersifat destruktif/komit.",
+                        $"search {chars} chars into '{Trim(label)}'");
+                if (req.ResolvedIsPassword == true)
+                    return Confirm("Search menulis ke field password (fakta ter-resolve daemon).",
+                        $"search {chars} chars (resolved password)");
+                if (!fillOnly)
+                    return Confirm("Search mode submit menulis query lalu menekan Enter (bisa submit/komit); diperlakukan sama seperti perintah key enter.",
+                        $"search {chars} chars (submit via Enter)");
+                // Mode=fill writes the query only. Judge the resolved target
+                // like set_value when daemon facts exist; with no resolved
+                // facts yet the dispatcher proves the actual search input
+                // through VerifyWaitedElementSafe before writing.
+                bool hasResolvedFacts = req.ResolvedIsPassword.HasValue || req.ResolvedIsInput.HasValue
+                    || !string.IsNullOrWhiteSpace(req.ResolvedRole);
+                bool hasTargetWindow = req.Hwnd.HasValue || !string.IsNullOrWhiteSpace(req.App);
+                if (hasResolvedFacts || !hasTargetWindow)
+                {
+                    bool input = req.ResolvedIsInput ?? (IsInputRole(req.ResolvedRole) || IsInputRole(req.Role));
+                    if (!input || !hasTargetWindow)
+                        return Confirm("Target search belum/tidak terverifikasi sebagai field input pada window eksplisit; menulis ke destinasi tidak terverifikasi tidak aman.",
+                            $"search {chars} chars into unverified target '{Trim(label)}'");
+                    if (req.ResolvedIsPassword == null)
+                        return Confirm("Tidak bisa dipastikan target search bukan password (IsPassword tidak terbaca) pada field input.",
+                            $"search {chars} chars into unverified input");
+                }
+                return Safe("Search mengisi kotak pencarian (mode fill, tanpa Enter).", $"search {chars} chars (fill only)");
+            }
 
             // attach_file is a batch composite (Attach click -> picker ->
             // filename -> Open), NOT a read-only verb: its inner actions are
@@ -737,6 +817,8 @@ public static class RiskClassifier
         sb.Append('|').Append(Norm(step.App));
         sb.Append('|').Append(Norm(step.Args));
         sb.Append('|').Append(Norm(step.OutPath));
+        if (!string.IsNullOrEmpty(step.Mode))
+            sb.Append('|').Append(Norm(step.Mode));
         if (step.Steps != null)
             foreach (var sub in step.Steps)
                 sb.Append('|').Append(StepIdentity(sub));

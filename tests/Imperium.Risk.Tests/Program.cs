@@ -623,7 +623,7 @@ internal static class Program
             "capture", "diff", "ocr", "click", "double_click", "right_click", "move",
             "drag", "scroll", "key", "keys", "hotkey", "type", "paste", "set_value",
             "wait_change", "wait_stable", "wait_pixel", "wait_text", "burst", "do",
-            "batch", "run", "voice", "pick", "find", "wait_for", "expect", "attach_file"
+            "batch", "run", "voice", "pick", "find", "wait_for", "expect", "attach_file", "search"
         };
         Check(RiskClassifier.KnownCommands.SetEquals(registered),
             "known-commands set matches registered dispatcher commands",
@@ -635,9 +635,141 @@ internal static class Program
                 $"registered '{cmd}' has explicit classification (not unknown-block)",
                 $"level={v.Level} summary={v.Summary}");
         }
+        // StepIdentity must include Mode so an approved "fill" baseline cannot
+        // be reused to execute a "submit" (Enter) step with the same query.
+        Check(RiskClassifier.StepIdentity(new ImperiumRequest { Command = "search", Text = "abc", Mode = "fill" })
+              != RiskClassifier.StepIdentity(new ImperiumRequest { Command = "search", Text = "abc", Mode = "submit" })
+              && RiskClassifier.StepIdentity(new ImperiumRequest { Command = "search", Text = "abc" })
+              != RiskClassifier.StepIdentity(new ImperiumRequest { Command = "search", Text = "abc", Mode = "fill" }),
+            "DS-8: StepIdentity distinguishes search fill vs submit mode", "");
+        Check(RiskClassifier.StepIdentity(new ImperiumRequest { Command = "search", Text = "abc", Mode = "fill" })
+              == RiskClassifier.StepIdentity(new ImperiumRequest { Command = "search", Text = "xyz", Mode = "fill" }),
+            "DS-8: StepIdentity still binds query text by length only (no plaintext in identity)", "");
+        Check(RiskClassifier.IsBrowserOmniboxLabel("Search or enter address")
+              && RiskClassifier.IsBrowserOmniboxLabel("Search or type a URL")
+              && RiskClassifier.IsBrowserOmniboxLabel("Search or type web address")
+              && RiskClassifier.IsBrowserOmniboxLabel("Address and search bar")
+              && !RiskClassifier.IsSearchBoxLabel("Address and search bar")
+              && !RiskClassifier.IsBrowserOmniboxLabel("Search Wikipedia"),
+            "search label semantics: omnibox variants (URL/web address) are never search boxes", "");
         // A registered-looking command with no classification must fail closed.
         Expect(RiskLevel.Block, new() { Command = "brand_new_command_xyz" },
             "unclassified registered-shaped command blocked");
+
+        // --- search composite: gate parity with its constituent set_value + Enter ---
+        // Default mode submits with Enter, which the standalone key gate
+        // classifies Confirm ("can submit/commit") — the composite must never
+        // be weaker than typing the query and pressing Enter separately.
+        Expect(RiskLevel.Confirm, new() { Command = "search", Text = "planet mars" },
+            "search default (submit) confirm — Enter can submit/commit");
+        Expect(RiskLevel.Confirm, new() { Command = "search", Name = "Message", Text = "hello" },
+            "search into declared 'Message' edit confirm (submit)");
+        Expect(RiskLevel.Safe, new()
+        {
+            Command = "search", Hwnd = 123, Name = "Search Wikipedia", Text = "planet mars",
+            ResolvedName = "Search Wikipedia", ResolvedRole = "Edit", ResolvedIsInput = true, ResolvedIsPassword = false,
+            Mode = "fill"
+        }, "search fill mode into resolved non-password search input safe");
+        Expect(RiskLevel.Confirm, new() { Command = "search", Name = "Search Wikipedia", Text = "x", Mode = "fill" },
+            "search fill without explicit target window confirm (dispatcher refuses unresolved window)");
+        Expect(RiskLevel.Safe, new() { Command = "search", Hwnd = 123, Name = "Search Wikipedia", Text = "x", Mode = "fill" },
+            "search fill with explicit window and no resolved facts safe (dispatcher re-gates the actual element)");
+        Expect(RiskLevel.Safe, new() { Command = "search", Text = "  \t ", Mode = "fill" },
+            "search whitespace-only query treated like empty (downstream missing_text)");
+        Check(RiskClassifier.Classify(new ImperiumRequest { Command = "search", Text = "   " }).Level == RiskLevel.Safe,
+            "search whitespace-only text safe at raw classifier (downstream missing_text)", "");
+        Expect(RiskLevel.Confirm, new()
+        {
+            Command = "search", Name = "Search Wikipedia", Text = "x",
+            ResolvedName = "Search Wikipedia", ResolvedRole = "Edit", ResolvedIsInput = true, ResolvedIsPassword = null,
+            Mode = "fill"
+        }, "search fill into resolved input with unreadable IsPassword confirm");
+        Expect(RiskLevel.Confirm, new()
+        {
+            Command = "search", Name = "Search Wikipedia", Text = "x",
+            ResolvedName = "Search Wikipedia", ResolvedRole = "Button", ResolvedIsInput = false, ResolvedIsPassword = false,
+            Mode = "fill"
+        }, "search fill into resolved non-input role confirm");
+        Expect(RiskLevel.Confirm, new()
+        {
+            Command = "search", Name = "Search Password", Text = "hunter2",
+            ResolvedName = "Search Password", ResolvedRole = "Edit", ResolvedIsInput = true, ResolvedIsPassword = false,
+            Mode = "fill"
+        }, "search fill into password-labelled element confirm");
+        Expect(RiskLevel.Confirm, new()
+        {
+            Command = "search", Name = "Search", Text = "hunter2",
+            ResolvedName = "Search", ResolvedRole = "Edit", ResolvedIsInput = true, ResolvedIsPassword = true,
+            Mode = "fill"
+        }, "search fill into resolved IsPassword field confirm");
+        Expect(RiskLevel.Confirm, new()
+        {
+            Command = "search", Name = "Delete search history", Text = "x", Mode = "fill"
+        }, "search fill into destructively-labelled element confirm");
+        Expect(RiskLevel.Confirm, new() { Command = "search", Name = "Search Wikipedia", Text = "a\nb" },
+            "search query with newline confirm");
+        Expect(RiskLevel.Confirm, new() { Command = "search", Name = "Search Wikipedia", Text = "a\rb", Mode = "fill" },
+            "search fill query with CR confirm");
+        Expect(RiskLevel.Safe, new() { Command = "search", Text = "" }, "search empty text safe (downstream missing_text)");
+        const string secretQuery = "secret-query-xyz123";
+        var searchVerdict = RiskClassifier.Classify(new ImperiumRequest
+        {
+            Command = "search", Name = "Search Wikipedia", Text = secretQuery,
+            ResolvedName = "Search Wikipedia", ResolvedRole = "Edit", ResolvedIsInput = true, ResolvedIsPassword = false
+        });
+        Check(!searchVerdict.Summary.Contains(secretQuery) && !searchVerdict.Reason.Contains(secretQuery)
+              && searchVerdict.Summary.Contains($"{secretQuery.Length} chars"),
+            "search verdict never echoes the query text (length only)", searchVerdict.Summary);
+        var searchBatch = RiskClassifier.Classify(new ImperiumRequest
+        {
+            Command = "batch",
+            Steps = new()
+            {
+                new() { Command = "find", Name = "Search Wikipedia", Role = "Edit" },
+                new() { Command = "search", Name = "Search Wikipedia", Text = "planet mars" }
+            }
+        });
+        Check(searchBatch.Level == RiskLevel.Confirm && searchBatch.Summary.Contains("#2 search", StringComparison.Ordinal),
+            "batch containing submit-search confirm and names the risky step", searchBatch.Summary);
+        var searchBatchFill = RiskClassifier.Classify(new ImperiumRequest
+        {
+            Command = "batch",
+            Steps = new()
+            {
+                new() { Command = "find", Name = "Search Wikipedia", Role = "Edit" },
+                new()
+                {
+                    Command = "search", Hwnd = 123, Name = "Search Wikipedia", Text = "planet mars", Mode = "fill",
+                    ResolvedName = "Search Wikipedia", ResolvedRole = "Edit", ResolvedIsInput = true, ResolvedIsPassword = false
+                }
+            }
+        });
+        Check(searchBatchFill.Level == RiskLevel.Safe,
+            "batch with fill-only search into resolved input safe", searchBatchFill.Summary);
+        Check(ConfirmationGate.Apply(RiskClassifier.Classify(new ImperiumRequest { Command = "search", Text = "q" }), new PolicyConfig()).Level == RiskLevel.Safe,
+            "search submit follows policy opt-out downgrade like key enter", "");
+        // search-label semantics: never an arbitrary Edit / browser omnibox.
+        foreach (var (name, aid, expected) in new (string?, string?, bool)[]
+        {
+            ("Search Wikipedia", null, true),
+            ("What do you want to play?", null, true),
+            ("Search or jump to", null, true),
+            ("Open quick search dialog", null, true),
+            ("Find a setting", null, true),
+            (null, "searchInput", true),
+            ("Message", null, false),
+            ("Research notes", null, false),
+            ("Notes", "messageInput", false),
+            ("", null, false),
+            ("Address and search bar", null, false),
+            ("Search or type URL", null, false),
+            (null, "omnibox", false),
+        })
+        {
+            Check(RiskClassifier.IsSearchBoxLabel(name, aid) == expected,
+                $"search label semantics: '{name ?? aid}' -> {expected}",
+                $"actual={RiskClassifier.IsSearchBoxLabel(name, aid)}");
+        }
 
         // --- DaemonRequestGuard: Host / Origin / Bearer (pure, Linux-runnable) ---
         const int port = ImperiumDefaults.DefaultPort;
@@ -1350,9 +1482,214 @@ internal static class Program
         }
 
         RunDeepSeekReviewTests();
+        RunLaunchHandoffTests();
+        RunSearchPlannerTests();
 
         Console.WriteLine($"TESTS: {_passed} passed, {_failed} failed");
         return _failed == 0 ? 0 : 1;
+    }
+
+    private static void RunSearchPlannerTests()
+    {
+        UiNode N(int id, string name, string role = "Edit", string aid = "", bool enabled = true, bool password = false) => new()
+        {
+            Id = id, Name = name, Role = role, AutomationId = aid, Enabled = enabled, IsPassword = password,
+            Bounds = new RectInfo { Width = 200, Height = 28 }
+        };
+
+        // --- FindInput: semantics-gated, never an arbitrary Edit/omnibox/password ---
+        var page = new List<UiNode>
+        {
+            N(1, "Message", "Edit"),
+            N(2, "Notes", "Edit", "notesInput"),
+            N(3, "Address and search bar", "ComboBox"),
+            N(4, "Search or type URL", "Edit"),
+            N(5, "Search Password", "Edit"),
+            N(6, "Search Wikipedia", "Edit", "searchInput"),
+            N(7, "Search disabled", "Edit", enabled: false),
+            N(8, "Search zero bounds", "Edit")
+        };
+        page[7].Bounds = new RectInfo { Width = 0, Height = 0 };
+        var picked = SearchPlanner.FindInput(page, null, null, out bool amb1);
+        Check(picked?.Id == 6 && !amb1,
+            "search planner: heuristic picks the only actionable search-semantic Edit", $"id={picked?.Id} amb={amb1}");
+
+        var arbitrary = SearchPlanner.FindInput(page, null, "Message", out bool amb2);
+        Check(arbitrary == null && !amb2,
+            "search planner: explicit 'Message' hint can never select a non-search Edit", $"id={arbitrary?.Id} amb={amb2}");
+
+        var hinted = SearchPlanner.FindInput(page, null, "Wikipedia", out bool amb3);
+        Check(hinted?.Id == 6 && !amb3,
+            "search planner: substring name hint narrows within the search-semantic pool", $"id={hinted?.Id} amb={amb3}");
+
+        var byAid = SearchPlanner.FindInput(page, "searchInput", null, out bool amb4);
+        Check(byAid?.Id == 6 && !amb4,
+            "search planner: automation_id hint selects by id", $"id={byAid?.Id} amb={amb4}");
+
+        var twoSearch = new List<UiNode>
+        {
+            N(10, "Search Wikipedia", "Edit"),
+            N(11, "Search Wiktionary", "Edit")
+        };
+        var ambPicked = SearchPlanner.FindInput(twoSearch, null, null, out bool amb5);
+        Check(ambPicked == null && amb5,
+            "search planner: two different search inputs are ambiguous (never guessed)", $"amb={amb5}");
+
+        var comboAndEdit = new List<UiNode>
+        {
+            N(20, "Search", "ComboBox", "searchCombo"),
+            N(21, "Search", "Edit", "searchEdit")
+        };
+        var editPick = SearchPlanner.FindInput(comboAndEdit, null, "Search", out bool amb6);
+        Check(editPick?.Id == 21 && !amb6,
+            "search planner: ComboBox + inner Edit sharing a label resolves to the Edit", $"id={editPick?.Id} amb={amb6}");
+
+        var spotify = new List<UiNode>
+        {
+            N(30, "Search", "Button"),
+            N(31, "What do you want to play?", "ComboBox", "searchInput")
+        };
+        var spotifyPick = SearchPlanner.FindInput(spotify, null, null, out bool amb7);
+        Check(spotifyPick?.Id == 31 && !amb7,
+            "search planner: 'What do you want to play?' ComboBox is a search input", $"id={spotifyPick?.Id} amb={amb7}");
+
+        // --- FindOpener: page search openers only ---
+        var buttons = new List<UiNode>
+        {
+            N(40, "Search tabs", "Button"),
+            N(41, "Tab search", "Button"),
+            N(42, "Clear search", "Button"),
+            N(43, "Search history", "Button"),
+            N(44, "Delete search history", "Button"),
+            N(45, "Search settings", "Button"),
+            N(46, "Search", "Button", enabled: false),
+            N(47, "Open quick search dialog", "Button")
+        };
+        var opener = SearchPlanner.FindOpener(buttons, out bool oamb);
+        Check(opener?.Id == 47 && !oamb,
+            "search planner: only the page opener survives chrome/clear/history/settings/disabled filters",
+            $"id={opener?.Id} amb={oamb}");
+
+        var withExact = new List<UiNode>(buttons) { N(48, "Search", "Button") };
+        var exactOpener = SearchPlanner.FindOpener(withExact, out bool oamb2);
+        Check(exactOpener?.Id == 48 && !oamb2,
+            "search planner: exact 'Search' opener wins over other openers", $"id={exactOpener?.Id} amb={oamb2}");
+
+        var twoOpeners = new List<UiNode>
+        {
+            N(50, "Open quick search dialog", "Button"),
+            N(51, "Search documentation", "Button")
+        };
+        var ambOpener = SearchPlanner.FindOpener(twoOpeners, out bool oamb3);
+        Check(ambOpener == null && oamb3,
+            "search planner: several non-exact openers are ambiguous (never clicked blind)", $"amb={oamb3}");
+
+        var onlyChrome = new List<UiNode> { N(60, "Search tabs", "Button"), N(61, "Tab search", "Button") };
+        Check(SearchPlanner.FindOpener(onlyChrome, out bool oamb4) == null && !oamb4,
+            "search planner: browser tab-search chrome is never an opener", "");
+
+        // --- Query/mode validation ---
+        Check(SearchPlanner.QueryTextError(null) == "missing_text"
+              && SearchPlanner.QueryTextError("") == "missing_text"
+              && SearchPlanner.QueryTextError("   ") == "missing_text"
+              && SearchPlanner.QueryTextError("a\nb") == "invalid_search_text"
+              && SearchPlanner.QueryTextError("a\rb") == "invalid_search_text"
+              && SearchPlanner.QueryTextError("planet Mars") == null,
+            "search planner: query validation (missing/blank/multiline/ok)", "");
+        Check(SearchPlanner.IsFillOnlyMode("fill") && SearchPlanner.IsFillOnlyMode(" FILL ")
+              && !SearchPlanner.IsFillOnlyMode(null) && !SearchPlanner.IsFillOnlyMode("")
+              && !SearchPlanner.IsFillOnlyMode("submit") && !SearchPlanner.IsFillOnlyMode("fill submit"),
+            "search planner: only Mode=fill is fill-only; everything else submits", "");
+    }
+
+    private static void RunLaunchHandoffTests()
+    {
+        WindowInfo Win(long hwnd, string proc, string title, bool fg) => new()
+        { Hwnd = hwnd, Process = proc, Title = title, IsForeground = fg };
+
+        Check(LaunchHandoff.ProcessKey(@"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe") == "brave"
+              && LaunchHandoff.ProcessKey("\"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe\"") == "chrome"
+              && LaunchHandoff.ProcessKey("notepad") == "notepad"
+              && LaunchHandoff.ProcessKey("spotify:search:golden") == null
+              && LaunchHandoff.ProcessKey("brave.exe --new-window") == null
+              && LaunchHandoff.ProcessKey("") == null
+              && LaunchHandoff.ProcessKey(null) == null,
+            "launch handoff: ProcessKey maps exe paths/names and rejects URIs/args/empty", "");
+
+        var before = new List<WindowInfo>
+        {
+            Win(10, "brave", "Old tab - Brave", fg: false),
+            Win(20, "brave", "Background - Brave", fg: false),
+            Win(30, "notepad", "notes.txt - Notepad", fg: true)
+        };
+        // 1) Launcher still running: an existing window changing title or
+        // foreground must NOT be mistaken for a hand-off.
+        var whileRunning = new List<WindowInfo>
+        {
+            Win(10, "brave", "New URL - Brave", fg: true),
+            Win(20, "brave", "Background - Brave", fg: false),
+            Win(30, "notepad", "notes.txt - Notepad", fg: false)
+        };
+        Check(LaunchHandoff.Find(before, whileRunning, "brave", launcherExited: false) == null,
+            "launch handoff: existing-window changes ignored while launcher is still running", "");
+        // 2) Background title churn only (foreground is another app): null.
+        var backgroundChurn = new List<WindowInfo>
+        {
+            Win(10, "brave", "Old tab - Brave", fg: false),
+            Win(20, "brave", "Background title tick - Brave", fg: false),
+            Win(30, "notepad", "notes.txt - Notepad", fg: true)
+        };
+        Check(LaunchHandoff.Find(before, backgroundChurn, "brave", launcherExited: true) == null,
+            "launch handoff: background title change is not a hand-off", "");
+        // 3) Hand-off: launcher exited, existing same-process window is now
+        // foreground and got a new title -> that window.
+        var handoff = LaunchHandoff.Find(before, whileRunning, "brave", launcherExited: true);
+        Check(handoff?.Hwnd == 10, "launch handoff: foreground + new title + exited launcher returns that window",
+            $"hwnd={handoff?.Hwnd}");
+        // 4) Foregrounded existing window, same title, launcher exited.
+        var foregrounded = new List<WindowInfo>
+        {
+            Win(10, "brave", "Old tab - Brave", fg: true),
+            Win(20, "brave", "Background - Brave", fg: false),
+            Win(30, "notepad", "notes.txt - Notepad", fg: false)
+        };
+        Check(LaunchHandoff.Find(before, foregrounded, "brave", launcherExited: true)?.Hwnd == 10,
+            "launch handoff: existing window brought to foreground counts", "");
+        // 5) Different process in foreground: null.
+        var otherForeground = new List<WindowInfo>
+        {
+            Win(10, "brave", "Old tab - Brave", fg: false),
+            Win(20, "brave", "Background - Brave", fg: false),
+            Win(30, "notepad", "notes.txt - Notepad", fg: true)
+        };
+        Check(LaunchHandoff.Find(before, otherForeground, "brave", launcherExited: true) == null,
+            "launch handoff: foreground window of another process never matches", "");
+        // 6) Brand-new hwnd of the same process: owned by the caller's
+        // new-window path, not the hand-off helper.
+        var newWindow = new List<WindowInfo>
+        {
+            Win(10, "brave", "Old tab - Brave", fg: false),
+            Win(20, "brave", "Background - Brave", fg: false),
+            Win(30, "notepad", "notes.txt - Notepad", fg: false),
+            Win(40, "brave", "New window - Brave", fg: true)
+        };
+        Check(LaunchHandoff.Find(before, newWindow, "brave", launcherExited: true) == null,
+            "launch handoff: brand-new hwnd excluded (new-window path owns it)", "");
+        // 7) Already-foreground, unchanged title: only accepted with the
+        // explicit grace flag, and only after the launcher exited.
+        var alreadyFg = new List<WindowInfo>
+        {
+            Win(30, "notepad", "notes.txt - Notepad", fg: true),
+            Win(10, "brave", "Old tab - Brave", fg: false)
+        };
+        Check(LaunchHandoff.Find(before, alreadyFg, "notepad", launcherExited: true) == null
+              && LaunchHandoff.Find(before, alreadyFg, "notepad", launcherExited: true, acceptUnchangedForeground: true)?.Hwnd == 30
+              && LaunchHandoff.Find(before, alreadyFg, "notepad", launcherExited: false, acceptUnchangedForeground: true) == null,
+            "launch handoff: already-foreground unchanged window needs launcher exit + grace flag", "");
+        // 8) Missing process key: never matches.
+        Check(LaunchHandoff.Find(before, whileRunning, null, launcherExited: true) == null
+              && LaunchHandoff.Find(before, whileRunning, "", launcherExited: true) == null,
+            "launch handoff: null/empty process key returns null", "");
     }
 
     private static void RunDeepSeekReviewTests()
