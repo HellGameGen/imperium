@@ -215,11 +215,14 @@ internal static class Program
         // Clean up so later checks are not frozen.
         _ = dispatcher.Dispatch(new ImperiumRequest { Command = "stop" });
 
-        // Safe but unsupported-on-this-minimal-executor commands refuse honestly.
+        // Safe-but-unsupported commands stay behind the gate while the panel is
+        // enabled: launch with an app is Confirm, so it must neither execute nor
+        // be downgraded to unsupported_on_linux.
         var unsupported = dispatcher.Dispatch(new ImperiumRequest { Command = "launch", App = "xterm" });
-        Check(!unsupported.Ok && (unsupported.Code == "confirmation_required" || unsupported.Code == "unsupported_on_linux"),
-            "dispatcher: launch never executes on Linux executor (Confirm or unsupported)",
-            $"code={unsupported.Code}");
+        Check(!unsupported.Ok && unsupported.Code == "confirmation_required"
+              && !string.IsNullOrEmpty(unsupported.PendingId),
+            "dispatcher: launch with app stays at confirmation_required (never executes or reaches unsupported_on_linux)",
+            $"ok={unsupported.Ok} code={unsupported.Code} pending={unsupported.PendingId}");
         _ = dispatcher.Dispatch(new ImperiumRequest { Command = "stop" });
 
         // Snapshot with no desktop: honest atspi_unavailable instead of hang.
@@ -228,19 +231,26 @@ internal static class Program
             "dispatcher: snapshot without desktop refuses honestly (no hang)",
             $"code={snap.Code} err={snap.Error}");
 
-        // Opt-in panel OFF (default): Confirm must NOT pend; without a
-        // desktop it fails later (target/unavailable), never as
-        // confirmation_required. Block still blocks.
+        // Opt-in panel OFF (default): a Confirm-classified action is downgraded
+        // and proceeds to the normal downstream checks instead of being stored
+        // as a pending. It must therefore fail at the NEXT stage (the policy
+        // gate refuses to act blind with no resolved desktop process), not at
+        // confirmation_required — and no pending record may be left behind.
+        // Block still blocks.
         var offDispatcher = new LinuxDispatcher(() =>
             throw new AtSpiClient.AtSpiException("no_atspi_bus", "fake: no desktop in test"),
             new PolicyConfig());
         var offConfirm = offDispatcher.Dispatch(new ImperiumRequest { Command = "click", Name = "Delete", Role = "Button", Semantic = true });
-        Check(offConfirm.Code != "confirmation_required" && string.IsNullOrEmpty(offConfirm.PendingId),
-            "dispatcher(panel-off): dangerous click does not pend (no panel by default)",
-            $"code={offConfirm.Code} pending={offConfirm.PendingId}");
+        var offActive = offDispatcher.PendingStore.Active(DateTimeOffset.UtcNow);
+        Check(!offConfirm.Ok && offConfirm.Code == "policy_blocked"
+              && string.IsNullOrEmpty(offConfirm.PendingId) && string.IsNullOrEmpty(offConfirm.PendingStatus)
+              && offActive == null
+              && offConfirm.Error != null && offConfirm.Error.Contains("fail-closed policy"),
+            "dispatcher(panel-off): dangerous click passes the gate to the downstream fail-closed policy check; no pending stored",
+            $"ok={offConfirm.Ok} code={offConfirm.Code} pending={offConfirm.PendingId} active={offActive?.Id} err={offConfirm.Error}");
         var offBlocked = offDispatcher.Dispatch(new ImperiumRequest { Command = "shutdown" });
-        Check(!offBlocked.Ok && offBlocked.Code == "blocked",
-            "dispatcher(panel-off): shutdown still Blocked", $"code={offBlocked.Code}");
+        Check(!offBlocked.Ok && offBlocked.Code == "blocked" && string.IsNullOrEmpty(offBlocked.PendingId),
+            "dispatcher(panel-off): shutdown still Blocked", $"code={offBlocked.Code} pending={offBlocked.PendingId}");
 
         // ---------- Finding 8: D-Bus header decode with example bytes ----------
         var example = BuildExampleReply();
@@ -322,10 +332,14 @@ internal static class Program
             propNode == null ? "(null)" : $"en={propNode.Enabled} foc={propNode.Focusable} off={propNode.Offscreen}");
 
         // ---------- Finding 11: Linux id-only target never matches ----------
+        // RequireConfirmation is on for `dispatcher` and there is no desktop,
+        // so the unresolved id-only click must produce an exact Confirm pending
+        // (not a different refusal code that would hide whether it was gated).
         var idOnly = dispatcher.Dispatch(new ImperiumRequest { Command = "click", Id = 1 });
-        Check(!idOnly.Ok && (idOnly.Code == "confirmation_required" || idOnly.Code == "target_not_found" || idOnly.Code == "pending_active"),
-            "F11 linux: id-only click never executes/matches arbitrary element (fail-closed)",
-            $"code={idOnly.Code} err={idOnly.Error}");
+        Check(!idOnly.Ok && idOnly.Code == "confirmation_required" && !string.IsNullOrEmpty(idOnly.PendingId)
+              && idOnly.PendingStatus == "pending",
+            "F11 linux: id-only click never executes/matches arbitrary element (fail-closed Confirm pending)",
+            $"code={idOnly.Code} pending={idOnly.PendingId} status={idOnly.PendingStatus} err={idOnly.Error}");
         _ = dispatcher.Dispatch(new ImperiumRequest { Command = "stop" });
 
         // ---------- Finding 7 (Linux): launch detail in Confirm response ----------
@@ -417,17 +431,61 @@ internal static class Program
                 "DS-7 linux: BlockedApps (element's app) refuses click, DoAction never called",
                 $"code={blockedClick.Code} err={blockedClick.Error} doActions={fake.Calls.Count(c => c.Member == "DoAction") - doActionsBefore}");
 
-            // ClickOnlyApps: text input refused, click allowed.
+            // ClickOnlyApps: text input refused by policy (exact code — the
+            // default panel-off policy downgrades the password Confirm, so
+            // confirmation_required here would mean policy never ran), the
+            // editable text is never written, and the same app's click passes
+            // policy and reaches DoAction.
             var clickOnlyPolicy = new PolicyConfig { ClickOnlyApps = new() { "blockedapp" } };
             var linuxClickOnly = new LinuxDispatcher(
                 () => AtSpiClient.FromTransport(fake), clickOnlyPolicy);
+            int clickOnlySetsBefore = fake.Calls.Count(c => c.Member == "SetTextContents");
+            int clickOnlyDoBefore = fake.Calls.Count(c => c.Member == "DoAction");
             var textBlocked = linuxClickOnly.Dispatch(new ImperiumRequest
             {
                 Command = "set_value", Name = "Password", Text = "hunter2"
             });
-            Check(!textBlocked.Ok && (textBlocked.Code == "policy_blocked" || textBlocked.Code == "confirmation_required"),
-                "DS-7 linux: ClickOnlyApps refuses text/key input (password also Confirms; never executed)",
-                $"code={textBlocked.Code}");
+            Check(!textBlocked.Ok && textBlocked.Code == "policy_blocked"
+                  && textBlocked.Error != null && textBlocked.Error.Contains("click-only")
+                  && string.IsNullOrEmpty(textBlocked.PendingId)
+                  && fake.Calls.Count(c => c.Member == "SetTextContents") == clickOnlySetsBefore
+                  && fake.Calls.Count(c => c.Member == "DoAction") == clickOnlyDoBefore
+                  && (textBlocked.Error ?? string.Empty).IndexOf("hunter2", StringComparison.Ordinal) < 0,
+                "DS-7 linux: ClickOnlyApps refuses text/key input with policy_blocked, SetTextContents/DoAction never called",
+                $"code={textBlocked.Code} err={textBlocked.Error} sets={fake.Calls.Count(c => c.Member == "SetTextContents") - clickOnlySetsBefore} doActions={fake.Calls.Count(c => c.Member == "DoAction") - clickOnlyDoBefore}");
+            var clickOnlyAllowed = linuxClickOnly.Dispatch(new ImperiumRequest
+            {
+                Command = "click", Name = "GoodBtn", Role = "Button", Semantic = true
+            });
+            Check(clickOnlyAllowed.Ok && fake.Calls.Count(c => c.Member == "DoAction") == clickOnlyDoBefore + 1,
+                "DS-7 linux: ClickOnlyApps still permits a click on the same app (DoAction called once)",
+                $"ok={clickOnlyAllowed.Ok} code={clickOnlyAllowed.Code} err={clickOnlyAllowed.Error} doActions={fake.Calls.Count(c => c.Member == "DoAction") - clickOnlyDoBefore}");
+
+            // Opt-in confirmation gate parity, proven by the fixture action
+            // itself: the SAME resolved dangerous click ("Delete") on the SAME
+            // fake AT-SPI tree is classified Confirm by RiskClassifier. With
+            // RequireConfirmation=true it must pend and NEVER call DoAction;
+            // with RequireConfirmation=false (default) it is downgraded and
+            // reaches the downstream executor, which calls DoAction once.
+            var panelOn = new LinuxDispatcher(
+                () => AtSpiClient.FromTransport(fake), new PolicyConfig { RequireConfirmation = true });
+            int onDoBefore = fake.Calls.Count(c => c.Member == "DoAction");
+            var onDelete = panelOn.Dispatch(new ImperiumRequest { Command = "click", Name = "Delete", Role = "Button", Semantic = true });
+            Check(!onDelete.Ok && onDelete.Code == "confirmation_required"
+                  && !string.IsNullOrEmpty(onDelete.PendingId) && onDelete.PendingStatus == "pending"
+                  && fake.Calls.Count(c => c.Member == "DoAction") == onDoBefore,
+                "gate parity(panel-on): resolved 'Delete' click pends with confirmation_required, DoAction never called",
+                $"ok={onDelete.Ok} code={onDelete.Code} pending={onDelete.PendingId} doActions={fake.Calls.Count(c => c.Member == "DoAction") - onDoBefore}");
+
+            var panelOff = new LinuxDispatcher(
+                () => AtSpiClient.FromTransport(fake), new PolicyConfig { RequireConfirmation = false });
+            int offDoBefore = fake.Calls.Count(c => c.Member == "DoAction");
+            var offDelete = panelOff.Dispatch(new ImperiumRequest { Command = "click", Name = "Delete", Role = "Button", Semantic = true });
+            bool offDeletedAction = offDelete.Data != null && offDelete.Data.TryGetValue("action", out var offAct) && (offAct as string) == "click";
+            Check(offDelete.Ok && string.IsNullOrEmpty(offDelete.PendingId) && offDeletedAction
+                  && fake.Calls.Count(c => c.Member == "DoAction") == offDoBefore + 1,
+                "gate parity(panel-off): same resolved 'Delete' click is downgraded and executes via DoAction once (no pending)",
+                $"ok={offDelete.Ok} code={offDelete.Code} pending={offDelete.PendingId} actionOk={offDeletedAction} doActions={fake.Calls.Count(c => c.Member == "DoAction") - offDoBefore}");
 
             // Clean policy: the same click executes through the fake bus.
             var cleanPolicy = new PolicyConfig();
@@ -446,10 +504,17 @@ internal static class Program
             var requirePolicy = new PolicyConfig { RequireApproval = true, AllowedApps = new() { "otherapp" } };
             var linuxRequire = new LinuxDispatcher(
                 () => AtSpiClient.FromTransport(fake), requirePolicy);
+            int requireDoBefore = fake.Calls.Count(c => c.Member == "DoAction");
             var requireClick = linuxRequire.Dispatch(new ImperiumRequest
             {
                 Command = "click", Name = "GoodBtn", Role = "Button", Semantic = true
             });
+            Check(!requireClick.Ok && requireClick.Code == "policy_blocked"
+                  && requireClick.Error != null && requireClick.Error.Contains("not approved")
+                  && string.IsNullOrEmpty(requireClick.PendingId)
+                  && fake.Calls.Count(c => c.Member == "DoAction") == requireDoBefore,
+                "DS-7 linux: RequireApproval refuses unlisted application, DoAction never called",
+                $"code={requireClick.Code} err={requireClick.Error} doActions={fake.Calls.Count(c => c.Member == "DoAction") - requireDoBefore}");
         }
 
         // ---------- Linux Coder regressions: target resolution / errors ----------
@@ -459,28 +524,32 @@ internal static class Program
 
             // A request with NO target criteria must never pick the first
             // actionable element in the tree (same fail-closed rule as id-only).
+            // Expected downstream result: the policy gate refuses to act blind
+            // (policy_blocked), and no DoAction or pending may result.
             int before = desk.DoActionCount;
             var bare = clean.Dispatch(new ImperiumRequest { Command = "click", Semantic = true });
-            Check(!bare.Ok && bare.Code is "target_not_found" or "policy_blocked"
+            Check(!bare.Ok && bare.Code == "policy_blocked"
                   && string.IsNullOrEmpty(bare.PendingId)
                   && desk.DoActionCount == before,
-                "LC-1 linux: bare click (no target criteria) fails closed, no DoAction on arbitrary element",
-                $"ok={bare.Ok} code={bare.Code} doActions={desk.DoActionCount - before}");
+                "LC-1 linux: bare click (no target criteria) fails closed at the policy gate, no DoAction on arbitrary element",
+                $"ok={bare.Ok} code={bare.Code} err={bare.Error} doActions={desk.DoActionCount - before}");
 
             // AutomationId is a real Windows filter; AT-SPI cannot verify it,
             // so a request carrying one must fail closed, never match by name/role
             // while silently dropping the automation_id constraint.
             var aidOnly = clean.Dispatch(new ImperiumRequest { Command = "click", AutomationId = "GoodBtn", Semantic = true });
-            Check(!aidOnly.Ok && aidOnly.Code is "target_not_found" or "policy_blocked"
+            Check(!aidOnly.Ok && aidOnly.Code == "policy_blocked"
+                  && string.IsNullOrEmpty(aidOnly.PendingId)
                   && desk.DoActionCount == before,
-                "LC-1 linux: automation-id-only click fails closed (no AutomationId in AT-SPI), no DoAction",
-                $"ok={aidOnly.Ok} code={aidOnly.Code} doActions={desk.DoActionCount - before}");
+                "LC-1 linux: automation-id-only click fails closed at the policy gate (no AutomationId in AT-SPI), no DoAction",
+                $"ok={aidOnly.Ok} code={aidOnly.Code} err={aidOnly.Error} doActions={desk.DoActionCount - before}");
 
             var aidPlusName = clean.Dispatch(new ImperiumRequest { Command = "click", Name = "GoodBtn", AutomationId = "btn-good", Semantic = true });
-            Check(!aidPlusName.Ok && aidPlusName.Code is "target_not_found" or "policy_blocked"
+            Check(!aidPlusName.Ok && aidPlusName.Code == "policy_blocked"
+                  && string.IsNullOrEmpty(aidPlusName.PendingId)
                   && desk.DoActionCount == before,
-                "LC-1 linux: name+automation_id click fails closed when automation_id cannot be verified, no DoAction",
-                $"ok={aidPlusName.Ok} code={aidPlusName.Code} doActions={desk.DoActionCount - before}");
+                "LC-1 linux: name+automation_id click fails closed at the policy gate when automation_id cannot be verified, no DoAction",
+                $"ok={aidPlusName.Ok} code={aidPlusName.Code} err={aidPlusName.Error} doActions={desk.DoActionCount - before}");
 
             // Guard: a real role-only target still resolves and executes.
             var roleOnly = clean.Dispatch(new ImperiumRequest { Command = "click", Role = "Button", Semantic = true });

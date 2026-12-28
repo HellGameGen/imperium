@@ -105,7 +105,7 @@ internal sealed class FakeDbusServer : IDisposable
 internal static class DbusTestFrames
 {
     public static string? Member(DbusConnection.ParsedMessageHeader hdr) =>
-        hdr.Fields.FirstOrDefault(f => f.Code == 3).Value?.AsString();
+        hdr.Fields.FirstOrDefault(f => f.Code == 3)?.Value?.AsString();
 
     public static byte[] StringBody(string s)
     {
